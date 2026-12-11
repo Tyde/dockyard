@@ -87,7 +87,8 @@ tree, editor or logs drives the inspector, the log filter and the available acti
 | selection | `#2E436E` | selected tree row, chips |
 | border | `#393B40` | dividers |
 | text | `#DFE1E5` | primary text |
-| text.muted | `#9DA0A8` / `#B4B8BF` | secondary text |
+| text.muted | `#9DA0A8` | labels, counts, secondary info |
+| text.secondary | `#B4B8BF` | icons, inactive tabs, less-muted text |
 | line numbers | `#868A91` | gutter |
 | accent | `#3574F0` (links `#548AF7`) | primary buttons, active tab underline |
 | ok | `#5FB865` | running, healthy, run icons |
@@ -95,5 +96,27 @@ tree, editor or logs drives the inspector, the log filter and the available acti
 | error | `#E55765` / text `#F28B95` (bg `#3D2A2E`) | exited, errors |
 | syntax | key `#CF8E6D`, string `#6AAB73`, number `#2AACB8`, comment `#8C8F96` | YAML |
 
-Fonts: Inter 13px for UI, JetBrains Mono 12.5px for code, 12px for logs.
+Additional tokens used by the mockup (added 2026-12-12):
+
+| Token | Value | Use |
+|---|---|---|
+| bg.current_line | `#26282E` | editor current line |
+| bg.ok | `#253A2A` | ok-tinted icon tiles (inspector header) |
+| border.button | `#4E5157` | secondary button and chip outline |
+| border.error_hint | `#6E3A40` | inline hint border on error |
+| warn.card_title / warn.card_text | `#F2C46B` / `#E6D3B3` | warning card in the inspector |
+| brand | `#1F6FEB` | Dockyard logo tile |
+| text.editor | `#BCBEC4` | plain code text |
+| log palette | `#6AAB73`, `#C77DBB`, `#2AACB8`, `#CF8E6D`, `#E6C07B`, `#548AF7` | per-service colour in logs, assigned in order |
+
+Contrast (WCAG, checked 2026-12-12): the following pairs from the mockup are below 4.5:1 and must
+use a variant instead of the base token:
+- log timestamps `#868A91` on warn/error row tint (3.6 / 3.9) → use `text.muted` on tinted rows
+- links `#548AF7` on `bg.panel` (4.2) → `link.on_panel` `#7AA4F9` (the mockup's hover colour)
+- `text.muted` on `selection` (3.7) → selected rows use `text.secondary` for status text
+- `warn` `#E0A33B` on `selection` (4.4) → selected rows use `warn.card_title` `#F2C46B`
+
+`dockyard-ui::theme` has a unit test over every text-on-background pair the UI uses.
+
+Fonts (bundled in `assets/fonts/`, SIL OFL): Inter 13px for UI, JetBrains Mono 12.5px for code, 12px for logs.
 Sizes: toolbar 44px, panel headers 38px, tree rows 26px, status bar 26px, strip icons 40×36px.

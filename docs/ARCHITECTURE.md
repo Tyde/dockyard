@@ -23,6 +23,7 @@ Spike: build the same three screens in both and measure:
 2. Log view scrolling 200k lines
 3. Editor with a 5k-line YAML file, highlighting and inline hints
 
+Full plan, metrics and targets: `docs/SPIKE.md` (gpui 0.3.0 plain, without gpui-component; iced 0.14.0).
 Record the decision and numbers here under **Decision log**.
 
 ## Workspace layout
@@ -39,6 +40,8 @@ dockyard/
 │  ├─ editor/        # rope buffer, tree-sitter highlighting, LSP client, extension hooks
 │  ├─ terminal/      # terminal emulator widget (alacritty_terminal) + PTY / exec stream adapter
 │  └─ diagnostics/   # rules combining file model + live state, quick fixes
+├─ spikes/           # Phase 0 only: standalone workspaces (gpui, iced, spike-data), excluded from root
+└─ assets/fonts/     # Inter + JetBrains Mono (SIL OFL)
 ```
 
 ## core contracts (starting point)

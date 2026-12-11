@@ -7,10 +7,12 @@ workflow of a JetBrains IDE (New UI, dark theme). Working name: **Dockyard**.
 - `docs/UI-SPEC.md`: every screen region, what it is for, the main user workflows, theme tokens
 - `docs/ARCHITECTURE.md`: crates, data flow, backend libraries, the `core` contracts
 - `docs/WORKPLAN.md`: phases, workstreams, current phase, risks, testing strategy
+- `docs/SPIKE.md`: the approved GPUI vs iced spike plan (Phase 0)
 - `design/mockup.html`: the reference screen (open it in a browser). Match it.
 
 ## Current phase
-**Phase 0: contracts + framework spike.** Nothing is built yet. See WORKPLAN.md § Phase 0.
+**Phase 0: contracts + framework spike.** Workspace, `dockyard-core` contracts, store and FakeBackend are
+done. Next: `dockyard-ui::theme`, then the framework spike per `docs/SPIKE.md`. See WORKPLAN.md § Phase 0.
 Update this line when the phase changes.
 
 ## Ground rules
@@ -23,14 +25,17 @@ Update this line when the phase changes.
   `Command` / `BackendEvent` channels and the store.
 - Do not reimplement Docker Compose: shell out to `docker compose` and read its JSON output.
 - The UI framework is wrapped by `crates/ui`. App code should not import the framework directly
-  outside `ui` and `app`, so a framework swap stays contained.
+  outside `ui` and `app`, so a framework swap stays contained. Exception: `spikes/` (throwaway,
+  standalone workspaces excluded from the root workspace; see `docs/SPIKE.md`).
+- Packages are named `dockyard-<dir>` (a package named `core` breaks derive macros).
 - Library versions in the docs were written in Dec 2026 and may be stale: check current
   versions (`cargo search`, docs.rs) before adding a dependency.
 
 ## Commands
 - `cargo build` / `cargo test --workspace`
 - `cargo clippy --workspace -- -D warnings` and `cargo fmt --all` before every commit
-- `cargo run -p app -- --fake` starts the app on FakeBackend (once it exists)
+- `cargo run -p app -- --fake` loads FakeBackend and logs the tree (no UI yet)
+- No git remote yet: work and verify locally, CI is not running.
 
 ## Style
 - Errors: `thiserror` in libraries, `anyhow` only in `app`.
