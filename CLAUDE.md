@@ -11,8 +11,9 @@ workflow of a JetBrains IDE (New UI, dark theme). Working name: **Dockyard**.
 - `design/mockup.html`: the reference screen (open it in a browser). Match it.
 
 ## Current phase
-**Phase 0: contracts + framework spike.** Workspace, `dockyard-core` contracts, store and FakeBackend are
-done. Next: `dockyard-ui::theme`, then the framework spike per `docs/SPIKE.md`. See WORKPLAN.md § Phase 0.
+**Phase 0: contracts + framework spike.** Workspace, `dockyard-core` contracts, store, FakeBackend,
+`dockyard-ui::theme`, fonts and `spikes/spike-data` are done. Now: the GPUI and iced spikes per
+`docs/SPIKE.md`. See WORKPLAN.md § Phase 0.
 Update this line when the phase changes.
 
 ## Ground rules

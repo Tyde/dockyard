@@ -1,1 +1,3 @@
-//! Dockyard ui crate (Phase 0 placeholder).
+//! Dockyard UI crate: framework-neutral building blocks (theme tokens) shared by the app.
+
+pub mod theme;

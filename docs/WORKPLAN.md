@@ -8,7 +8,7 @@ backend exists.
 - [x] Cargo workspace with empty crates (see ARCHITECTURE.md § Workspace layout)
 - [x] `core`: ids, kinds, health, `BackendEvent`, `Command`, `Backend` trait, store API
 - [x] `core`: `FakeBackend` + `fixtures/mockup.json` reproducing the mockup data
-- [ ] `ui`: theme tokens from UI-SPEC.md (framework-neutral, contrast test; see SPIKE.md step 1)
+- [x] `ui`: theme tokens from UI-SPEC.md (framework-neutral, contrast test; see SPIKE.md step 1)
 - [ ] Framework spike: GPUI vs iced on tree (2k nodes), logs (200k lines), editor (5k-line YAML).
       Plan, layout, metrics and targets: `docs/SPIKE.md`
 - [ ] Record decision + numbers in ARCHITECTURE.md § Decision log

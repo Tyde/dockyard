@@ -1,6 +1,7 @@
 # Phase 0 framework spike: GPUI vs iced
 
-Status: **approved plan, not started** (2026-12-12). Result goes into ARCHITECTURE.md § Decision log;
+Status: **in progress** (2026-12-12): theme, fonts and spike-data done; both spikes being built
+from the shared implementation spec `spikes/SPEC.md`. Result goes into ARCHITECTURE.md § Decision log;
 the user makes the final call.
 
 ## Versions (checked 2026-12-11)
@@ -56,7 +57,10 @@ Each spike has `--bench <tree|logs|editor>`, which runs a fixed script and write
 
 Scripted:
 - startup to first frame
-- frame time p50 / p95 / p99 during a 10 s scripted scroll; RSS
+- frame time p50 / p95 / p99 during a 10 s scripted scroll; RSS. "Frame time" is CPU time per
+  frame on the main thread (build + layout + paint submission); the interval between presented
+  frames and dropped frames are recorded separately (on a 120 Hz display the interval alone is
+  already 8.3 ms, so it can't carry the < 8 ms target)
 - editor: keystroke-to-frame latency and reparse time while typing
 - filter time over 200k lines
 - clean and incremental compile time, binary size, lines of code per screen
@@ -69,7 +73,7 @@ Judged by hand (written notes):
 ## Targets (approved)
 | What | Target |
 |---|---|
-| Frame time p95 while scrolling | < 8 ms |
+| CPU frame time p95 while scrolling | < 8 ms |
 | Keystroke to frame | < 16 ms |
 | Startup to first frame | < 500 ms |
 | Filtering 200k lines | < 50 ms |

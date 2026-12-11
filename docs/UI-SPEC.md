@@ -107,7 +107,9 @@ Additional tokens used by the mockup (added 2026-12-12):
 | warn.card_title / warn.card_text | `#F2C46B` / `#E6D3B3` | warning card in the inspector |
 | brand | `#1F6FEB` | Dockyard logo tile |
 | text.editor | `#BCBEC4` | plain code text |
-| log palette | `#6AAB73`, `#C77DBB`, `#2AACB8`, `#CF8E6D`, `#E6C07B`, `#548AF7` | per-service colour in logs, assigned in order |
+| log palette | `#6AAB73`, `#D08BC5`, `#2AACB8`, `#CF8E6D`, `#E6C07B`, `#7AA4F9` | per-service colour in logs, assigned in order (2nd and 6th lightened from the mockup's `#C77DBB` / `#548AF7` to pass on tinted rows) |
+| bg.accent_button | `#2F6BE8` | primary button background (white on `#3574F0` is 4.3) |
+| text.on_accent | `#FFFFFF` | text on primary buttons and the logo tile |
 
 Contrast (WCAG, checked 2026-12-12): the following pairs from the mockup are below 4.5:1 and must
 use a variant instead of the base token:
@@ -115,6 +117,10 @@ use a variant instead of the base token:
 - links `#548AF7` on `bg.panel` (4.2) → `link.on_panel` `#7AA4F9` (the mockup's hover colour)
 - `text.muted` on `selection` (3.7) → selected rows use `text.secondary` for status text
 - `warn` `#E0A33B` on `selection` (4.4) → selected rows use `warn.card_title` `#F2C46B`
+- `text.muted` on `bg.hover` (4.3) → hovered rows use `text.secondary` for status text, like selected rows
+- line numbers on `bg.current_line` (4.25) → the current line's number uses `text.secondary`
+- white on `accent` (4.3) → primary buttons use `bg.accent_button` `#2F6BE8` (4.8)
+- log colours `#C77DBB` / `#548AF7` on warn/error row tints (3.8–4.2) → palette entries lightened (table above)
 
 `dockyard-ui::theme` has a unit test over every text-on-background pair the UI uses.
 
