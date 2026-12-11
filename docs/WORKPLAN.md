@@ -1,0 +1,60 @@
+# Work plan
+
+Split along the boundaries where work can run in parallel: agree the `core` contracts first, then
+each workstream owns its own crates. The UI is built against `FakeBackend` before any real
+backend exists.
+
+## Phase 0: contracts + framework spike (1–2 weeks)
+- [x] Cargo workspace with empty crates (see ARCHITECTURE.md § Workspace layout)
+- [x] `core`: ids, kinds, health, `BackendEvent`, `Command`, `Backend` trait, store API
+- [x] `core`: `FakeBackend` + `fixtures/mockup.json` reproducing the mockup data
+- [ ] `ui`: theme tokens from UI-SPEC.md
+- [ ] Framework spike: GPUI vs iced on tree (2k nodes), logs (200k lines), editor (5k-line YAML)
+- [ ] Record decision + numbers in ARCHITECTURE.md § Decision log
+- [ ] CI: build, test, clippy, fmt on Linux/macOS/Windows (workflow written, not yet run on GitHub)
+
+## Phase 1: one thin feature end to end (~4 weeks)
+Docker, read-only, through every layer: `docker` → store → tree → inspector → logs.
+Proves the threading model, the store and the framework under real load.
+In parallel: editor (B) and Kubernetes (E) start against FakeBackend.
+
+## Phase 2: workstreams in parallel
+Compose on top of Docker + editor hooks; Kubernetes plugs into existing tree/inspector with new
+kinds only; exec terminals. Nobody edits another workstream's crate, only the contracts.
+
+## Phase 3: features that cross workstreams
+Inline status, diagnostics with quick fixes, live-vs-file diff, jump to definition. Each is a
+joint ticket with one named owner.
+
+## Phase 4: hardening
+Large clusters, slow connections, credential plugins, Windows pipes, Podman, accessibility,
+performance budgets, packaging, signing, auto-update.
+
+## Workstreams
+
+| # | Workstream | Crates | Delivers | Needs |
+|---|---|---|---|---|
+| A | App shell + UI kit | `app`, `ui` | window, dockable panels with saved layout, action registry + keymap, search, notifications, status bar, tree, tabs, inspector layout | core, theme |
+| B | Editor | `editor` | buffer, highlighting, scrolling, LSP client, hooks: gutter icons, inlays, diagnostics, quick fixes, breadcrumbs | A's kit |
+| C | Docker backend | `docker` | connection (socket/pipe/SSH/Podman), list resources, events, stats, logs, exec | core |
+| D | Compose | `compose` | parse with positions, project model, label matching, `docker compose` runner, gutter/inlay providers | core, C, B hooks |
+| E | Kubernetes backend | `k8s` | kubeconfig/contexts, watchers, logs incl. previous run, exec, apply/scale/rollout, diff data | core |
+| F | Terminal + log views | `terminal`, log view in `ui` | terminal widget, PTY/exec adapter, capped log buffer, virtualized view, filters + chips | A's kit, core |
+| G | Diagnostics | `diagnostics` | rules over file + live state (mem limit vs peak, tag drift, missing probes), quick fixes | core, B hooks, C/E stats |
+| H | Infra / QA / release | CI, fixtures | DinD + kind in CI, recorded fixtures, screenshot tests, builds per OS, signing, auto-update | — |
+
+Order when working alone: A (shell) → C → F (logs) → B → D → E → G, always against FakeBackend
+first.
+
+## Testing
+- C, E: recorded event fixtures + integration tests on Docker-in-Docker and kind (`integration`
+  feature).
+- A, B, F: screenshot tests driven by FakeBackend.
+- D, G: plain unit tests (YAML in, results out).
+
+## Risks
+- **Critical path is editor + UI framework.** Start B on day one; YAML and Dockerfile only at first.
+- **GPUI churn**: pin the version, keep the `ui` wrapper thin.
+- **Contract drift**: `core` changes are additive; anything else is logged in ARCHITECTURE.md.
+- **Docker connectivity** differs per OS: test socket, pipe, Podman, SSH from Phase 1.
+- **Kubernetes auth**: test kind plus at least one real cloud cluster with a credential plugin.

@@ -1,0 +1,586 @@
+//! `FakeBackend`: serves fixture data (the mockup screen) so the UI runs without Docker or a
+//! cluster. Also acts as the reference implementation of the [`Backend`] contract.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::mpsc;
+
+use crate::backend::Backend;
+use crate::command::{Command, CommandEnvelope};
+use crate::event::{
+    BackendError, BackendEvent, ConnState, EventSink, LogLine, ResourceSnapshot, SinkClosed,
+    StatsSample,
+};
+use crate::health::Health;
+use crate::ids::{BackendId, ResourceId, ResourceKind};
+
+const MOCKUP_JSON: &str = include_str!("../fixtures/mockup.json");
+
+/// Errors while loading a fixture.
+#[derive(Debug, Error)]
+pub enum FakeError {
+    #[error("invalid fixture json: {0}")]
+    Parse(#[from] serde_json::Error),
+}
+
+/// Top-level fixture document.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Fixture {
+    pub backends: Vec<FakeBackendData>,
+}
+
+/// Fixture data for one backend.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FakeBackendData {
+    pub id: BackendId,
+    pub connection: ConnState,
+    /// Parents listed before children.
+    pub resources: Vec<ResourceSnapshot>,
+    #[serde(default)]
+    pub logs: Vec<FakeLog>,
+    #[serde(default)]
+    pub stats: Vec<FakeStats>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FakeLog {
+    pub resource: ResourceId,
+    pub line: LogLine,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FakeStats {
+    pub resource: ResourceId,
+    pub samples: Vec<StatsSample>,
+}
+
+/// Behaviour switches for [`FakeBackend`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FakeOptions {
+    /// Emit a jittered stats sample for every running container at this interval.
+    /// `None` disables ticking (use in tests).
+    pub stats_interval: Option<Duration>,
+}
+
+pub struct FakeBackend {
+    id: BackendId,
+    data: FakeBackendData,
+    opts: FakeOptions,
+}
+
+impl FakeBackend {
+    pub fn new(data: FakeBackendData, opts: FakeOptions) -> Self {
+        Self {
+            id: data.id.clone(),
+            data,
+            opts,
+        }
+    }
+
+    /// Parses a fixture document and builds one backend per entry.
+    pub fn load_all(fixture_json: &str, opts: FakeOptions) -> Result<Vec<FakeBackend>, FakeError> {
+        let fixture: Fixture = serde_json::from_str(fixture_json)?;
+        Ok(fixture
+            .backends
+            .into_iter()
+            .map(|d| FakeBackend::new(d, opts))
+            .collect())
+    }
+
+    /// The embedded mockup fixture (a Docker backend and a Kubernetes backend).
+    pub fn mockup(opts: FakeOptions) -> Vec<FakeBackend> {
+        // Invariant: the embedded fixture is valid; `mockup_fixture_parses` guards it.
+        Self::load_all(MOCKUP_JSON, opts).expect("embedded mockup fixture is valid")
+    }
+
+    pub fn data(&self) -> &FakeBackendData {
+        &self.data
+    }
+
+    /// Applies a command to `state` and returns the events to publish before `CommandDone`.
+    fn apply_command(
+        &self,
+        state: &mut HashMap<ResourceId, ResourceSnapshot>,
+        cmd: &Command,
+    ) -> Result<Vec<BackendEvent>, BackendError> {
+        let Some(target) = cmd.target() else {
+            return Err(BackendError::Unsupported(
+                "project-level commands are not simulated".into(),
+            ));
+        };
+        if target.backend != self.id || !state.contains_key(target) {
+            return Err(BackendError::NotFound(target.clone()));
+        }
+        match cmd {
+            Command::Start(id) => {
+                let current = &state[id].health;
+                if matches!(
+                    current,
+                    Health::Running | Health::Healthy | Health::Starting
+                ) {
+                    return Ok(Vec::new());
+                }
+                set_container_health(state, id, Health::Running)
+            }
+            Command::Restart(id) => set_container_health(state, id, Health::Running),
+            Command::Stop(id) => set_container_health(
+                state,
+                id,
+                Health::Exited {
+                    code: 0,
+                    oom: false,
+                },
+            ),
+            Command::Remove(id) => {
+                let mut doomed = vec![id.clone()];
+                let mut i = 0;
+                while i < doomed.len() {
+                    let parent = doomed[i].clone();
+                    doomed.extend(
+                        state
+                            .values()
+                            .filter(|s| s.parent.as_ref() == Some(&parent))
+                            .map(|s| s.id.clone()),
+                    );
+                    i += 1;
+                }
+                for d in &doomed {
+                    state.remove(d);
+                }
+                Ok(vec![BackendEvent::Removed(id.clone())])
+            }
+            Command::Scale(id, n) => {
+                let snap = deployment_mut(state, id)?;
+                set_detail(snap, "replicas", (*n).into());
+                set_detail(snap, "ready", (*n).into());
+                snap.health = Health::Healthy;
+                Ok(vec![BackendEvent::Upsert(snap.clone())])
+            }
+            Command::RolloutRestart(id) => {
+                let mut events = Vec::new();
+                let snap = deployment_mut(state, id)?;
+                let replicas = snap.detail.get("replicas").cloned().unwrap_or(0.into());
+                set_detail(snap, "ready", replicas);
+                snap.health = Health::Healthy;
+                events.push(BackendEvent::Upsert(snap.clone()));
+                let owned: Vec<ResourceId> = state
+                    .values()
+                    .filter(|s| {
+                        s.id.kind == ResourceKind::Pod
+                            && matches!(s.health, Health::CrashLoop { .. })
+                            && s.detail.get("owner").and_then(|o| o.as_str()) == Some(&id.key)
+                    })
+                    .map(|s| s.id.clone())
+                    .collect();
+                for pod in owned {
+                    if let Some(p) = state.get_mut(&pod) {
+                        p.health = Health::Running;
+                        events.push(BackendEvent::Upsert(p.clone()));
+                    }
+                }
+                Ok(events)
+            }
+            _ => Err(BackendError::Unsupported(format!("{cmd:?}"))),
+        }
+    }
+
+    fn tick_samples(
+        &self,
+        state: &HashMap<ResourceId, ResourceSnapshot>,
+        base: &HashMap<ResourceId, StatsSample>,
+        n: u64,
+    ) -> Vec<BackendEvent> {
+        let mut ids: Vec<&ResourceId> = state
+            .values()
+            .filter(|s| {
+                s.id.kind == ResourceKind::Container
+                    && matches!(s.health, Health::Running | Health::Healthy)
+            })
+            .map(|s| &s.id)
+            .collect();
+        ids.sort();
+        ids.into_iter()
+            .enumerate()
+            .filter_map(|(idx, id)| {
+                let b = base.get(id)?;
+                // Deterministic jitter in -5..=5.
+                let j = ((n * 7 + idx as u64 * 3) % 11) as i64 - 5;
+                let mem = (b.mem_bytes as i64 + j * 256 * 1024).max(0) as u64;
+                let sample = StatsSample {
+                    at: jiff::Timestamp::now(),
+                    cpu_percent: (b.cpu_percent + j as f32 * 0.4).max(0.0),
+                    mem_bytes: mem,
+                    mem_limit_bytes: b.mem_limit_bytes,
+                    net_rx_bytes: b.net_rx_bytes + n * 18_400,
+                    net_tx_bytes: b.net_tx_bytes + n * 9_200,
+                };
+                Some(BackendEvent::Stats(id.clone(), sample))
+            })
+            .collect()
+    }
+
+    async fn publish_initial(&self, events: &EventSink) -> Result<(), SinkClosed> {
+        events
+            .send(BackendEvent::Connection(
+                self.id.clone(),
+                self.data.connection.clone(),
+            ))
+            .await?;
+        for r in &self.data.resources {
+            events.send(BackendEvent::Upsert(r.clone())).await?;
+        }
+        for l in &self.data.logs {
+            events.send_lossy(BackendEvent::Log(l.resource.clone(), l.line.clone()));
+        }
+        for s in &self.data.stats {
+            for sample in &s.samples {
+                events.send_lossy(BackendEvent::Stats(s.resource.clone(), sample.clone()));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn set_detail(snap: &mut ResourceSnapshot, key: &str, value: serde_json::Value) {
+    if let Some(o) = snap.detail.as_object_mut() {
+        o.insert(key.to_owned(), value);
+    }
+}
+
+fn deployment_mut<'a>(
+    state: &'a mut HashMap<ResourceId, ResourceSnapshot>,
+    id: &ResourceId,
+) -> Result<&'a mut ResourceSnapshot, BackendError> {
+    match state.get_mut(id) {
+        Some(s) if s.id.kind == ResourceKind::Deployment => Ok(s),
+        Some(_) => Err(BackendError::Unsupported(
+            "only deployments support this command".into(),
+        )),
+        None => Err(BackendError::NotFound(id.clone())),
+    }
+}
+
+/// Sets a container's health and mirrors it to its compose service.
+fn set_container_health(
+    state: &mut HashMap<ResourceId, ResourceSnapshot>,
+    id: &ResourceId,
+    health: Health,
+) -> Result<Vec<BackendEvent>, BackendError> {
+    if id.kind != ResourceKind::Container {
+        return Err(BackendError::Unsupported(
+            "only containers support this command".into(),
+        ));
+    }
+    let mut events = Vec::new();
+    let mut parent = None;
+    if let Some(c) = state.get_mut(id) {
+        c.health = health.clone();
+        parent = c.parent.clone();
+        events.push(BackendEvent::Upsert(c.clone()));
+    }
+    if let Some(p) = parent
+        && p.kind == ResourceKind::ComposeService
+        && let Some(svc) = state.get_mut(&p)
+    {
+        svc.health = health;
+        events.push(BackendEvent::Upsert(svc.clone()));
+    }
+    Ok(events)
+}
+
+#[async_trait]
+impl Backend for FakeBackend {
+    fn id(&self) -> BackendId {
+        self.id.clone()
+    }
+
+    async fn run(&self, events: EventSink, mut commands: mpsc::Receiver<CommandEnvelope>) {
+        if self.publish_initial(&events).await.is_err() {
+            return;
+        }
+        let mut state: HashMap<ResourceId, ResourceSnapshot> = self
+            .data
+            .resources
+            .iter()
+            .map(|r| (r.id.clone(), r.clone()))
+            .collect();
+        let base: HashMap<ResourceId, StatsSample> = self
+            .data
+            .stats
+            .iter()
+            .filter_map(|s| Some((s.resource.clone(), s.samples.last()?.clone())))
+            .collect();
+        let mut ticker = self
+            .opts
+            .stats_interval
+            .map(|period| tokio::time::interval_at(tokio::time::Instant::now() + period, period));
+        let mut n: u64 = 0;
+        loop {
+            tokio::select! {
+                cmd = commands.recv() => {
+                    let Some(env) = cmd else { break };
+                    let result = self.apply_command(&mut state, &env.cmd);
+                    let done = match result {
+                        Ok(evs) => {
+                            for ev in evs {
+                                if events.send(ev).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if events.send(BackendEvent::CommandDone(env.id, done)).await.is_err() {
+                        return;
+                    }
+                }
+                () = async {
+                    match ticker.as_mut() {
+                        Some(t) => { t.tick().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    n += 1;
+                    for ev in self.tick_samples(&state, &base, n) {
+                        events.send_lossy(ev);
+                    }
+                }
+            }
+        }
+        tracing::debug!(backend = %self.id, "fake backend stopped");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::ids::CommandId;
+    use crate::store::{Store, StoreConfig, pump};
+
+    const MIB: u64 = 1024 * 1024;
+
+    fn docker() -> BackendId {
+        BackendId("docker:local".into())
+    }
+    fn k8s() -> BackendId {
+        BackendId("k8s:prod-eu-1".into())
+    }
+    fn rid(b: &BackendId, kind: ResourceKind, key: &str) -> ResourceId {
+        ResourceId::new(b, kind, key)
+    }
+
+    struct Harness {
+        store: Store,
+        cmds: HashMap<BackendId, mpsc::Sender<CommandEnvelope>>,
+    }
+
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    async fn harness(opts: FakeOptions) -> Harness {
+        let store = Store::new(StoreConfig::default());
+        let (sink, rx) = EventSink::channel(4096);
+        tokio::spawn(pump(store.clone(), rx));
+        let mut cmds = HashMap::new();
+        for b in FakeBackend::mockup(opts) {
+            let (tx, crx) = mpsc::channel(16);
+            cmds.insert(b.id(), tx);
+            let sink = sink.clone();
+            let b = Arc::new(b);
+            tokio::spawn(async move { b.run(sink, crx).await });
+        }
+        settle().await;
+        Harness { store, cmds }
+    }
+
+    impl Harness {
+        async fn send(&self, b: &BackendId, id: u64, cmd: Command) {
+            self.cmds[b]
+                .send(CommandEnvelope {
+                    id: CommandId(id),
+                    cmd,
+                })
+                .await
+                .unwrap();
+            settle().await;
+        }
+    }
+
+    #[test]
+    fn mockup_fixture_parses() {
+        let all = FakeBackend::load_all(MOCKUP_JSON, FakeOptions::default()).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(FakeBackend::load_all("{", FakeOptions::default()).is_err());
+    }
+
+    #[test]
+    fn mockup_gives_two_backends() {
+        let ids: Vec<_> = FakeBackend::mockup(FakeOptions::default())
+            .iter()
+            .map(|b| b.id())
+            .collect();
+        assert_eq!(ids, vec![docker(), k8s()]);
+    }
+
+    #[test]
+    fn fixture_is_internally_consistent() {
+        for b in FakeBackend::mockup(FakeOptions::default()) {
+            let d = b.data();
+            let known: std::collections::HashSet<_> = d.resources.iter().map(|r| &r.id).collect();
+            assert_eq!(known.len(), d.resources.len(), "duplicate ids");
+            for r in &d.resources {
+                assert_eq!(r.id.backend, d.id);
+                if let Some(p) = &r.parent {
+                    assert!(known.contains(p), "missing parent {p:?} of {:?}", r.id);
+                }
+            }
+            for l in &d.logs {
+                assert!(known.contains(&l.resource));
+            }
+            for s in &d.stats {
+                assert!(known.contains(&s.resource));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tree_logs_and_stats_reach_store() {
+        let h = harness(FakeOptions::default()).await;
+        let s = &h.store;
+        assert_eq!(s.backends().len(), 2);
+        assert!(matches!(
+            s.connection(&k8s()),
+            Some(ConnState::Connected { .. })
+        ));
+
+        let project = rid(&docker(), ResourceKind::ComposeProject, "dev-stack");
+        assert_eq!(s.children(&project).len(), 5);
+
+        let payments = s
+            .get(&rid(&k8s(), ResourceKind::Deployment, "checkout/payments"))
+            .unwrap();
+        assert_eq!(payments.health, Health::Degraded { ready: 2, want: 3 });
+
+        let redis = s
+            .by_kind(&docker(), ResourceKind::Container)
+            .into_iter()
+            .find(|id| s.get(id).is_some_and(|r| r.name == "dev-stack-redis-1"))
+            .unwrap();
+        assert!(
+            s.logs(&redis)
+                .iter()
+                .any(|l| l.text.contains("Out of memory"))
+        );
+        assert_eq!(s.stats_peak_mem(&redis), Some(212 * MIB));
+        // Service logs include its container's lines.
+        let svc = rid(&docker(), ResourceKind::ComposeService, "dev-stack/redis");
+        assert_eq!(s.logs_subtree(&svc).len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn start_redis_runs_it_and_mirrors_to_service() {
+        let h = harness(FakeOptions::default()).await;
+        let redis = h
+            .store
+            .by_kind(&docker(), ResourceKind::Container)
+            .into_iter()
+            .find(|id| {
+                h.store
+                    .get(id)
+                    .is_some_and(|r| r.name == "dev-stack-redis-1")
+            })
+            .unwrap();
+        h.send(&docker(), 1, Command::Start(redis.clone())).await;
+        assert_eq!(h.store.get(&redis).unwrap().health, Health::Running);
+        let svc = rid(&docker(), ResourceKind::ComposeService, "dev-stack/redis");
+        assert_eq!(h.store.get(&svc).unwrap().health, Health::Running);
+        assert_eq!(h.store.command_result(CommandId(1)), Some(Ok(())));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn start_unknown_is_not_found() {
+        let h = harness(FakeOptions::default()).await;
+        let nope = rid(&docker(), ResourceKind::Container, "nope");
+        h.send(&docker(), 2, Command::Start(nope.clone())).await;
+        assert_eq!(
+            h.store.command_result(CommandId(2)),
+            Some(Err(BackendError::NotFound(nope)))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unsupported_and_wrong_backend() {
+        let h = harness(FakeOptions::default()).await;
+        let api = rid(&k8s(), ResourceKind::Pod, "checkout/checkout-api-7d4b-h5jn");
+        h.send(&k8s(), 3, Command::UnfollowLogs(api.clone())).await;
+        assert!(matches!(
+            h.store.command_result(CommandId(3)),
+            Some(Err(BackendError::Unsupported(_)))
+        ));
+        // A docker id sent to the k8s backend is NotFound.
+        let c = rid(&docker(), ResourceKind::Container, "x");
+        h.send(&k8s(), 4, Command::Stop(c.clone())).await;
+        assert_eq!(
+            h.store.command_result(CommandId(4)),
+            Some(Err(BackendError::NotFound(c)))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_and_remove() {
+        let h = harness(FakeOptions::default()).await;
+        let svc = rid(&docker(), ResourceKind::ComposeService, "dev-stack/web");
+        let web = h.store.children(&svc)[0].clone();
+        h.send(&docker(), 5, Command::Stop(web.clone())).await;
+        assert_eq!(
+            h.store.get(&web).unwrap().health,
+            Health::Exited {
+                code: 0,
+                oom: false
+            }
+        );
+        h.send(&docker(), 6, Command::Remove(svc.clone())).await;
+        assert!(h.store.get(&svc).is_none());
+        assert!(h.store.get(&web).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scale_and_rollout_restart() {
+        let h = harness(FakeOptions::default()).await;
+        let dep = rid(&k8s(), ResourceKind::Deployment, "checkout/payments");
+        let pod = rid(&k8s(), ResourceKind::Pod, "checkout/payments-7f9c-x2kq");
+        h.send(&k8s(), 7, Command::RolloutRestart(dep.clone()))
+            .await;
+        assert_eq!(h.store.get(&pod).unwrap().health, Health::Running);
+        assert_eq!(h.store.get(&dep).unwrap().health, Health::Healthy);
+        h.send(&k8s(), 8, Command::Scale(dep.clone(), 5)).await;
+        let d = h.store.get(&dep).unwrap();
+        assert_eq!(d.detail["replicas"], 5);
+        assert_eq!(h.store.command_result(CommandId(8)), Some(Ok(())));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ticker_emits_stats_for_running_containers() {
+        let h = harness(FakeOptions {
+            stats_interval: Some(Duration::from_secs(1)),
+        })
+        .await;
+        let api = h
+            .store
+            .by_kind(&docker(), ResourceKind::Container)
+            .into_iter()
+            .find(|id| h.store.get(id).is_some_and(|r| r.name == "dev-stack-api-1"))
+            .unwrap();
+        let before = h.store.stats(&api).len();
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        assert_eq!(h.store.stats(&api).len(), before + 3);
+    }
+}

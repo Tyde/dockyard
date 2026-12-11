@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Dockyard IDE: Services view (reference mockup)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#1E1F22}
+a{color:#548AF7}a:hover{color:#7AA4F9}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+.l{display:flex;align-items:center;height:19px;white-space:pre}
+.g{width:40px;flex:none;text-align:right;color:#868A91;padding-right:4px}
+.r{width:22px;flex:none;display:flex;justify-content:center;color:#5FB865}
+.k{color:#CF8E6D}.s{color:#6AAB73}.n{color:#2AACB8}.c{color:#8C8F96}
+.tr{display:flex;align-items:center;gap:6px;height:26px;padding-right:8px;white-space:nowrap;border-radius:4px}
+.st{width:40px;height:36px;display:flex;align-items:center;justify-content:center;border-radius:6px;color:#B4B8BF}
+.hint{margin-left:14px;font-family:Inter,sans-serif;font-size:11px;color:#B4B8BF;background:#2B2D30;border:1px solid #393B40;border-radius:4px;padding:0 6px;height:16px;display:inline-flex;align-items:center;gap:5px}
+</style>
+</head>
+<body>
+
+<div style="width: 100%; min-height: 900px; display: flex; flex-direction: column; background: #1E1F22; color: #DFE1E5; font-family: Inter, system-ui, sans-serif; font-size: 13px; box-sizing: border-box">
+
+  <!-- Main toolbar -->
+  <header style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-height: 44px; padding: 0 10px; background: #2B2D30; border-bottom: 1px solid #1E1F22">
+    <div style="display: flex; align-items: center; gap: 6px">
+      <span style="width: 12px; height: 12px; border-radius: 50%; background: #E55765"></span>
+      <span style="width: 12px; height: 12px; border-radius: 50%; background: #E0A33B"></span>
+      <span style="width: 12px; height: 12px; border-radius: 50%; background: #5FB865"></span>
+    </div>
+    <div style="width: 26px; height: 26px; border-radius: 6px; background: #1F6FEB; display: flex; align-items: center; justify-content: center; font-family: 'JetBrains Mono', monospace; font-weight: 500; font-size: 11px; color: #FFFFFF; margin-left: 10px">DY</div>
+    <button aria-label="Main menu" style="width: 30px; height: 30px; display: flex; align-items: center; justify-content: center; border-radius: 6px; color: #B4B8BF"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"></path></svg></button>
+    <button style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 8px; border-radius: 6px; font-weight: 600">
+      <span style="width: 20px; height: 20px; border-radius: 4px; background: #4B6F3A; color: #E6F2DE; font-size: 10px; display: flex; align-items: center; justify-content: center">SP</span>
+      shop-platform
+      <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="#9DA0A8" stroke-width="1.4" aria-hidden="true"><path d="M2 3.5l3 3 3-3"></path></svg>
+    </button>
+    <button style="display: flex; align-items: center; gap: 6px; height: 30px; padding: 0 8px; border-radius: 6px; color: #DFE1E5">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="#9DA0A8" stroke-width="1.4" aria-hidden="true"><circle cx="4.5" cy="3.5" r="1.6"></circle><circle cx="4.5" cy="12.5" r="1.6"></circle><circle cx="11.5" cy="6" r="1.6"></circle><path d="M4.5 5.1v5.8M11.5 7.6c0 2.4-7 1.6-7 3.3"></path></svg>
+      main
+      <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="#9DA0A8" stroke-width="1.4" aria-hidden="true"><path d="M2 3.5l3 3 3-3"></path></svg>
+    </button>
+
+    <div style="flex: 1 1 40px"></div>
+
+    <button style="display: flex; align-items: center; gap: 7px; height: 30px; padding: 0 10px; border-radius: 6px; background: #393B40; color: #DFE1E5">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="#548AF7" stroke-width="1.4" aria-hidden="true"><path d="M8 1.5l5.6 3.2v6.6L8 14.5l-5.6-3.2V4.7z"></path><circle cx="8" cy="8" r="2"></circle></svg>
+      <span style="color: #9DA0A8">k8s</span> prod-eu-1 <span style="color: #9DA0A8">/</span> checkout
+      <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="#9DA0A8" stroke-width="1.4" aria-hidden="true"><path d="M2 3.5l3 3 3-3"></path></svg>
+    </button>
+    <button style="display: flex; align-items: center; gap: 7px; height: 30px; padding: 0 10px; border-radius: 6px; color: #DFE1E5">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="#B4B8BF" stroke-width="1.4" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"></rect><path d="M2 6.5h12M6 6.5v7"></path></svg>
+      dev-stack <span style="color: #9DA0A8">(compose)</span>
+      <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="#9DA0A8" stroke-width="1.4" aria-hidden="true"><path d="M2 3.5l3 3 3-3"></path></svg>
+    </button>
+    <button aria-label="Compose up" style="width: 30px; height: 30px; display: flex; align-items: center; justify-content: center; border-radius: 6px"><svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5v11l9-5.5z" fill="#5FB865"></path></svg></button>
+    <button aria-label="Debug" style="width: 30px; height: 30px; display: flex; align-items: center; justify-content: center; border-radius: 6px"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="#5FB865" stroke-width="1.4" aria-hidden="true"><rect x="4.5" y="5" width="7" height="9" rx="3.5"></rect><path d="M6 5V3.5h4V5M2 8h2.5M11.5 8H14M2.5 12.5l2-1M13.5 12.5l-2-1M8 7.5v4"></path></svg></button>
+    <button aria-label="Compose down" style="width: 30px; height: 30px; display: flex; align-items: center; justify-content: center; border-radius: 6px"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1" width="10" height="10" rx="1.5" fill="#E55765"></rect></svg></button>
+
+    <div style="width: 1px; height: 20px; background: #43454A; margin: 0 4px"></div>
+    <button aria-label="Search everywhere" style="width: 30px; height: 30px; display: flex; align-items: center; justify-content: center; border-radius: 6px; color: #B4B8BF"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><circle cx="7" cy="7" r="4.5"></circle><path d="M10.5 10.5l3.5 3.5"></path></svg></button>
+    <button aria-label="Settings" style="width: 30px; height: 30px; display: flex; align-items: center; justify-content: center; border-radius: 6px; color: #B4B8BF"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><circle cx="8" cy="8" r="2.2"></circle><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4"></path></svg></button>
+  </header>
+
+  <!-- Workspace -->
+  <div style="flex: 1; display: flex; min-height: 0">
+
+    <!-- Left stripe -->
+    <nav aria-label="Tool windows" style="width: 48px; flex: none; display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 6px 0; background: #2B2D30; border-right: 1px solid #1E1F22">
+      <button class="st" aria-label="Services" style="background: #43454A; color: #FFFFFF"><svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="2" y="2" width="12" height="4" rx="1"></rect><rect x="2" y="10" width="12" height="4" rx="1"></rect><circle cx="4.5" cy="4" r=".6"></circle><circle cx="4.5" cy="12" r=".6"></circle></svg></button>
+      <button class="st" aria-label="Project"><svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M1.5 4a1 1 0 011-1h3.5l1.5 1.5h6a1 1 0 011 1V12a1 1 0 01-1 1h-11a1 1 0 01-1-1z"></path></svg></button>
+      <button class="st" aria-label="Kubernetes"><svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M8 1.5l5.6 3.2v6.6L8 14.5l-5.6-3.2V4.7z"></path><circle cx="8" cy="8" r="2"></circle></svg></button>
+      <button class="st" aria-label="Images"><svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M8 1.5l6 3v7l-6 3-6-3v-7z"></path><path d="M2 4.5l6 3 6-3M8 7.5v7"></path></svg></button>
+      <button class="st" aria-label="Volumes"><svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><ellipse cx="8" cy="3.5" rx="5.5" ry="2"></ellipse><path d="M2.5 3.5v9c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2v-9M2.5 8c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2"></path></svg></button>
+      <button class="st" aria-label="Networks"><svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><circle cx="8" cy="3" r="1.6"></circle><circle cx="3" cy="13" r="1.6"></circle><circle cx="13" cy="13" r="1.6"></circle><path d="M8 4.6v3.4M8 8l-4 3.5M8 8l4 3.5"></path></svg></button>
+      <div style="flex: 1"></div>
+      <button class="st" aria-label="Terminal"><svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"></rect><path d="M4.5 6l2 2-2 2M8 10.5h3.5"></path></svg></button>
+      <button class="st" aria-label="Logs" style="background: #43454A; color: #FFFFFF"><svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M3 3.5h10M3 6.5h10M3 9.5h7M3 12.5h5"></path></svg></button>
+      <button class="st" aria-label="Problems"><svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><circle cx="8" cy="8" r="6"></circle><path d="M8 4.5v4.5M8 11v.5"></path></svg></button>
+    </nav>
+
+    <!-- Center column -->
+    <div style="flex: 1; min-width: 0; display: flex; flex-direction: column">
+
+      <div style="flex: 1; display: flex; flex-wrap: wrap; min-height: 584px">
+
+        <!-- Services tool window -->
+        <section aria-label="Services" style="flex: 1 0 272px; max-width: 300px; display: flex; flex-direction: column; background: #2B2D30; border-right: 1px solid #1E1F22">
+          <div style="display: flex; align-items: center; height: 38px; padding: 0 8px 0 12px; gap: 4px">
+            <span style="font-weight: 600; flex: 1">Services</span>
+            <button aria-label="Add connection" style="width: 26px; height: 26px; border-radius: 5px; color: #B4B8BF; display: flex; align-items: center; justify-content: center"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M8 3v10M3 8h10"></path></svg></button>
+            <button aria-label="Filter" style="width: 26px; height: 26px; border-radius: 5px; color: #B4B8BF; display: flex; align-items: center; justify-content: center"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M2 3h12l-4.5 5.5V13l-3-1.5v-3z"></path></svg></button>
+          </div>
+          <div style="flex: 1; overflow: auto; padding: 0 6px 8px; font-size: 13px">
+            <div class="tr" style="padding-left: 4px"><span style="color: #9DA0A8">⌄</span><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="#548AF7" stroke-width="1.3" aria-hidden="true"><rect x="2" y="2" width="12" height="4" rx="1"></rect><rect x="2" y="10" width="12" height="4" rx="1"></rect></svg><span style="font-weight: 500">Docker</span><span style="color: #9DA0A8">local · 27.3</span></div>
+            <div class="tr" style="padding-left: 20px"><span style="color: #9DA0A8">⌄</span><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="#B4B8BF" stroke-width="1.3" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"></rect><path d="M2 6.5h12M6 6.5v7"></path></svg><span>dev-stack</span><span style="color: #9DA0A8">compose · 5</span></div>
+            <div class="tr" style="padding-left: 40px; background: #2E436E"><span style="width: 8px; height: 8px; border-radius: 50%; background: #5FB865"></span><span style="flex: 1">api</span><span style="color: #B4B8BF; font-size: 12px">:8080</span></div>
+            <div class="tr" style="padding-left: 40px"><span style="width: 8px; height: 8px; border-radius: 50%; background: #5FB865"></span><span style="flex: 1">web</span><span style="color: #9DA0A8; font-size: 12px">:3000</span></div>
+            <div class="tr" style="padding-left: 40px"><span style="width: 8px; height: 8px; border-radius: 50%; background: #5FB865"></span><span style="flex: 1">postgres</span><span style="color: #9DA0A8; font-size: 12px">healthy</span></div>
+            <div class="tr" style="padding-left: 40px"><span style="width: 8px; height: 8px; border-radius: 50%; background: #E0A33B"></span><span style="flex: 1">worker</span><span style="color: #E0A33B; font-size: 12px">restarting</span></div>
+            <div class="tr" style="padding-left: 40px"><span style="width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid #E55765; box-sizing: border-box"></span><span style="flex: 1; color: #B4B8BF">redis</span><span style="color: #F28B95; font-size: 12px">exited 137</span></div>
+            <div class="tr" style="padding-left: 20px"><span style="color: #9DA0A8">›</span><span style="color: #DFE1E5">Images</span><span style="color: #9DA0A8">14</span></div>
+            <div class="tr" style="padding-left: 20px"><span style="color: #9DA0A8">›</span><span>Volumes</span><span style="color: #9DA0A8">3</span></div>
+            <div class="tr" style="padding-left: 20px"><span style="color: #9DA0A8">›</span><span>Networks</span><span style="color: #9DA0A8">2</span></div>
+
+            <div class="tr" style="padding-left: 4px; margin-top: 6px"><span style="color: #9DA0A8">⌄</span><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="#548AF7" stroke-width="1.3" aria-hidden="true"><path d="M8 1.5l5.6 3.2v6.6L8 14.5l-5.6-3.2V4.7z"></path><circle cx="8" cy="8" r="2"></circle></svg><span style="font-weight: 500">Kubernetes</span><span style="color: #9DA0A8">prod-eu-1</span></div>
+            <div class="tr" style="padding-left: 20px"><span style="color: #9DA0A8">⌄</span><span>checkout</span><span style="color: #9DA0A8">namespace</span></div>
+            <div class="tr" style="padding-left: 36px"><span style="color: #9DA0A8">⌄</span><span>Deployments</span></div>
+            <div class="tr" style="padding-left: 54px"><span style="width: 8px; height: 8px; border-radius: 50%; background: #5FB865"></span><span style="flex: 1">checkout-api</span><span style="color: #9DA0A8; font-size: 12px">3/3</span></div>
+            <div class="tr" style="padding-left: 54px"><span style="width: 8px; height: 8px; border-radius: 50%; background: #E0A33B"></span><span style="flex: 1">payments</span><span style="color: #E0A33B; font-size: 12px">2/3</span></div>
+            <div class="tr" style="padding-left: 54px"><span style="width: 8px; height: 8px; border-radius: 50%; background: #5FB865"></span><span style="flex: 1">cart-worker</span><span style="color: #9DA0A8; font-size: 12px">2/2</span></div>
+            <div class="tr" style="padding-left: 36px"><span style="color: #9DA0A8">›</span><span>Pods</span><span style="color: #9DA0A8">9</span></div>
+            <div class="tr" style="padding-left: 36px"><span style="color: #9DA0A8">›</span><span>Services &amp; Ingress</span><span style="color: #9DA0A8">5</span></div>
+            <div class="tr" style="padding-left: 36px"><span style="color: #9DA0A8">›</span><span>ConfigMaps &amp; Secrets</span><span style="color: #9DA0A8">7</span></div>
+            <div class="tr" style="padding-left: 20px"><span style="color: #9DA0A8">›</span><span style="color: #B4B8BF">staging</span><span style="color: #9DA0A8">namespace</span></div>
+          </div>
+        </section>
+
+        <!-- Editor -->
+        <main style="flex: 999 1 520px; min-width: 0; display: flex; flex-direction: column; background: #1E1F22">
+          <div role="tablist" style="display: flex; align-items: flex-end; height: 38px; padding: 0 6px; gap: 2px; border-bottom: 1px solid #393B40; overflow-x: auto">
+            <button role="tab" aria-selected="true" style="display: flex; align-items: center; gap: 7px; height: 37px; padding: 0 12px; border-bottom: 2px solid #3574F0; color: #FFFFFF">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="#CF8E6D" stroke-width="1.4" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"></rect><path d="M2 6.5h12M6 6.5v7"></path></svg>
+              docker-compose.yml
+              <span style="color: #9DA0A8; font-size: 12px">×</span>
+            </button>
+            <button role="tab" aria-selected="false" style="display: flex; align-items: center; gap: 7px; height: 37px; padding: 0 12px; color: #B4B8BF">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="#548AF7" stroke-width="1.4" aria-hidden="true"><path d="M8 1.5l5.6 3.2v6.6L8 14.5l-5.6-3.2V4.7z"></path></svg>
+              payments/deployment.yaml
+            </button>
+            <button role="tab" aria-selected="false" style="display: flex; align-items: center; gap: 7px; height: 37px; padding: 0 12px; color: #B4B8BF">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="#2AACB8" stroke-width="1.4" aria-hidden="true"><path d="M8 1.5l6 3v7l-6 3-6-3v-7z"></path></svg>
+              api/Dockerfile
+            </button>
+          </div>
+
+          <div style="flex: 1; position: relative; overflow: auto; padding: 8px 0; font-family: 'JetBrains Mono', monospace; font-size: 12.5px; color: #BCBEC4">
+            <div style="position: absolute; top: 12px; right: 18px; display: flex; gap: 10px; font-family: Inter, sans-serif; font-size: 12px">
+              <span style="color: #E0A33B">▲ 1</span><span style="color: #9DA0A8">✓ Compose spec</span>
+            </div>
+            <div class="l"><span class="g">1</span><span class="r"></span><span><span class="k">name</span>: shop-platform</span></div>
+            <div class="l"><span class="g">2</span><span class="r"></span><span></span></div>
+            <div class="l"><span class="g">3</span><span class="r">▶▶</span><span><span class="k">services</span>:</span></div>
+            <div class="l"><span class="g">4</span><span class="r">▶</span><span>  <span class="k">api</span>:</span><span class="hint"><span style="width: 6px; height: 6px; border-radius: 50%; background: #5FB865"></span>running · up 2m · 0.0.0.0:8080</span></div>
+            <div class="l"><span class="g">5</span><span class="r"></span><span>    <span class="k">build</span>: ./api</span></div>
+            <div class="l"><span class="g">6</span><span class="r"></span><span>    <span class="k">image</span>: <span class="s">registry.example.dev/shop/api:1.14.2</span></span></div>
+            <div class="l"><span class="g">7</span><span class="r"></span><span>    <span class="k">ports</span>: [<span class="s">"8080:8080"</span>]</span></div>
+            <div class="l"><span class="g">8</span><span class="r"></span><span>    <span class="k">environment</span>:</span></div>
+            <div class="l" style="background: #26282E"><span class="g" style="color: #DFE1E5">9</span><span class="r"></span><span>      <span class="k">DATABASE_URL</span>: <span class="s">postgres://shop@postgres:5432/shop</span></span></div>
+            <div class="l"><span class="g">10</span><span class="r"></span><span>      <span class="k">REDIS_URL</span>: <span class="s">redis://redis:6379</span></span></div>
+            <div class="l"><span class="g">11</span><span class="r"></span><span>    <span class="k">depends_on</span>:</span></div>
+            <div class="l"><span class="g">12</span><span class="r"></span><span>      <span class="k">postgres</span>: { <span class="k">condition</span>: service_healthy }</span></div>
+            <div class="l"><span class="g">13</span><span class="r"></span><span>    <span class="k">healthcheck</span>:</span></div>
+            <div class="l"><span class="g">14</span><span class="r"></span><span>      <span class="k">test</span>: [<span class="s">"CMD"</span>, <span class="s">"curl"</span>, <span class="s">"-f"</span>, <span class="s">"http://localhost:8080/health"</span>]</span></div>
+                        <div class="l"><span class="g">15</span><span class="r"></span><span></span></div>
+            <div class="l"><span class="g">16</span><span class="r">▶</span><span>  <span class="k">web</span>:</span><span class="hint"><span style="width: 6px; height: 6px; border-radius: 50%; background: #5FB865"></span>running · 0.0.0.0:3000</span></div>
+            <div class="l"><span class="g">17</span><span class="r"></span><span>    <span class="k">image</span>: <span class="s">shop/web:2.3.0</span></span></div>
+            <div class="l"><span class="g">18</span><span class="r"></span><span>    <span class="k">ports</span>: [<span class="s">"3000:3000"</span>]</span></div>
+            <div class="l"><span class="g">19</span><span class="r"></span><span></span></div>
+            <div class="l"><span class="g">20</span><span class="r">▶</span><span>  <span class="k">postgres</span>:</span><span class="hint"><span style="width: 6px; height: 6px; border-radius: 50%; background: #5FB865"></span>healthy · volume pgdata</span></div>
+            <div class="l"><span class="g">21</span><span class="r"></span><span>    <span class="k">image</span>: <span class="s">postgres:16-alpine</span></span></div>
+            <div class="l"><span class="g">22</span><span class="r"></span><span>    <span class="k">volumes</span>: [<span class="s">pgdata:/var/lib/postgresql/data</span>]</span></div>
+            <div class="l"><span class="g">23</span><span class="r"></span><span></span></div>
+            <div class="l"><span class="g">24</span><span class="r">▶</span><span>  <span class="k">redis</span>:</span><span class="hint" style="border-color: #6E3A40"><span style="width: 6px; height: 6px; border-radius: 50%; border: 1.5px solid #E55765; box-sizing: border-box"></span>exited (137) · OOM killed</span></div>
+            <div class="l"><span class="g">25</span><span class="r"></span><span>    <span class="k">image</span>: <span class="s">redis:7.4</span></span></div>
+            <div class="l"><span class="g">26</span><span class="r" style="color: #E0A33B">◆</span><span>    <span class="k">mem_limit</span>: <span class="n" style="text-decoration: underline wavy #E0A33B; text-underline-offset: 3px">64m</span></span><span class="hint" style="color: #E0A33B">Limit below peak usage (212 MB)</span></div>
+          </div>
+
+          <div style="display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 14px; border-top: 1px solid #393B40; font-size: 12px; color: #B4B8BF">
+            services <span style="color: #868A91">›</span> api <span style="color: #868A91">›</span> environment <span style="color: #868A91">›</span> <span style="color: #DFE1E5">DATABASE_URL</span>
+          </div>
+        </main>
+
+        <!-- Inspector -->
+        <aside aria-label="Inspector" style="flex: 1 0 276px; max-width: 300px; display: flex; flex-direction: column; background: #2B2D30; border-left: 1px solid #1E1F22">
+          <div style="display: flex; align-items: center; height: 38px; padding: 0 12px; gap: 8px">
+            <span style="font-weight: 600; flex: 1">Inspector</span>
+            <span style="font-size: 12px; color: #B4B8BF">container</span>
+          </div>
+          <div style="padding: 4px 14px 14px; display: flex; flex-direction: column; gap: 14px; overflow: auto">
+            <div style="display: flex; align-items: center; gap: 10px">
+              <div style="width: 34px; height: 34px; border-radius: 8px; background: #253A2A; display: flex; align-items: center; justify-content: center"><svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="#5FB865" stroke-width="1.3" aria-hidden="true"><path d="M8 1.5l6 3v7l-6 3-6-3v-7z"></path><path d="M2 4.5l6 3 6-3M8 7.5v7"></path></svg></div>
+              <div style="display: flex; flex-direction: column; gap: 2px">
+                <span style="font-weight: 600; font-size: 14px">shop-platform-api-1</span>
+                <span style="font-size: 12px; color: #5FB865">● Running · healthy · up 2m 14s</span>
+              </div>
+            </div>
+
+            <div style="display: grid; grid-template-columns: 76px minmax(0, 1fr); row-gap: 7px; font-size: 12px">
+              <span style="color: #9DA0A8">Image</span><span style="font-family: 'JetBrains Mono', monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">shop/api:1.14.2</span>
+              <span style="color: #9DA0A8">Digest</span><span style="font-family: 'JetBrains Mono', monospace">sha256:9f3c…a71e</span>
+              <span style="color: #9DA0A8">Ports</span><span style="font-family: 'JetBrains Mono', monospace">8080 → 8080/tcp</span>
+              <span style="color: #9DA0A8">Network</span><span>shop-platform_default</span>
+              <span style="color: #9DA0A8">Restart</span><span>unless-stopped</span>
+            </div>
+
+            <div style="display: flex; flex-direction: column; gap: 10px; padding-top: 12px; border-top: 1px solid #393B40">
+              <div style="display: flex; flex-direction: column; gap: 5px">
+                <div style="display: flex; font-size: 12px"><span style="flex: 1; color: #9DA0A8">CPU</span><span>12.4%</span></div>
+                <div style="height: 4px; background: #393B40; border-radius: 2px"><div style="width: 12.4%; height: 4px; background: #548AF7; border-radius: 2px"></div></div>
+              </div>
+              <div style="display: flex; flex-direction: column; gap: 5px">
+                <div style="display: flex; font-size: 12px"><span style="flex: 1; color: #9DA0A8">Memory</span><span>186 / 512 MB</span></div>
+                <div style="height: 4px; background: #393B40; border-radius: 2px"><div style="width: 36%; height: 4px; background: #548AF7; border-radius: 2px"></div></div>
+              </div>
+              <div style="display: flex; font-size: 12px"><span style="flex: 1; color: #9DA0A8">Net I/O</span><span>4.2 MB ↓  1.1 MB ↑</span></div>
+            </div>
+
+            <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; padding-top: 12px; border-top: 1px solid #393B40">
+              <button style="height: 30px; border-radius: 6px; background: #3574F0; color: #FFFFFF; font-weight: 500; font-size: 12px">Exec shell</button>
+              <button style="height: 30px; border-radius: 6px; border: 1px solid #4E5157; font-size: 12px">Restart</button>
+              <button style="height: 30px; border-radius: 6px; border: 1px solid #4E5157; font-size: 12px">Stop</button>
+              <button style="height: 30px; border-radius: 6px; border: 1px solid #4E5157; font-size: 12px">Files…</button>
+            </div>
+
+            <div style="display: flex; flex-direction: column; gap: 6px; padding: 10px; border-radius: 6px; background: #3D3223; font-size: 12px; line-height: 17px">
+              <span style="color: #F2C46B; font-weight: 600">payments 2/3 ready</span>
+              <span style="color: #E6D3B3">payments-7f9c-x2kq in CrashLoopBackOff, 6 restarts.</span>
+              <a href="#" style="color: #F2C46B">Show pod events</a>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      <!-- Bottom tool window: Logs -->
+      <section aria-label="Logs" style="height: 244px; flex: none; display: flex; flex-direction: column; background: #2B2D30; border-top: 1px solid #1E1F22">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-height: 36px; padding: 0 10px">
+          <span style="font-weight: 600; margin-right: 10px">Logs</span>
+          <button style="height: 26px; padding: 0 10px; border-radius: 5px; background: #43454A; color: #FFFFFF; font-size: 12px">dev-stack</button>
+          <button style="height: 26px; padding: 0 10px; border-radius: 5px; color: #B4B8BF; font-size: 12px">Terminal</button>
+          <button style="height: 26px; padding: 0 10px; border-radius: 5px; color: #B4B8BF; font-size: 12px">K8s events</button>
+          <button style="height: 26px; padding: 0 10px; border-radius: 5px; color: #B4B8BF; font-size: 12px">Problems <span style="color: #E0A33B">2</span></button>
+          <div style="flex: 1"></div>
+          <div style="display: flex; gap: 4px; font-size: 12px">
+            <span style="padding: 2px 8px; border-radius: 10px; background: #2E436E; color: #DFE1E5">api</span>
+            <span style="padding: 2px 8px; border-radius: 10px; background: #2E436E; color: #DFE1E5">worker</span>
+            <span style="padding: 2px 8px; border-radius: 10px; background: #2E436E; color: #DFE1E5">redis</span>
+            <span style="padding: 2px 8px; border-radius: 10px; border: 1px solid #4E5157; color: #B4B8BF">+3</span>
+          </div>
+          <label style="display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 8px; margin-left: 6px; border: 1px solid #4E5157; border-radius: 5px; color: #9DA0A8; font-size: 12px; width: 150px">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="7" cy="7" r="4.5"></circle><path d="M10.5 10.5l3.5 3.5"></path></svg>
+            <input placeholder="Filter logs" aria-label="Filter logs" style="flex: 1; min-width: 0; background: none; border: 0; outline: 0; color: #DFE1E5; font: inherit">
+          </label>
+        </div>
+        <div style="flex: 1; overflow: auto; padding: 4px 14px 8px; font-family: 'JetBrains Mono', monospace; font-size: 12px; line-height: 21px; background: #1E1F22; white-space: pre">
+<div><span style="color: #868A91">23:18:02.114</span>  <span style="color: #6AAB73">api     </span>  <span style="color: #548AF7">INFO </span> Listening on 0.0.0.0:8080 (pid 1)</div>
+<div><span style="color: #868A91">23:18:02.391</span>  <span style="color: #C77DBB">postgres</span>  <span style="color: #548AF7">LOG  </span> database system is ready to accept connections</div>
+<div><span style="color: #868A91">23:18:03.007</span>  <span style="color: #2AACB8">web     </span>  <span style="color: #548AF7">INFO </span> ready - started server on 0.0.0.0:3000</div>
+<div><span style="color: #868A91">23:18:05.220</span>  <span style="color: #6AAB73">api     </span>  <span style="color: #548AF7">INFO </span> GET /health 200 3ms</div>
+<div style="background: #3D3223"><span style="color: #868A91">23:18:07.845</span>  <span style="color: #CF8E6D">redis   </span>  <span style="color: #E0A33B">WARN </span> Out of memory: allocated 212M exceeds limit 64M</div>
+<div style="background: #3D2A2E"><span style="color: #868A91">23:18:07.901</span>  <span style="color: #CF8E6D">redis   </span>  <span style="color: #F28B95">EXIT </span> container exited with code 137 (OOMKilled)</div>
+<div style="background: #3D2A2E"><span style="color: #868A91">23:18:09.010</span>  <span style="color: #E6C07B">worker  </span>  <span style="color: #F28B95">ERROR</span> dial tcp redis:6379: connection refused, retrying (3/5)</div>
+<div><span style="color: #868A91">23:18:10.552</span>  <span style="color: #6AAB73">api     </span>  <span style="color: #548AF7">INFO </span> GET /api/cart/4411 200 18ms</div>
+<div><span style="color: #868A91">23:18:11.003</span>  <span style="color: #E6C07B">worker  </span>  <span style="color: #E0A33B">WARN </span> restart policy: on-failure, attempt 4</div>
+        </div>
+      </section>
+    </div>
+
+    <!-- Right stripe -->
+    <nav aria-label="Side tool windows" style="width: 40px; flex: none; display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 6px 0; background: #2B2D30; border-left: 1px solid #1E1F22">
+      <button class="st" aria-label="Inspector" style="width: 32px; background: #43454A; color: #FFFFFF"><svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="2" y="2" width="12" height="12" rx="1.5"></rect><path d="M10 2v12"></path></svg></button>
+      <button class="st" aria-label="Notifications" style="width: 32px"><svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M4 11V7a4 4 0 018 0v4l1.5 1.5h-11zM6.5 14h3"></path></svg></button>
+    </nav>
+  </div>
+
+  <!-- Status bar -->
+  <footer style="display: flex; flex-wrap: wrap; align-items: center; gap: 16px; min-height: 26px; padding: 0 12px; background: #2B2D30; border-top: 1px solid #1E1F22; font-size: 12px; color: #B4B8BF">
+    <span style="display: flex; align-items: center; gap: 6px"><span style="width: 7px; height: 7px; border-radius: 50%; background: #5FB865"></span>Docker Engine 27.3 · local</span>
+    <span>k8s: prod-eu-1 / checkout</span>
+    <span>4 running · 1 exited · 1 restarting</span>
+    <div style="flex: 1"></div>
+    <span>9:28</span><span>LF</span><span>UTF-8</span><span>2 spaces</span><span>Compose Spec</span>
+    <span style="display: flex; align-items: center; gap: 6px"><span style="width: 60px; height: 6px; border-radius: 3px; background: #393B40; display: inline-block"><span style="width: 42%; height: 6px; border-radius: 3px; background: #6F737A; display: block"></span></span>1.2 of 4 GB</span>
+  </footer>
+</div>
+</body>
+</html>

@@ -1,0 +1,309 @@
+//! Events flowing from backends to the store, and the sink they are sent through.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::mpsc;
+
+use crate::health::Health;
+use crate::ids::{BackendId, CommandId, ResourceId};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceSnapshot {
+    pub id: ResourceId,
+    #[serde(default)]
+    pub parent: Option<ResourceId>,
+    pub name: String,
+    pub health: Health,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub detail: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StatsSample {
+    pub at: jiff::Timestamp,
+    pub cpu_percent: f32,
+    pub mem_bytes: u64,
+    #[serde(default)]
+    pub mem_limit_bytes: Option<u64>,
+    pub net_rx_bytes: u64,
+    pub net_tx_bytes: u64,
+}
+
+/// Drives log line colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLevel {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+    /// Also the target for unrecognised strings from newer producers.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogStream {
+    Stdout,
+    Stderr,
+    System,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogLine {
+    pub at: jiff::Timestamp,
+    pub stream: LogStream,
+    pub level: LogLevel,
+    /// Display label override, e.g. "LOG", "EXIT".
+    #[serde(default)]
+    pub tag: Option<String>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ConnState {
+    Connecting,
+    /// e.g. server "Docker Engine", version "27.3".
+    Connected {
+        server: String,
+        version: String,
+    },
+    Disconnected {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
+#[serde(tag = "type", content = "detail", rename_all = "snake_case")]
+pub enum BackendError {
+    #[error("resource not found: {0:?}")]
+    NotFound(ResourceId),
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+    #[error("failed: {0}")]
+    Failed(String),
+    #[error("backend disconnected")]
+    Disconnected,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum BackendEvent {
+    Upsert(ResourceSnapshot),
+    Removed(ResourceId),
+    Stats(ResourceId, StatsSample),
+    Log(ResourceId, LogLine),
+    Connection(BackendId, ConnState),
+    CommandDone(CommandId, Result<(), BackendError>),
+}
+
+/// The receiving end of the event channel was dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("event channel closed")]
+pub struct SinkClosed;
+
+/// Sender half handed to backends. Use [`EventSink::send`] for state-bearing events
+/// (Upsert/Removed/Connection/CommandDone) and [`EventSink::send_lossy`] for high-volume
+/// ones (Log/Stats).
+#[derive(Debug, Clone)]
+pub struct EventSink {
+    tx: mpsc::Sender<BackendEvent>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl EventSink {
+    pub fn channel(cap: usize) -> (EventSink, mpsc::Receiver<BackendEvent>) {
+        let (tx, rx) = mpsc::channel(cap);
+        (
+            EventSink {
+                tx,
+                dropped: Arc::new(AtomicU64::new(0)),
+            },
+            rx,
+        )
+    }
+
+    /// True once the receiving end has been dropped.
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    /// Lossless send; waits for capacity.
+    pub async fn send(&self, ev: BackendEvent) -> Result<(), SinkClosed> {
+        self.tx.send(ev).await.map_err(|_| SinkClosed)
+    }
+
+    /// Non-blocking send. When the channel is full the event is dropped, counted, and
+    /// `false` is returned. Also returns `false` if the channel is closed.
+    pub fn send_lossy(&self, ev: BackendEvent) -> bool {
+        match self.tx.try_send(ev) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    /// Number of events dropped by `send_lossy` because the channel was full.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::ResourceKind;
+
+    fn rid(key: &str) -> ResourceId {
+        ResourceId::new(
+            &BackendId("docker:local".into()),
+            ResourceKind::Container,
+            key,
+        )
+    }
+
+    fn log(text: &str) -> BackendEvent {
+        BackendEvent::Log(
+            rid("a"),
+            LogLine {
+                at: jiff::Timestamp::UNIX_EPOCH,
+                stream: LogStream::Stdout,
+                level: LogLevel::Info,
+                tag: None,
+                text: text.into(),
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn lossy_drops_and_counts_when_full() {
+        let (sink, mut rx) = EventSink::channel(2);
+        assert!(sink.send_lossy(log("1")));
+        assert!(sink.send_lossy(log("2")));
+        assert!(!sink.send_lossy(log("3")));
+        assert!(!sink.send_lossy(log("4")));
+        assert_eq!(sink.dropped(), 2);
+        assert_eq!(sink.clone().dropped(), 2);
+        assert_eq!(rx.recv().await, Some(log("1")));
+        assert!(sink.send_lossy(log("5")));
+    }
+
+    #[tokio::test]
+    async fn send_fails_when_closed() {
+        let (sink, rx) = EventSink::channel(1);
+        drop(rx);
+        assert_eq!(sink.send(log("x")).await, Err(SinkClosed));
+        assert!(!sink.send_lossy(log("x")));
+        assert_eq!(sink.dropped(), 0);
+    }
+
+    #[tokio::test]
+    async fn is_closed_reflects_receiver() {
+        let (sink, rx) = EventSink::channel(1);
+        assert!(!sink.is_closed());
+        drop(rx);
+        assert!(sink.is_closed());
+        assert!(sink.clone().is_closed());
+    }
+
+    #[test]
+    fn log_level_unknown_string() {
+        let l: LogLevel = serde_json::from_str("\"verbose\"").unwrap();
+        assert_eq!(l, LogLevel::Unknown);
+        let l: LogLevel = serde_json::from_str("\"warn\"").unwrap();
+        assert_eq!(l, LogLevel::Warn);
+    }
+
+    #[test]
+    fn stats_and_health_roundtrip() {
+        let evs = vec![
+            BackendEvent::Stats(
+                rid("a"),
+                StatsSample {
+                    at: jiff::Timestamp::UNIX_EPOCH,
+                    cpu_percent: 12.5,
+                    mem_bytes: 1024,
+                    mem_limit_bytes: Some(4096),
+                    net_rx_bytes: 1,
+                    net_tx_bytes: 2,
+                },
+            ),
+            BackendEvent::Upsert(ResourceSnapshot {
+                id: rid("a"),
+                parent: None,
+                name: "a".into(),
+                health: Health::Degraded { ready: 1, want: 3 },
+                labels: BTreeMap::new(),
+                detail: serde_json::Value::Null,
+            }),
+            BackendEvent::Upsert(ResourceSnapshot {
+                id: rid("b"),
+                parent: None,
+                name: "b".into(),
+                health: Health::CrashLoop { restarts: 7 },
+                labels: BTreeMap::new(),
+                detail: serde_json::Value::Null,
+            }),
+        ];
+        for ev in evs {
+            let json = serde_json::to_string(&ev).unwrap();
+            let back: BackendEvent = serde_json::from_str(&json).unwrap();
+            assert_eq!(ev, back, "json: {json}");
+        }
+    }
+
+    #[test]
+    fn missing_optional_fields_default() {
+        let json = r#"{"id":{"backend":"docker:local","kind":"container","key":"a"},"name":"a","health":{"type":"running"}}"#;
+        let s: ResourceSnapshot = serde_json::from_str(json).unwrap();
+        assert_eq!(s.parent, None);
+        assert!(s.labels.is_empty());
+        assert_eq!(s.detail, serde_json::Value::Null);
+    }
+
+    #[test]
+    fn backend_event_serde_roundtrip() {
+        let evs = vec![
+            BackendEvent::Upsert(ResourceSnapshot {
+                id: rid("a"),
+                parent: None,
+                name: "a".into(),
+                health: Health::Exited {
+                    code: 137,
+                    oom: true,
+                },
+                labels: BTreeMap::from([("k".to_string(), "v".to_string())]),
+                detail: serde_json::json!({"image": "redis:7.4"}),
+            }),
+            BackendEvent::Removed(rid("a")),
+            log("hello"),
+            BackendEvent::Connection(
+                BackendId("docker:local".into()),
+                ConnState::Connected {
+                    server: "Docker Engine".into(),
+                    version: "27.3".into(),
+                },
+            ),
+            BackendEvent::CommandDone(CommandId(1), Ok(())),
+            BackendEvent::CommandDone(CommandId(2), Err(BackendError::NotFound(rid("z")))),
+            BackendEvent::CommandDone(CommandId(3), Err(BackendError::Disconnected)),
+        ];
+        for ev in evs {
+            let json = serde_json::to_string(&ev).unwrap();
+            let back: BackendEvent = serde_json::from_str(&json).unwrap();
+            assert_eq!(ev, back, "json: {json}");
+        }
+    }
+}

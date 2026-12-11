@@ -1,0 +1,867 @@
+//! In-memory store of the unified resource tree, fed by [`BackendEvent`]s.
+//!
+//! All methods are synchronous and callable from any thread. Views subscribe to
+//! [`StoreChange`] notifications and re-read what they display. A subscriber that falls
+//! behind receives `RecvError::Lagged`; on that error the view must do a full re-read
+//! instead of relying on individual notifications.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+
+use parking_lot::RwLock;
+use tokio::sync::{broadcast, mpsc};
+
+use crate::event::{BackendError, BackendEvent, ConnState, LogLine, ResourceSnapshot, StatsSample};
+use crate::health::HealthClass;
+use crate::ids::{BackendId, CommandId, ResourceId, ResourceKind};
+
+#[derive(Debug, Clone)]
+pub struct StoreConfig {
+    pub log_cap: usize,
+    pub stats_cap: usize,
+    pub change_buffer: usize,
+    /// Max stored command results; oldest evicted first.
+    pub command_cap: usize,
+    /// Max remembered removed ids (late Log/Stats for them are ignored).
+    pub tombstone_cap: usize,
+}
+
+impl Default for StoreConfig {
+    fn default() -> Self {
+        Self {
+            log_cap: 20_000,
+            stats_cap: 600,
+            change_buffer: 1024,
+            command_cap: 1024,
+            tombstone_cap: 4096,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum StoreChange {
+    Upserted(ResourceId),
+    Removed(ResourceId),
+    Stats(ResourceId),
+    Logs(ResourceId),
+    Connection(BackendId),
+    CommandDone(CommandId),
+}
+
+#[derive(Default)]
+struct Inner {
+    resources: HashMap<ResourceId, ResourceSnapshot>,
+    /// parent -> children. The parent need not exist (yet).
+    children: HashMap<ResourceId, BTreeSet<ResourceId>>,
+    logs: HashMap<ResourceId, VecDeque<LogLine>>,
+    stats: HashMap<ResourceId, VecDeque<StatsSample>>,
+    connections: BTreeMap<BackendId, ConnState>,
+    commands: HashMap<CommandId, Result<(), BackendError>>,
+    command_order: VecDeque<CommandId>,
+    tombstones: HashSet<ResourceId>,
+    tombstone_order: VecDeque<ResourceId>,
+    version: u64,
+}
+
+impl Inner {
+    fn unindex(&mut self, parent: &ResourceId, child: &ResourceId) {
+        if let Some(set) = self.children.get_mut(parent) {
+            set.remove(child);
+            if set.is_empty() {
+                self.children.remove(parent);
+            }
+        }
+    }
+
+    /// All descendants of `id` (excluding `id`), depth first, cycle safe.
+    fn descendants(&self, id: &ResourceId) -> Vec<ResourceId> {
+        let mut out = Vec::new();
+        let mut seen: HashSet<&ResourceId> = HashSet::new();
+        seen.insert(id);
+        let mut stack = vec![id];
+        while let Some(cur) = stack.pop() {
+            if let Some(kids) = self.children.get(cur) {
+                for k in kids.iter().rev() {
+                    if seen.insert(k) {
+                        out.push(k.clone());
+                        stack.push(k);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn bury(&mut self, id: ResourceId, cap: usize) {
+        if self.tombstones.insert(id.clone()) {
+            self.tombstone_order.push_back(id);
+            while self.tombstone_order.len() > cap.max(1) {
+                if let Some(old) = self.tombstone_order.pop_front() {
+                    self.tombstones.remove(&old);
+                }
+            }
+        }
+    }
+
+    fn sorted(&self, mut ids: Vec<ResourceId>) -> Vec<ResourceId> {
+        ids.sort_by(|a, b| {
+            let name = |i: &ResourceId| self.resources.get(i).map(|r| r.name.clone());
+            (a.kind, name(a), a).cmp(&(b.kind, name(b), b))
+        });
+        ids
+    }
+}
+
+fn push_capped<T>(q: &mut VecDeque<T>, item: T, cap: usize) {
+    q.push_back(item);
+    while q.len() > cap {
+        q.pop_front();
+    }
+}
+
+#[derive(Clone)]
+pub struct Store {
+    inner: Arc<RwLock<Inner>>,
+    changes: broadcast::Sender<StoreChange>,
+    cfg: Arc<StoreConfig>,
+}
+
+impl Store {
+    pub fn new(cfg: StoreConfig) -> Self {
+        let (changes, _) = broadcast::channel(cfg.change_buffer.max(1));
+        Self {
+            inner: Arc::new(RwLock::new(Inner::default())),
+            changes,
+            cfg: Arc::new(cfg),
+        }
+    }
+
+    /// Applies one event, bumps the version, then notifies subscribers.
+    pub fn apply(&self, ev: BackendEvent) {
+        let mut notes: Vec<StoreChange> = Vec::new();
+        {
+            let mut g = self.inner.write();
+            self.apply_locked(&mut g, ev, &mut notes);
+        }
+        for n in notes {
+            // No receivers is fine.
+            let _ = self.changes.send(n);
+        }
+    }
+
+    /// Applies all events under one write lock, then notifies subscribers. `Logs(id)` and
+    /// `Stats(id)` are sent once per id per batch; other changes are kept in order.
+    pub fn apply_batch(&self, events: impl IntoIterator<Item = BackendEvent>) {
+        let mut notes: Vec<StoreChange> = Vec::new();
+        {
+            let mut g = self.inner.write();
+            for ev in events {
+                self.apply_locked(&mut g, ev, &mut notes);
+            }
+        }
+        let mut seen: HashSet<StoreChange> = HashSet::new();
+        for n in notes {
+            if matches!(n, StoreChange::Logs(_) | StoreChange::Stats(_)) && !seen.insert(n.clone())
+            {
+                continue;
+            }
+            let _ = self.changes.send(n);
+        }
+    }
+
+    fn apply_locked(&self, g: &mut Inner, ev: BackendEvent, notes: &mut Vec<StoreChange>) {
+        {
+            g.version += 1;
+            match ev {
+                BackendEvent::Upsert(snap) => {
+                    let id = snap.id.clone();
+                    let old_parent = g.resources.get(&id).and_then(|r| r.parent.clone());
+                    if old_parent != snap.parent {
+                        if let Some(p) = old_parent {
+                            g.unindex(&p, &id);
+                        }
+                        if let Some(p) = &snap.parent {
+                            g.children.entry(p.clone()).or_default().insert(id.clone());
+                        }
+                    }
+                    g.tombstones.remove(&id);
+                    g.resources.insert(id.clone(), snap);
+                    notes.push(StoreChange::Upserted(id));
+                }
+                BackendEvent::Removed(id) => {
+                    let mut all = g.descendants(&id);
+                    all.insert(0, id);
+                    for rid in all {
+                        let existed = g.resources.remove(&rid);
+                        if let Some(parent) = existed.and_then(|r| r.parent) {
+                            g.unindex(&parent, &rid);
+                        }
+                        g.children.remove(&rid);
+                        g.logs.remove(&rid);
+                        g.stats.remove(&rid);
+                        g.bury(rid.clone(), self.cfg.tombstone_cap);
+                        notes.push(StoreChange::Removed(rid));
+                    }
+                }
+                BackendEvent::Stats(id, _) | BackendEvent::Log(id, _)
+                    if g.tombstones.contains(&id) =>
+                {
+                    tracing::trace!(?id, "ignoring late event for removed resource");
+                }
+                BackendEvent::Stats(id, sample) => {
+                    let cap = self.cfg.stats_cap;
+                    push_capped(g.stats.entry(id.clone()).or_default(), sample, cap);
+                    notes.push(StoreChange::Stats(id));
+                }
+                BackendEvent::Log(id, line) => {
+                    let cap = self.cfg.log_cap;
+                    push_capped(g.logs.entry(id.clone()).or_default(), line, cap);
+                    notes.push(StoreChange::Logs(id));
+                }
+                BackendEvent::Connection(b, state) => {
+                    g.connections.insert(b.clone(), state);
+                    notes.push(StoreChange::Connection(b));
+                }
+                BackendEvent::CommandDone(id, res) => {
+                    if g.commands.insert(id, res).is_none() {
+                        g.command_order.push_back(id);
+                        while g.command_order.len() > self.cfg.command_cap.max(1) {
+                            if let Some(old) = g.command_order.pop_front() {
+                                g.commands.remove(&old);
+                            }
+                        }
+                    }
+                    notes.push(StoreChange::CommandDone(id));
+                }
+            }
+        }
+    }
+
+    pub fn get(&self, id: &ResourceId) -> Option<ResourceSnapshot> {
+        self.inner.read().resources.get(id).cloned()
+    }
+
+    /// Children of `parent` that exist, sorted by (kind, name).
+    pub fn children(&self, parent: &ResourceId) -> Vec<ResourceId> {
+        let g = self.inner.read();
+        let ids = g
+            .children
+            .get(parent)
+            .map(|s| {
+                s.iter()
+                    .filter(|i| g.resources.contains_key(i))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        g.sorted(ids)
+    }
+
+    /// Resources of `backend` without a parent, sorted by (kind, name).
+    pub fn roots(&self, backend: &BackendId) -> Vec<ResourceId> {
+        let g = self.inner.read();
+        let ids = g
+            .resources
+            .values()
+            .filter(|r| r.parent.is_none() && &r.id.backend == backend)
+            .map(|r| r.id.clone())
+            .collect();
+        g.sorted(ids)
+    }
+
+    pub fn by_kind(&self, backend: &BackendId, kind: ResourceKind) -> Vec<ResourceId> {
+        let g = self.inner.read();
+        let ids = g
+            .resources
+            .keys()
+            .filter(|i| &i.backend == backend && i.kind == kind)
+            .cloned()
+            .collect();
+        g.sorted(ids)
+    }
+
+    /// Backends known through resources or connection state.
+    pub fn backends(&self) -> Vec<BackendId> {
+        let g = self.inner.read();
+        let mut set: BTreeSet<BackendId> = g.connections.keys().cloned().collect();
+        set.extend(g.resources.keys().map(|i| i.backend.clone()));
+        set.into_iter().collect()
+    }
+
+    pub fn connection(&self, backend: &BackendId) -> Option<ConnState> {
+        self.inner.read().connections.get(backend).cloned()
+    }
+
+    /// Log lines of one resource, oldest first.
+    pub fn logs(&self, id: &ResourceId) -> Vec<LogLine> {
+        let g = self.inner.read();
+        g.logs
+            .get(id)
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Logs of the resource and all its descendants merged, sorted by time (stable).
+    pub fn logs_subtree(&self, id: &ResourceId) -> Vec<(ResourceId, LogLine)> {
+        let g = self.inner.read();
+        let mut ids = vec![id.clone()];
+        ids.extend(g.descendants(id));
+        let mut out: Vec<(ResourceId, LogLine)> = Vec::new();
+        for rid in ids {
+            if let Some(q) = g.logs.get(&rid) {
+                out.extend(q.iter().map(|l| (rid.clone(), l.clone())));
+            }
+        }
+        out.sort_by_key(|(_, l)| l.at);
+        out
+    }
+
+    pub fn stats(&self, id: &ResourceId) -> Vec<StatsSample> {
+        let g = self.inner.read();
+        g.stats
+            .get(id)
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn stats_peak_mem(&self, id: &ResourceId) -> Option<u64> {
+        let g = self.inner.read();
+        g.stats.get(id)?.iter().map(|s| s.mem_bytes).max()
+    }
+
+    pub fn latest_stats(&self, id: &ResourceId) -> Option<StatsSample> {
+        let g = self.inner.read();
+        g.stats.get(id)?.back().cloned()
+    }
+
+    pub fn counts_by_health(
+        &self,
+        backend: &BackendId,
+        kind: ResourceKind,
+    ) -> BTreeMap<HealthClass, usize> {
+        let g = self.inner.read();
+        let mut out = BTreeMap::new();
+        for r in g.resources.values() {
+            if &r.id.backend == backend && r.id.kind == kind {
+                *out.entry(r.health.class()).or_insert(0) += 1;
+            }
+        }
+        out
+    }
+
+    pub fn command_result(&self, id: CommandId) -> Option<Result<(), BackendError>> {
+        self.inner.read().commands.get(&id).cloned()
+    }
+
+    /// Monotonic counter bumped on every applied event.
+    pub fn version(&self) -> u64 {
+        self.inner.read().version
+    }
+
+    /// Subscribes to change notifications. On `RecvError::Lagged` do a full re-read.
+    pub fn subscribe(&self) -> broadcast::Receiver<StoreChange> {
+        self.changes.subscribe()
+    }
+}
+
+/// Applies events from `rx` to `store` until the channel closes.
+pub async fn pump(store: Store, mut rx: mpsc::Receiver<BackendEvent>) {
+    while let Some(first) = rx.recv().await {
+        let mut batch = vec![first];
+        while batch.len() < 257 {
+            match rx.try_recv() {
+                Ok(ev) => batch.push(ev),
+                Err(_) => break,
+            }
+        }
+        store.apply_batch(batch);
+    }
+    tracing::debug!("store pump finished: event channel closed");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{LogLevel, LogStream};
+    use crate::health::Health;
+    use pretty_assertions::assert_eq;
+    use tokio::sync::broadcast::error::RecvError;
+
+    fn bid() -> BackendId {
+        BackendId("docker:local".into())
+    }
+
+    fn rid(kind: ResourceKind, key: &str) -> ResourceId {
+        ResourceId::new(&bid(), kind, key)
+    }
+
+    fn snap(
+        kind: ResourceKind,
+        key: &str,
+        parent: Option<&ResourceId>,
+        health: Health,
+    ) -> ResourceSnapshot {
+        ResourceSnapshot {
+            id: rid(kind, key),
+            parent: parent.cloned(),
+            name: key.to_string(),
+            health,
+            labels: BTreeMap::new(),
+            detail: serde_json::Value::Null,
+        }
+    }
+
+    fn at(sec: i64) -> jiff::Timestamp {
+        jiff::Timestamp::from_second(sec).unwrap()
+    }
+
+    fn line(sec: i64, text: &str) -> LogLine {
+        LogLine {
+            at: at(sec),
+            stream: LogStream::Stdout,
+            level: LogLevel::Info,
+            tag: None,
+            text: text.into(),
+        }
+    }
+
+    fn sample(sec: i64, mem: u64) -> StatsSample {
+        StatsSample {
+            at: at(sec),
+            cpu_percent: 1.0,
+            mem_bytes: mem,
+            mem_limit_bytes: None,
+            net_rx_bytes: 0,
+            net_tx_bytes: 0,
+        }
+    }
+
+    fn store() -> Store {
+        Store::new(StoreConfig::default())
+    }
+
+    /// project -> svc -> container
+    fn tree(s: &Store) -> (ResourceId, ResourceId, ResourceId) {
+        let p = snap(ResourceKind::ComposeProject, "proj", None, Health::Running);
+        let sv = snap(
+            ResourceKind::ComposeService,
+            "proj/api",
+            Some(&p.id),
+            Health::Healthy,
+        );
+        let c = snap(ResourceKind::Container, "c1", Some(&sv.id), Health::Healthy);
+        let ids = (p.id.clone(), sv.id.clone(), c.id.clone());
+        for x in [p, sv, c] {
+            s.apply(BackendEvent::Upsert(x));
+        }
+        ids
+    }
+
+    #[test]
+    fn get_children_roots() {
+        let s = store();
+        let (p, sv, c) = tree(&s);
+        assert_eq!(s.get(&c).unwrap().name, "c1");
+        assert_eq!(s.roots(&bid()), vec![p.clone()]);
+        assert_eq!(s.children(&p), vec![sv.clone()]);
+        assert_eq!(s.children(&sv), vec![c.clone()]);
+        assert_eq!(s.by_kind(&bid(), ResourceKind::Container), vec![c]);
+        assert_eq!(s.backends(), vec![bid()]);
+        assert_eq!(s.version(), 3);
+    }
+
+    #[test]
+    fn children_sorted_by_kind_then_name() {
+        let s = store();
+        let p = snap(ResourceKind::Namespace, "ns", None, Health::Running);
+        s.apply(BackendEvent::Upsert(p.clone()));
+        for (k, n) in [
+            (ResourceKind::Pod, "b"),
+            (ResourceKind::Deployment, "z"),
+            (ResourceKind::Pod, "a"),
+        ] {
+            s.apply(BackendEvent::Upsert(snap(
+                k,
+                n,
+                Some(&p.id),
+                Health::Running,
+            )));
+        }
+        let keys: Vec<_> = s.children(&p.id).into_iter().map(|i| i.key).collect();
+        assert_eq!(keys, vec!["z", "a", "b"]);
+    }
+
+    #[test]
+    fn reparent_moves_in_index() {
+        let s = store();
+        let (p, sv, c) = tree(&s);
+        let other = snap(
+            ResourceKind::ComposeService,
+            "proj/web",
+            Some(&p),
+            Health::Running,
+        );
+        s.apply(BackendEvent::Upsert(other.clone()));
+        let mut moved = s.get(&c).unwrap();
+        moved.parent = Some(other.id.clone());
+        s.apply(BackendEvent::Upsert(moved));
+        assert_eq!(s.children(&sv), vec![]);
+        assert_eq!(s.children(&other.id), vec![c]);
+    }
+
+    #[test]
+    fn child_before_parent() {
+        let s = store();
+        let p = rid(ResourceKind::ComposeProject, "late");
+        let c = snap(ResourceKind::Container, "c", Some(&p), Health::Running);
+        s.apply(BackendEvent::Upsert(c.clone()));
+        assert_eq!(s.children(&p), vec![c.id.clone()]);
+        s.apply(BackendEvent::Upsert(snap(
+            ResourceKind::ComposeProject,
+            "late",
+            None,
+            Health::Running,
+        )));
+        assert_eq!(s.roots(&bid()), vec![p.clone()]);
+        assert_eq!(s.children(&p), vec![c.id]);
+    }
+
+    #[test]
+    fn remove_cascades() {
+        let s = store();
+        let (p, sv, c) = tree(&s);
+        s.apply(BackendEvent::Log(c.clone(), line(1, "x")));
+        s.apply(BackendEvent::Stats(c.clone(), sample(1, 5)));
+        let mut rx = s.subscribe();
+        s.apply(BackendEvent::Removed(sv.clone()));
+        assert!(s.get(&sv).is_none());
+        assert!(s.get(&c).is_none());
+        assert!(s.get(&p).is_some());
+        assert_eq!(s.children(&p), vec![]);
+        assert_eq!(s.logs(&c), vec![]);
+        assert_eq!(s.stats(&c), vec![]);
+        assert_eq!(s.stats_peak_mem(&c), None);
+        let mut removed = vec![];
+        while let Ok(ch) = rx.try_recv() {
+            removed.push(ch);
+        }
+        assert_eq!(
+            removed,
+            vec![StoreChange::Removed(sv), StoreChange::Removed(c)]
+        );
+    }
+
+    #[test]
+    fn log_cap() {
+        let s = Store::new(StoreConfig {
+            log_cap: 3,
+            ..StoreConfig::default()
+        });
+        let id = rid(ResourceKind::Container, "c");
+        for i in 0..5 {
+            s.apply(BackendEvent::Log(id.clone(), line(i, &i.to_string())));
+        }
+        let texts: Vec<_> = s.logs(&id).into_iter().map(|l| l.text).collect();
+        assert_eq!(texts, vec!["2", "3", "4"]);
+    }
+
+    #[test]
+    fn stats_cap_and_peak() {
+        let s = Store::new(StoreConfig {
+            stats_cap: 3,
+            ..StoreConfig::default()
+        });
+        let id = rid(ResourceKind::Container, "c");
+        for (i, m) in [100u64, 900, 200, 300, 400].into_iter().enumerate() {
+            s.apply(BackendEvent::Stats(id.clone(), sample(i as i64, m)));
+        }
+        assert_eq!(s.stats(&id).len(), 3);
+        // 900 has been evicted from the ring.
+        assert_eq!(s.stats_peak_mem(&id), Some(400));
+        assert_eq!(s.latest_stats(&id).unwrap().mem_bytes, 400);
+    }
+
+    #[test]
+    fn peak_mem_within_cap() {
+        let s = store();
+        let id = rid(ResourceKind::Container, "c");
+        for (i, m) in [100u64, 900, 200].into_iter().enumerate() {
+            s.apply(BackendEvent::Stats(id.clone(), sample(i as i64, m)));
+        }
+        assert_eq!(s.stats_peak_mem(&id), Some(900));
+    }
+
+    #[tokio::test]
+    async fn subscription_in_order() {
+        let s = store();
+        let mut rx = s.subscribe();
+        let c = snap(ResourceKind::Container, "c", None, Health::Running);
+        s.apply(BackendEvent::Upsert(c.clone()));
+        s.apply(BackendEvent::Log(c.id.clone(), line(1, "a")));
+        s.apply(BackendEvent::Stats(c.id.clone(), sample(1, 1)));
+        s.apply(BackendEvent::Connection(bid(), ConnState::Connecting));
+        s.apply(BackendEvent::CommandDone(CommandId(1), Ok(())));
+        s.apply(BackendEvent::Removed(c.id.clone()));
+        let want = vec![
+            StoreChange::Upserted(c.id.clone()),
+            StoreChange::Logs(c.id.clone()),
+            StoreChange::Stats(c.id.clone()),
+            StoreChange::Connection(bid()),
+            StoreChange::CommandDone(CommandId(1)),
+            StoreChange::Removed(c.id),
+        ];
+        for w in want {
+            assert_eq!(rx.recv().await.unwrap(), w);
+        }
+    }
+
+    #[tokio::test]
+    async fn lagged_receiver() {
+        let s = Store::new(StoreConfig {
+            change_buffer: 2,
+            ..StoreConfig::default()
+        });
+        let mut rx = s.subscribe();
+        let id = rid(ResourceKind::Container, "c");
+        for i in 0..10 {
+            s.apply(BackendEvent::Log(id.clone(), line(i, "x")));
+        }
+        assert!(matches!(rx.recv().await, Err(RecvError::Lagged(_))));
+        // Full re-read still works.
+        assert_eq!(s.logs(&id).len(), 10);
+    }
+
+    #[test]
+    fn logs_subtree_merge_order() {
+        let s = store();
+        let (p, sv, c) = tree(&s);
+        s.apply(BackendEvent::Log(c.clone(), line(5, "c-5")));
+        s.apply(BackendEvent::Log(sv.clone(), line(3, "sv-3")));
+        s.apply(BackendEvent::Log(p.clone(), line(7, "p-7")));
+        s.apply(BackendEvent::Log(c.clone(), line(3, "c-3")));
+        let got: Vec<_> = s
+            .logs_subtree(&p)
+            .into_iter()
+            .map(|(_, l)| l.text)
+            .collect();
+        // Equal timestamps keep resource-first order (sv before c).
+        assert_eq!(got, vec!["sv-3", "c-3", "c-5", "p-7"]);
+        let got: Vec<_> = s
+            .logs_subtree(&sv)
+            .into_iter()
+            .map(|(i, _)| i.key)
+            .collect();
+        assert_eq!(got, vec!["proj/api", "c1", "c1"]);
+    }
+
+    #[test]
+    fn counts_by_health() {
+        let s = store();
+        for (k, h) in [
+            ("a", Health::Running),
+            ("b", Health::Healthy),
+            ("c", Health::Restarting),
+            (
+                "d",
+                Health::Exited {
+                    code: 1,
+                    oom: false,
+                },
+            ),
+            ("e", Health::Unknown),
+        ] {
+            s.apply(BackendEvent::Upsert(snap(
+                ResourceKind::Container,
+                k,
+                None,
+                h,
+            )));
+        }
+        s.apply(BackendEvent::Upsert(snap(
+            ResourceKind::Image,
+            "i",
+            None,
+            Health::Unknown,
+        )));
+        let counts = s.counts_by_health(&bid(), ResourceKind::Container);
+        assert_eq!(
+            counts,
+            BTreeMap::from([
+                (HealthClass::Ok, 2),
+                (HealthClass::Warn, 1),
+                (HealthClass::Error, 1),
+                (HealthClass::Neutral, 1),
+            ])
+        );
+    }
+
+    #[test]
+    fn command_result_and_connection() {
+        let s = store();
+        assert_eq!(s.command_result(CommandId(1)), None);
+        s.apply(BackendEvent::CommandDone(CommandId(1), Ok(())));
+        s.apply(BackendEvent::CommandDone(
+            CommandId(2),
+            Err(BackendError::Disconnected),
+        ));
+        assert_eq!(s.command_result(CommandId(1)), Some(Ok(())));
+        assert_eq!(
+            s.command_result(CommandId(2)),
+            Some(Err(BackendError::Disconnected))
+        );
+        assert_eq!(s.connection(&bid()), None);
+        s.apply(BackendEvent::Connection(bid(), ConnState::Connecting));
+        assert_eq!(s.connection(&bid()), Some(ConnState::Connecting));
+    }
+
+    #[test]
+    fn command_results_capped() {
+        let s = Store::new(StoreConfig {
+            command_cap: 3,
+            ..StoreConfig::default()
+        });
+        for i in 0..5 {
+            s.apply(BackendEvent::CommandDone(CommandId(i), Ok(())));
+        }
+        assert_eq!(s.command_result(CommandId(0)), None);
+        assert_eq!(s.command_result(CommandId(1)), None);
+        for i in 2..5 {
+            assert_eq!(s.command_result(CommandId(i)), Some(Ok(())));
+        }
+    }
+
+    #[test]
+    fn late_events_after_removed_ignored() {
+        let s = store();
+        let c = snap(ResourceKind::Container, "c", None, Health::Running);
+        s.apply(BackendEvent::Upsert(c.clone()));
+        s.apply(BackendEvent::Removed(c.id.clone()));
+        s.apply(BackendEvent::Log(c.id.clone(), line(1, "late")));
+        s.apply(BackendEvent::Stats(c.id.clone(), sample(1, 1)));
+        assert_eq!(s.logs(&c.id), vec![]);
+        assert_eq!(s.stats(&c.id), vec![]);
+        // Re-upsert clears the tombstone.
+        s.apply(BackendEvent::Upsert(c.clone()));
+        s.apply(BackendEvent::Log(c.id.clone(), line(2, "new")));
+        s.apply(BackendEvent::Stats(c.id.clone(), sample(2, 2)));
+        assert_eq!(s.logs(&c.id).len(), 1);
+        assert_eq!(s.stats(&c.id).len(), 1);
+        // Never-seen ids are still stored.
+        let n = rid(ResourceKind::Container, "never");
+        s.apply(BackendEvent::Log(n.clone(), line(1, "x")));
+        assert_eq!(s.logs(&n).len(), 1);
+    }
+
+    #[test]
+    fn tombstones_capped() {
+        let s = Store::new(StoreConfig {
+            tombstone_cap: 2,
+            ..StoreConfig::default()
+        });
+        let ids: Vec<_> = (0..3)
+            .map(|i| rid(ResourceKind::Container, &format!("c{i}")))
+            .collect();
+        for id in &ids {
+            s.apply(BackendEvent::Removed(id.clone()));
+        }
+        // Oldest tombstone evicted, so its logs are accepted again.
+        s.apply(BackendEvent::Log(ids[0].clone(), line(1, "x")));
+        s.apply(BackendEvent::Log(ids[2].clone(), line(1, "x")));
+        assert_eq!(s.logs(&ids[0]).len(), 1);
+        assert_eq!(s.logs(&ids[2]).len(), 0);
+    }
+
+    #[test]
+    fn batch_dedups_logs_and_stats() {
+        let s = store();
+        let id = rid(ResourceKind::Container, "c");
+        let mut rx = s.subscribe();
+        let mut evs: Vec<_> = (0..100)
+            .map(|i| BackendEvent::Log(id.clone(), line(i, "x")))
+            .collect();
+        evs.push(BackendEvent::Stats(id.clone(), sample(1, 1)));
+        evs.push(BackendEvent::Stats(id.clone(), sample(2, 2)));
+        evs.push(BackendEvent::CommandDone(CommandId(1), Ok(())));
+        s.apply_batch(evs);
+        assert_eq!(s.logs(&id).len(), 100);
+        assert_eq!(s.stats(&id).len(), 2);
+        assert_eq!(s.version(), 103);
+        let mut got = vec![];
+        while let Ok(ch) = rx.try_recv() {
+            got.push(ch);
+        }
+        assert_eq!(
+            got,
+            vec![
+                StoreChange::Logs(id.clone()),
+                StoreChange::Stats(id),
+                StoreChange::CommandDone(CommandId(1)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn pump_batches_and_applies_everything() {
+        let s = store();
+        let id = rid(ResourceKind::Container, "c");
+        let (sink, rx) = crate::event::EventSink::channel(1000);
+        for i in 0..600 {
+            sink.send(BackendEvent::Log(id.clone(), line(i, "x")))
+                .await
+                .unwrap();
+        }
+        drop(sink);
+        pump(s.clone(), rx).await;
+        assert_eq!(s.logs(&id).len(), 600);
+    }
+
+    #[test]
+    fn remove_self_parent_and_cycle() {
+        let s = store();
+        let a = rid(ResourceKind::Container, "a");
+        s.apply(BackendEvent::Upsert(snap(
+            ResourceKind::Container,
+            "a",
+            Some(&a),
+            Health::Running,
+        )));
+        s.apply(BackendEvent::Removed(a.clone()));
+        assert!(s.get(&a).is_none());
+
+        let x = rid(ResourceKind::Container, "x");
+        let y = rid(ResourceKind::Container, "y");
+        s.apply(BackendEvent::Upsert(snap(
+            ResourceKind::Container,
+            "x",
+            Some(&y),
+            Health::Running,
+        )));
+        s.apply(BackendEvent::Upsert(snap(
+            ResourceKind::Container,
+            "y",
+            Some(&x),
+            Health::Running,
+        )));
+        s.apply(BackendEvent::Removed(x.clone()));
+        assert!(s.get(&x).is_none());
+        assert!(s.get(&y).is_none());
+    }
+
+    #[tokio::test]
+    async fn pump_applies_until_closed() {
+        let s = store();
+        let (sink, rx) = crate::event::EventSink::channel(8);
+        let h = tokio::spawn(pump(s.clone(), rx));
+        sink.send(BackendEvent::Upsert(snap(
+            ResourceKind::Container,
+            "c",
+            None,
+            Health::Running,
+        )))
+        .await
+        .unwrap();
+        drop(sink);
+        h.await.unwrap();
+        assert!(s.get(&rid(ResourceKind::Container, "c")).is_some());
+    }
+}

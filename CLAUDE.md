@@ -1,0 +1,39 @@
+# Dockyard
+
+Native desktop IDE for Docker, Docker Compose and Kubernetes, written in Rust, with the look and
+workflow of a JetBrains IDE (New UI, dark theme). Working name: **Dockyard**.
+
+## Read these before larger tasks
+- `docs/UI-SPEC.md`: every screen region, what it is for, the main user workflows, theme tokens
+- `docs/ARCHITECTURE.md`: crates, data flow, backend libraries, the `core` contracts
+- `docs/WORKPLAN.md`: phases, workstreams, current phase, risks, testing strategy
+- `design/mockup.html`: the reference screen (open it in a browser). Match it.
+
+## Current phase
+**Phase 0: contracts + framework spike.** Nothing is built yet. See WORKPLAN.md § Phase 0.
+Update this line when the phase changes.
+
+## Ground rules
+- Cargo workspace. Binary in `app/`, everything else in `crates/<name>`.
+- Every crate depends on `core` contracts, never on another backend crate's internals.
+- Changes to `core` types are **additive** (new variants/fields). Renaming or removing needs an
+  explicit note in `docs/ARCHITECTURE.md` § Contract changes.
+- UI code must run against `FakeBackend` (mockup fixture data) so no Docker/cluster is needed.
+- Backends run on the tokio runtime, never on the UI thread. UI talks to them only through
+  `Command` / `BackendEvent` channels and the store.
+- Do not reimplement Docker Compose: shell out to `docker compose` and read its JSON output.
+- The UI framework is wrapped by `crates/ui`. App code should not import the framework directly
+  outside `ui` and `app`, so a framework swap stays contained.
+- Library versions in the docs were written in Dec 2026 and may be stale: check current
+  versions (`cargo search`, docs.rs) before adding a dependency.
+
+## Commands
+- `cargo build` / `cargo test --workspace`
+- `cargo clippy --workspace -- -D warnings` and `cargo fmt --all` before every commit
+- `cargo run -p app -- --fake` starts the app on FakeBackend (once it exists)
+
+## Style
+- Errors: `thiserror` in libraries, `anyhow` only in `app`.
+- Logging: `tracing`. No `println!` outside tests and examples.
+- Tests next to code; backend integration tests behind the `integration` feature
+  (need Docker / a kind cluster).

@@ -1,0 +1,1740 @@
+{
+ "backends": [
+  {
+   "id": "docker:local",
+   "connection": {
+    "type": "connected",
+    "server": "Docker Engine",
+    "version": "27.3"
+   },
+   "resources": [
+    {
+     "id": {
+      "backend": "docker:local",
+      "kind": "compose_project",
+      "key": "dev-stack"
+     },
+     "parent": null,
+     "name": "dev-stack",
+     "health": {
+      "type": "running"
+     },
+     "labels": {
+      "com.docker.compose.project": "dev-stack"
+     },
+     "detail": {
+      "working_dir": "/Users/dev/shop",
+      "config_files": [
+       "docker-compose.yml"
+      ]
+     }
+    },
+    {
+     "id": {
+      "backend": "docker:local",
+      "kind": "compose_service",
+      "key": "dev-stack/api"
+     },
+     "parent": {
+      "backend": "docker:local",
+      "kind": "compose_project",
+      "key": "dev-stack"
+     },
+     "name": "api",
+     "health": {
+      "type": "healthy"
+     },
+     "labels": {
+      "com.docker.compose.project": "dev-stack"
+     },
+     "detail": {
+      "project": "dev-stack",
+      "service": "api",
+      "image": "shop/api:1.14.2"
+     }
+    },
+    {
+     "id": {
+      "backend": "docker:local",
+      "kind": "compose_service",
+      "key": "dev-stack/web"
+     },
+     "parent": {
+      "backend": "docker:local",
+      "kind": "compose_project",
+      "key": "dev-stack"
+     },
+     "name": "web",
+     "health": {
+      "type": "running"
+     },
+     "labels": {
+      "com.docker.compose.project": "dev-stack"
+     },
+     "detail": {
+      "project": "dev-stack",
+      "service": "web",
+      "image": "shop/web:2.3.0"
+     }
+    },
+    {
+     "id": {
+      "backend": "docker:local",
+      "kind": "compose_service",
+      "key": "dev-stack/postgres"
+     },
+     "parent": {
+      "backend": "docker:local",
+      "kind": "compose_project",
+      "key": "dev-stack"
+     },
+     "name": "postgres",
+     "health": {
+      "type": "healthy"
+     },
+     "labels": {
+      "com.docker.compose.project": "dev-stack"
+     },
+     "detail": {
+      "project": "dev-stack",
+      "service": "postgres",
+      "image": "postgres:16-alpine"
+     }
+    },
+    {
+     "id": {
+      "backend": "docker:local",
+      "kind": "compose_service",
+      "key": "dev-stack/worker"
+     },
+     "parent": {
+      "backend": "docker:local",
+      "kind": "compose_project",
+      "key": "dev-stack"
+     },
+     "name": "worker",
+     "health": {
+      "type": "restarting"
+     },
+     "labels": {
+      "com.docker.compose.project": "dev-stack"
+     },
+     "detail": {
+      "project": "dev-stack",
+      "service": "worker",
+      "image": "shop/worker:1.14.2"
+     }
+    },
+    {
+     "id": {
+      "backend": "docker:local",
+      "kind": "compose_service",
+      "key": "dev-stack/redis"
+     },
+     "parent": {
+      "backend": "docker:local",
+      "kind": "compose_project",
+      "key": "dev-stack"
+     },
+     "name": "redis",
+     "health": {
+      "type": "exited",
+      "code": 137,
+      "oom": true
+     },
+     "labels": {
+      "com.docker.compose.project": "dev-stack"
+     },
+     "detail": {
+      "project": "dev-stack",
+      "service": "redis",
+      "image": "redis:7.4"
+     }
+    },
+    {
+     "id": {
+      "backend": "docker:local",
+      "kind": "container",
+      "key": "fc40fd8b1bfd"
+     },
+     "parent": {
+      "backend": "docker:local",
+      "kind": "compose_service",
+      "key": "dev-stack/api"
+     },
+     "name": "dev-stack-api-1",
+     "health": {
+      "type": "healthy"
+     },
+     "labels": {
+      "com.docker.compose.project": "dev-stack",
+      "com.docker.compose.service": "api"
+     },
+     "detail": {
+      "image": "shop/api:1.14.2",
+      "image_digest": "sha256:ff0d6ee13a4b095a8ede17e21800a2f74375f241aaf52da1325a8dd4e6898bd0",
+      "ports": [
+       {
+        "host": "0.0.0.0",
+        "host_port": 8080,
+        "container_port": 8080,
+        "proto": "tcp"
+       }
+      ],
+      "network": "dev-stack_default",
+      "restart": "unless-stopped",
+      "started_at": "2026-12-10T23:15:48.114Z",
+      "mem_limit_bytes": 536870912
+     }
+    },
+    {
+     "id": {
+      "backend": "docker:local",
+      "kind": "container",
+      "key": "a1b0579e9739"
+     },
+     "parent": {
+      "backend": "docker:local",
+      "kind": "compose_service",
+      "key": "dev-stack/web"
+     },
+     "name": "dev-stack-web-1",
+     "health": {
+      "type": "running"
+     },
+     "labels": {
+      "com.docker.compose.project": "dev-stack",
+      "com.docker.compose.service": "web"
+     },
+     "detail": {
+      "image": "shop/web:2.3.0",
+      "image_digest": "sha256:4f0b5e14d439f9b75444a65c2ed9c64d658e7d5a1f214b3d6ab5d9ba5aa1480e",
+      "ports": [
+       {
+        "host": "0.0.0.0",
+        "host_port": 3000,
+        "container_port": 3000,
+        "proto": "tcp"
+       }
+      ],
+      "network": "dev-stack_default",
+      "restart": "unless-stopped",
+      "started_at": "2026-12-10T23:15:50.000Z"
+     }
+    },
+    {
+     "id": {
+      "backend": "docker:local",
+      "kind": "container",
+      "key": "2536aed3907d"
+     },
+     "parent": {
+      "backend": "docker:local",
+      "kind": "compose_service",
+      "key": "dev-stack/postgres"
+     },
+     "name": "dev-stack-postgres-1",
+     "health": {
+      "type": "healthy"
+     },
+     "labels": {
+      "com.docker.compose.project": "dev-stack",
+      "com.docker.compose.service": "postgres"
+     },
+     "detail": {
+      "image": "postgres:16-alpine",
+      "image_digest": "sha256:9d35244937750d4db65504cf5f798bd1086aae649d243a9bc961f4273aa0b0b8",
+      "ports": [],
+      "network": "dev-stack_default",
+      "restart": "unless-stopped",
+      "started_at": "2026-12-10T23:15:50.000Z",
+      "volumes": [
+       "dev-stack_pgdata:/var/lib/postgresql/data"
+      ]
+     }
+    },
+    {
+     "id": {
+      "backend": "docker:local",
+      "kind": "container",
+      "key": "8c50613b59ea"
+     },
+     "parent": {
+      "backend": "docker:local",
+      "kind": "compose_service",
+      "key": "dev-stack/worker"
+     },
+     "name": "dev-stack-worker-1",
+     "health": {
+      "type": "restarting"
+     },
+     "labels": {
+      "com.docker.compose.project": "dev-stack",
+      "com.docker.compose.service": "worker"
+     },
+     "detail": {
+      "image": "shop/worker:1.14.2",
+      "image_digest": "sha256:a9397f7e82c1076b1520a07d87ce5f9ec86187fe8bc87d5f59a876e3d186de24",
+      "ports": [],
+      "network": "dev-stack_default",
+      "restart": "on-failure",
+      "started_at": "2026-12-10T23:15:50.000Z"
+     }
+    },
+    {
+     "id": {
+      "backend": "docker:local",
+      "kind": "container",
+      "key": "adef13485ae5"
+     },
+     "parent": {
+      "backend": "docker:local",
+      "kind": "compose_service",
+      "key": "dev-stack/redis"
+     },
+     "name": "dev-stack-redis-1",
+     "health": {
+      "type": "exited",
+      "code": 137,
+      "oom": true
+     },
+     "labels": {
+      "com.docker.compose.project": "dev-stack",
+      "com.docker.compose.service": "redis"
+     },
+     "detail": {
+      "image": "redis:7.4",
+      "image_digest": "sha256:c6c54bbcd898faaca4f0ae1abf4d1de0f5463c4035e66b7659dd706555459348",
+      "ports": [],
+      "network": "dev-stack_default",
+      "restart": "unless-stopped",
+      "started_at": "2026-12-10T23:15:50.000Z",
+      "mem_limit_bytes": 67108864
+     }
+    },
+    {
+     "id": {
+      "backend": "docker:local",
+      "kind": "image",
+      "key": "sha256:ff0d6ee13a4b"
+     },
+     "parent": null,
+     "name": "shop/api:1.14.2",
+     "health": {
+      "type": "unknown"
+     },
+     "labels": {},
+     "detail": {
+      "tag": "shop/api:1.14.2",
+      "size_bytes": 183500800
+     }
+    },
+    {
+     "id": {
+      "backend": "docker:local",
+      "kind": "image",
+      "key": "sha256:4f0b5e14d439"
+     },
+     "parent": null,
+     "name": "shop/web:2.3.0",
+     "health": {
+      "type": "unknown"
+     },
+     "labels": {},
+     "detail": {
+      "tag": "shop/web:2.3.0",
+      "size_bytes": 174063616
+     }
+    },
+    {
+     "id": {
+      "backend": "docker:local",
+      "kind": "image",
+      "key": "sha256:a9397f7e82c1"
+     },
+     "parent": null,
+     "name": "shop/worker:1.14.2",
+     "health": {
+      "type": "unknown"
+     },
+     "labels": {},
+     "detail": {
+      "tag": "shop/worker:1.14.2",
+      "size_bytes": 211812352
+     }
+    },
+    {
+     "id": {
+      "backend": "docker:local",
+      "kind": "image",
+      "key": "sha256:9d3524493775"
+     },
+     "parent": null,
+     "name": "postgres:16-alpine",
+     "health": {
+      "type": "unknown"
+     },
+     "labels": {},
+     "detail": {
+      "tag": "postgres:16-alpine",
+      "size_bytes": 211812352
+     }
+    },
+    {
+     "id": {
+      "backend": "docker:local",
+      "kind": "image",
+      "key": "sha256:c6c54bbcd898"
+     },
+     "parent": null,
+     "name": "redis:7.4",
+     "health": {
+      "type": "unknown"
+     },
+     "labels": {},
+     "detail": {
+      "tag": "redis:7.4",
+      "size_bytes": 126877696
+     }
+    },
+    {
+     "id": {
+      "backend": "docker:local",
+      "kind": "image",
+      "key": "sha256:d3dfed77bb64"
+     },
+     "parent": null,
+     "name": "alpine:3.20",
+     "health": {
+      "type": "unknown"
+     },
+     "labels": {},
+     "detail": {
+      "tag": "alpine:3.20",
+      "size_bytes": 145752064
+     }
+    },
+    {
+     "id": {
+      "backend": "docker:local",
+      "kind": "volume",
+      "key": "dev-stack_pgdata"
+     },
+     "parent": null,
+     "name": "dev-stack_pgdata",
+     "health": {
+      "type": "unknown"
+     },
+     "labels": {},
+     "detail": {
+      "driver": "local"
+     }
+    },
+    {
+     "id": {
+      "backend": "docker:local",
+      "kind": "volume",
+      "key": "dev-stack_redis-data"
+     },
+     "parent": null,
+     "name": "dev-stack_redis-data",
+     "health": {
+      "type": "unknown"
+     },
+     "labels": {},
+     "detail": {
+      "driver": "local"
+     }
+    },
+    {
+     "id": {
+      "backend": "docker:local",
+      "kind": "volume",
+      "key": "buildcache"
+     },
+     "parent": null,
+     "name": "buildcache",
+     "health": {
+      "type": "unknown"
+     },
+     "labels": {},
+     "detail": {
+      "driver": "local"
+     }
+    },
+    {
+     "id": {
+      "backend": "docker:local",
+      "kind": "network",
+      "key": "dev-stack_default"
+     },
+     "parent": null,
+     "name": "dev-stack_default",
+     "health": {
+      "type": "unknown"
+     },
+     "labels": {
+      "com.docker.compose.project": "dev-stack"
+     },
+     "detail": {
+      "driver": "bridge",
+      "subnet": "172.20.0.0/16"
+     }
+    },
+    {
+     "id": {
+      "backend": "docker:local",
+      "kind": "network",
+      "key": "bridge"
+     },
+     "parent": null,
+     "name": "bridge",
+     "health": {
+      "type": "unknown"
+     },
+     "labels": {},
+     "detail": {
+      "driver": "bridge",
+      "subnet": "172.17.0.0/16"
+     }
+    }
+   ],
+   "logs": [
+    {
+     "resource": {
+      "backend": "docker:local",
+      "kind": "container",
+      "key": "fc40fd8b1bfd"
+     },
+     "line": {
+      "at": "2026-12-10T23:18:02.114Z",
+      "stream": "stdout",
+      "level": "info",
+      "tag": null,
+      "text": "Listening on 0.0.0.0:8080 (pid 1)"
+     }
+    },
+    {
+     "resource": {
+      "backend": "docker:local",
+      "kind": "container",
+      "key": "2536aed3907d"
+     },
+     "line": {
+      "at": "2026-12-10T23:18:03.420Z",
+      "stream": "stderr",
+      "level": "info",
+      "tag": "LOG",
+      "text": "database system is ready to accept connections"
+     }
+    },
+    {
+     "resource": {
+      "backend": "docker:local",
+      "kind": "container",
+      "key": "a1b0579e9739"
+     },
+     "line": {
+      "at": "2026-12-10T23:18:04.087Z",
+      "stream": "stdout",
+      "level": "info",
+      "tag": null,
+      "text": "ready - started server on 0.0.0.0:3000"
+     }
+    },
+    {
+     "resource": {
+      "backend": "docker:local",
+      "kind": "container",
+      "key": "fc40fd8b1bfd"
+     },
+     "line": {
+      "at": "2026-12-10T23:18:05.302Z",
+      "stream": "stdout",
+      "level": "info",
+      "tag": null,
+      "text": "GET /health 200 3ms"
+     }
+    },
+    {
+     "resource": {
+      "backend": "docker:local",
+      "kind": "container",
+      "key": "adef13485ae5"
+     },
+     "line": {
+      "at": "2026-12-10T23:18:06.771Z",
+      "stream": "stderr",
+      "level": "warn",
+      "tag": null,
+      "text": "Out of memory: allocated 212M exceeds limit 64M"
+     }
+    },
+    {
+     "resource": {
+      "backend": "docker:local",
+      "kind": "container",
+      "key": "adef13485ae5"
+     },
+     "line": {
+      "at": "2026-12-10T23:18:07.012Z",
+      "stream": "system",
+      "level": "error",
+      "tag": "EXIT",
+      "text": "container exited with code 137 (OOMKilled)"
+     }
+    },
+    {
+     "resource": {
+      "backend": "docker:local",
+      "kind": "container",
+      "key": "8c50613b59ea"
+     },
+     "line": {
+      "at": "2026-12-10T23:18:08.540Z",
+      "stream": "stderr",
+      "level": "error",
+      "tag": null,
+      "text": "dial tcp redis:6379: connection refused, retrying (3/5)"
+     }
+    },
+    {
+     "resource": {
+      "backend": "docker:local",
+      "kind": "container",
+      "key": "fc40fd8b1bfd"
+     },
+     "line": {
+      "at": "2026-12-10T23:18:09.918Z",
+      "stream": "stdout",
+      "level": "info",
+      "tag": null,
+      "text": "GET /api/cart/4411 200 18ms"
+     }
+    },
+    {
+     "resource": {
+      "backend": "docker:local",
+      "kind": "container",
+      "key": "8c50613b59ea"
+     },
+     "line": {
+      "at": "2026-12-10T23:18:11.003Z",
+      "stream": "system",
+      "level": "warn",
+      "tag": null,
+      "text": "restart policy: on-failure, attempt 4"
+     }
+    }
+   ],
+   "stats": [
+    {
+     "resource": {
+      "backend": "docker:local",
+      "kind": "container",
+      "key": "fc40fd8b1bfd"
+     },
+     "samples": [
+      {
+       "at": "2026-12-10T23:18:02.000Z",
+       "cpu_percent": 3.1,
+       "mem_bytes": 157286400,
+       "mem_limit_bytes": 536870912,
+       "net_rx_bytes": 18400,
+       "net_tx_bytes": 9200
+      },
+      {
+       "at": "2026-12-10T23:18:03.000Z",
+       "cpu_percent": 5.8,
+       "mem_bytes": 165675008,
+       "mem_limit_bytes": 536870912,
+       "net_rx_bytes": 36800,
+       "net_tx_bytes": 18400
+      },
+      {
+       "at": "2026-12-10T23:18:04.000Z",
+       "cpu_percent": 9.4,
+       "mem_bytes": 169869312,
+       "mem_limit_bytes": 536870912,
+       "net_rx_bytes": 55200,
+       "net_tx_bytes": 27600
+      },
+      {
+       "at": "2026-12-10T23:18:05.000Z",
+       "cpu_percent": 7.2,
+       "mem_bytes": 178257920,
+       "mem_limit_bytes": 536870912,
+       "net_rx_bytes": 73600,
+       "net_tx_bytes": 36800
+      },
+      {
+       "at": "2026-12-10T23:18:06.000Z",
+       "cpu_percent": 11.0,
+       "mem_bytes": 180355072,
+       "mem_limit_bytes": 536870912,
+       "net_rx_bytes": 92000,
+       "net_tx_bytes": 46000
+      },
+      {
+       "at": "2026-12-10T23:18:07.000Z",
+       "cpu_percent": 8.9,
+       "mem_bytes": 184549376,
+       "mem_limit_bytes": 536870912,
+       "net_rx_bytes": 110400,
+       "net_tx_bytes": 55200
+      },
+      {
+       "at": "2026-12-10T23:18:08.000Z",
+       "cpu_percent": 10.3,
+       "mem_bytes": 188743680,
+       "mem_limit_bytes": 536870912,
+       "net_rx_bytes": 128800,
+       "net_tx_bytes": 64400
+      },
+      {
+       "at": "2026-12-10T23:18:09.000Z",
+       "cpu_percent": 13.7,
+       "mem_bytes": 189792256,
+       "mem_limit_bytes": 536870912,
+       "net_rx_bytes": 147200,
+       "net_tx_bytes": 73600
+      },
+      {
+       "at": "2026-12-10T23:18:10.000Z",
+       "cpu_percent": 9.8,
+       "mem_bytes": 192937984,
+       "mem_limit_bytes": 536870912,
+       "net_rx_bytes": 165600,
+       "net_tx_bytes": 82800
+      },
+      {
+       "at": "2026-12-10T23:18:11.000Z",
+       "cpu_percent": 12.4,
+       "mem_bytes": 195035136,
+       "mem_limit_bytes": 536870912,
+       "net_rx_bytes": 184000,
+       "net_tx_bytes": 92000
+      }
+     ]
+    },
+    {
+     "resource": {
+      "backend": "docker:local",
+      "kind": "container",
+      "key": "a1b0579e9739"
+     },
+     "samples": [
+      {
+       "at": "2026-12-10T23:18:02.000Z",
+       "cpu_percent": 1.0,
+       "mem_bytes": 92274688,
+       "mem_limit_bytes": null,
+       "net_rx_bytes": 18400,
+       "net_tx_bytes": 9200
+      },
+      {
+       "at": "2026-12-10T23:18:03.000Z",
+       "cpu_percent": 1.4,
+       "mem_bytes": 94371840,
+       "mem_limit_bytes": null,
+       "net_rx_bytes": 36800,
+       "net_tx_bytes": 18400
+      },
+      {
+       "at": "2026-12-10T23:18:04.000Z",
+       "cpu_percent": 2.2,
+       "mem_bytes": 95420416,
+       "mem_limit_bytes": null,
+       "net_rx_bytes": 55200,
+       "net_tx_bytes": 27600
+      },
+      {
+       "at": "2026-12-10T23:18:05.000Z",
+       "cpu_percent": 1.9,
+       "mem_bytes": 97517568,
+       "mem_limit_bytes": null,
+       "net_rx_bytes": 73600,
+       "net_tx_bytes": 36800
+      },
+      {
+       "at": "2026-12-10T23:18:06.000Z",
+       "cpu_percent": 2.5,
+       "mem_bytes": 98566144,
+       "mem_limit_bytes": null,
+       "net_rx_bytes": 92000,
+       "net_tx_bytes": 46000
+      },
+      {
+       "at": "2026-12-10T23:18:07.000Z",
+       "cpu_percent": 2.1,
+       "mem_bytes": 98566144,
+       "mem_limit_bytes": null,
+       "net_rx_bytes": 110400,
+       "net_tx_bytes": 55200
+      },
+      {
+       "at": "2026-12-10T23:18:08.000Z",
+       "cpu_percent": 1.8,
+       "mem_bytes": 99614720,
+       "mem_limit_bytes": null,
+       "net_rx_bytes": 128800,
+       "net_tx_bytes": 64400
+      },
+      {
+       "at": "2026-12-10T23:18:09.000Z",
+       "cpu_percent": 2.9,
+       "mem_bytes": 100663296,
+       "mem_limit_bytes": null,
+       "net_rx_bytes": 147200,
+       "net_tx_bytes": 73600
+      },
+      {
+       "at": "2026-12-10T23:18:10.000Z",
+       "cpu_percent": 2.4,
+       "mem_bytes": 100663296,
+       "mem_limit_bytes": null,
+       "net_rx_bytes": 165600,
+       "net_tx_bytes": 82800
+      },
+      {
+       "at": "2026-12-10T23:18:11.000Z",
+       "cpu_percent": 2.0,
+       "mem_bytes": 101711872,
+       "mem_limit_bytes": null,
+       "net_rx_bytes": 184000,
+       "net_tx_bytes": 92000
+      }
+     ]
+    },
+    {
+     "resource": {
+      "backend": "docker:local",
+      "kind": "container",
+      "key": "2536aed3907d"
+     },
+     "samples": [
+      {
+       "at": "2026-12-10T23:18:02.000Z",
+       "cpu_percent": 0.8,
+       "mem_bytes": 125829120,
+       "mem_limit_bytes": 1073741824,
+       "net_rx_bytes": 18400,
+       "net_tx_bytes": 9200
+      },
+      {
+       "at": "2026-12-10T23:18:03.000Z",
+       "cpu_percent": 1.2,
+       "mem_bytes": 127926272,
+       "mem_limit_bytes": 1073741824,
+       "net_rx_bytes": 36800,
+       "net_tx_bytes": 18400
+      },
+      {
+       "at": "2026-12-10T23:18:04.000Z",
+       "cpu_percent": 2.0,
+       "mem_bytes": 130023424,
+       "mem_limit_bytes": 1073741824,
+       "net_rx_bytes": 55200,
+       "net_tx_bytes": 27600
+      },
+      {
+       "at": "2026-12-10T23:18:05.000Z",
+       "cpu_percent": 3.4,
+       "mem_bytes": 131072000,
+       "mem_limit_bytes": 1073741824,
+       "net_rx_bytes": 73600,
+       "net_tx_bytes": 36800
+      },
+      {
+       "at": "2026-12-10T23:18:06.000Z",
+       "cpu_percent": 2.6,
+       "mem_bytes": 133169152,
+       "mem_limit_bytes": 1073741824,
+       "net_rx_bytes": 92000,
+       "net_tx_bytes": 46000
+      },
+      {
+       "at": "2026-12-10T23:18:07.000Z",
+       "cpu_percent": 1.9,
+       "mem_bytes": 134217728,
+       "mem_limit_bytes": 1073741824,
+       "net_rx_bytes": 110400,
+       "net_tx_bytes": 55200
+      },
+      {
+       "at": "2026-12-10T23:18:08.000Z",
+       "cpu_percent": 2.2,
+       "mem_bytes": 134217728,
+       "mem_limit_bytes": 1073741824,
+       "net_rx_bytes": 128800,
+       "net_tx_bytes": 64400
+      },
+      {
+       "at": "2026-12-10T23:18:09.000Z",
+       "cpu_percent": 2.8,
+       "mem_bytes": 136314880,
+       "mem_limit_bytes": 1073741824,
+       "net_rx_bytes": 147200,
+       "net_tx_bytes": 73600
+      },
+      {
+       "at": "2026-12-10T23:18:10.000Z",
+       "cpu_percent": 2.1,
+       "mem_bytes": 137363456,
+       "mem_limit_bytes": 1073741824,
+       "net_rx_bytes": 165600,
+       "net_tx_bytes": 82800
+      },
+      {
+       "at": "2026-12-10T23:18:11.000Z",
+       "cpu_percent": 1.7,
+       "mem_bytes": 138412032,
+       "mem_limit_bytes": 1073741824,
+       "net_rx_bytes": 184000,
+       "net_tx_bytes": 92000
+      }
+     ]
+    },
+    {
+     "resource": {
+      "backend": "docker:local",
+      "kind": "container",
+      "key": "adef13485ae5"
+     },
+     "samples": [
+      {
+       "at": "2026-12-10T23:18:02.000Z",
+       "cpu_percent": 0.5,
+       "mem_bytes": 12582912,
+       "mem_limit_bytes": 67108864,
+       "net_rx_bytes": 18400,
+       "net_tx_bytes": 9200
+      },
+      {
+       "at": "2026-12-10T23:18:03.000Z",
+       "cpu_percent": 1.0,
+       "mem_bytes": 34603008,
+       "mem_limit_bytes": 67108864,
+       "net_rx_bytes": 36800,
+       "net_tx_bytes": 18400
+      },
+      {
+       "at": "2026-12-10T23:18:04.000Z",
+       "cpu_percent": 4.2,
+       "mem_bytes": 73400320,
+       "mem_limit_bytes": 67108864,
+       "net_rx_bytes": 55200,
+       "net_tx_bytes": 27600
+      },
+      {
+       "at": "2026-12-10T23:18:05.000Z",
+       "cpu_percent": 12.8,
+       "mem_bytes": 115343360,
+       "mem_limit_bytes": 67108864,
+       "net_rx_bytes": 73600,
+       "net_tx_bytes": 36800
+      },
+      {
+       "at": "2026-12-10T23:18:06.000Z",
+       "cpu_percent": 31.0,
+       "mem_bytes": 157286400,
+       "mem_limit_bytes": 67108864,
+       "net_rx_bytes": 92000,
+       "net_tx_bytes": 46000
+      },
+      {
+       "at": "2026-12-10T23:18:07.000Z",
+       "cpu_percent": 44.6,
+       "mem_bytes": 197132288,
+       "mem_limit_bytes": 67108864,
+       "net_rx_bytes": 110400,
+       "net_tx_bytes": 55200
+      },
+      {
+       "at": "2026-12-10T23:18:08.000Z",
+       "cpu_percent": 61.2,
+       "mem_bytes": 222298112,
+       "mem_limit_bytes": 67108864,
+       "net_rx_bytes": 128800,
+       "net_tx_bytes": 64400
+      },
+      {
+       "at": "2026-12-10T23:18:09.000Z",
+       "cpu_percent": 70.1,
+       "mem_bytes": 222298112,
+       "mem_limit_bytes": 67108864,
+       "net_rx_bytes": 147200,
+       "net_tx_bytes": 73600
+      },
+      {
+       "at": "2026-12-10T23:18:10.000Z",
+       "cpu_percent": 0.0,
+       "mem_bytes": 0,
+       "mem_limit_bytes": 67108864,
+       "net_rx_bytes": 165600,
+       "net_tx_bytes": 82800
+      },
+      {
+       "at": "2026-12-10T23:18:11.000Z",
+       "cpu_percent": 0.0,
+       "mem_bytes": 0,
+       "mem_limit_bytes": 67108864,
+       "net_rx_bytes": 184000,
+       "net_tx_bytes": 92000
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "k8s:prod-eu-1",
+   "connection": {
+    "type": "connected",
+    "server": "Kubernetes",
+    "version": "1.31"
+   },
+   "resources": [
+    {
+     "id": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "context",
+      "key": "prod-eu-1"
+     },
+     "parent": null,
+     "name": "prod-eu-1",
+     "health": {
+      "type": "healthy"
+     },
+     "labels": {},
+     "detail": {
+      "cluster": "prod-eu-1",
+      "server": "https://k8s.prod-eu-1.example.com"
+     }
+    },
+    {
+     "id": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "namespace",
+      "key": "checkout"
+     },
+     "parent": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "context",
+      "key": "prod-eu-1"
+     },
+     "name": "checkout",
+     "health": {
+      "type": "healthy"
+     },
+     "labels": {},
+     "detail": {
+      "phase": "Active"
+     }
+    },
+    {
+     "id": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "namespace",
+      "key": "staging"
+     },
+     "parent": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "context",
+      "key": "prod-eu-1"
+     },
+     "name": "staging",
+     "health": {
+      "type": "healthy"
+     },
+     "labels": {},
+     "detail": {
+      "phase": "Active"
+     }
+    },
+    {
+     "id": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "deployment",
+      "key": "checkout/checkout-api"
+     },
+     "parent": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "namespace",
+      "key": "checkout"
+     },
+     "name": "checkout-api",
+     "health": {
+      "type": "healthy"
+     },
+     "labels": {
+      "app": "checkout-api"
+     },
+     "detail": {
+      "replicas": 3,
+      "ready": 3,
+      "image": "shop/checkout-api:3.8.1"
+     }
+    },
+    {
+     "id": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "deployment",
+      "key": "checkout/payments"
+     },
+     "parent": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "namespace",
+      "key": "checkout"
+     },
+     "name": "payments",
+     "health": {
+      "type": "degraded",
+      "ready": 2,
+      "want": 3
+     },
+     "labels": {
+      "app": "payments"
+     },
+     "detail": {
+      "replicas": 3,
+      "ready": 2,
+      "image": "shop/payments:2.1.0"
+     }
+    },
+    {
+     "id": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "deployment",
+      "key": "checkout/cart-worker"
+     },
+     "parent": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "namespace",
+      "key": "checkout"
+     },
+     "name": "cart-worker",
+     "health": {
+      "type": "healthy"
+     },
+     "labels": {
+      "app": "cart-worker"
+     },
+     "detail": {
+      "replicas": 2,
+      "ready": 2,
+      "image": "shop/cart-worker:1.9.4"
+     }
+    },
+    {
+     "id": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "pod",
+      "key": "checkout/checkout-api-7d4b-h5jn"
+     },
+     "parent": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "namespace",
+      "key": "checkout"
+     },
+     "name": "checkout-api-7d4b-h5jn",
+     "health": {
+      "type": "running"
+     },
+     "labels": {
+      "app": "checkout-api"
+     },
+     "detail": {
+      "owner": "checkout/checkout-api",
+      "node": "node-1",
+      "image": "shop/checkout-api:3.8.1",
+      "restarts": 0
+     }
+    },
+    {
+     "id": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "pod",
+      "key": "checkout/checkout-api-7d4b-p2vr"
+     },
+     "parent": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "namespace",
+      "key": "checkout"
+     },
+     "name": "checkout-api-7d4b-p2vr",
+     "health": {
+      "type": "running"
+     },
+     "labels": {
+      "app": "checkout-api"
+     },
+     "detail": {
+      "owner": "checkout/checkout-api",
+      "node": "node-2",
+      "image": "shop/checkout-api:3.8.1",
+      "restarts": 0
+     }
+    },
+    {
+     "id": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "pod",
+      "key": "checkout/checkout-api-7d4b-t9cs"
+     },
+     "parent": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "namespace",
+      "key": "checkout"
+     },
+     "name": "checkout-api-7d4b-t9cs",
+     "health": {
+      "type": "running"
+     },
+     "labels": {
+      "app": "checkout-api"
+     },
+     "detail": {
+      "owner": "checkout/checkout-api",
+      "node": "node-3",
+      "image": "shop/checkout-api:3.8.1",
+      "restarts": 0
+     }
+    },
+    {
+     "id": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "pod",
+      "key": "checkout/payments-7f9c-x2kq"
+     },
+     "parent": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "namespace",
+      "key": "checkout"
+     },
+     "name": "payments-7f9c-x2kq",
+     "health": {
+      "type": "crash_loop",
+      "restarts": 6
+     },
+     "labels": {
+      "app": "payments"
+     },
+     "detail": {
+      "owner": "checkout/payments",
+      "node": "node-1",
+      "image": "shop/payments:2.1.0",
+      "restarts": 6
+     }
+    },
+    {
+     "id": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "pod",
+      "key": "checkout/payments-7f9c-m8tz"
+     },
+     "parent": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "namespace",
+      "key": "checkout"
+     },
+     "name": "payments-7f9c-m8tz",
+     "health": {
+      "type": "running"
+     },
+     "labels": {
+      "app": "payments"
+     },
+     "detail": {
+      "owner": "checkout/payments",
+      "node": "node-2",
+      "image": "shop/payments:2.1.0",
+      "restarts": 0
+     }
+    },
+    {
+     "id": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "pod",
+      "key": "checkout/payments-7f9c-q4wd"
+     },
+     "parent": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "namespace",
+      "key": "checkout"
+     },
+     "name": "payments-7f9c-q4wd",
+     "health": {
+      "type": "running"
+     },
+     "labels": {
+      "app": "payments"
+     },
+     "detail": {
+      "owner": "checkout/payments",
+      "node": "node-3",
+      "image": "shop/payments:2.1.0",
+      "restarts": 0
+     }
+    },
+    {
+     "id": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "pod",
+      "key": "checkout/cart-worker-5c8d-h5jn"
+     },
+     "parent": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "namespace",
+      "key": "checkout"
+     },
+     "name": "cart-worker-5c8d-h5jn",
+     "health": {
+      "type": "running"
+     },
+     "labels": {
+      "app": "cart-worker"
+     },
+     "detail": {
+      "owner": "checkout/cart-worker",
+      "node": "node-1",
+      "image": "shop/cart-worker:1.9.4",
+      "restarts": 0
+     }
+    },
+    {
+     "id": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "pod",
+      "key": "checkout/cart-worker-5c8d-p2vr"
+     },
+     "parent": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "namespace",
+      "key": "checkout"
+     },
+     "name": "cart-worker-5c8d-p2vr",
+     "health": {
+      "type": "running"
+     },
+     "labels": {
+      "app": "cart-worker"
+     },
+     "detail": {
+      "owner": "checkout/cart-worker",
+      "node": "node-2",
+      "image": "shop/cart-worker:1.9.4",
+      "restarts": 0
+     }
+    },
+    {
+     "id": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "service",
+      "key": "checkout/checkout-api"
+     },
+     "parent": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "namespace",
+      "key": "checkout"
+     },
+     "name": "checkout-api",
+     "health": {
+      "type": "healthy"
+     },
+     "labels": {
+      "app": "checkout-api"
+     },
+     "detail": {
+      "type": "ClusterIP",
+      "port": 8080,
+      "selector": {
+       "app": "checkout-api"
+      }
+     }
+    },
+    {
+     "id": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "service",
+      "key": "checkout/payments"
+     },
+     "parent": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "namespace",
+      "key": "checkout"
+     },
+     "name": "payments",
+     "health": {
+      "type": "healthy"
+     },
+     "labels": {
+      "app": "payments"
+     },
+     "detail": {
+      "type": "ClusterIP",
+      "port": 9090,
+      "selector": {
+       "app": "payments"
+      }
+     }
+    },
+    {
+     "id": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "ingress",
+      "key": "checkout/checkout"
+     },
+     "parent": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "namespace",
+      "key": "checkout"
+     },
+     "name": "checkout",
+     "health": {
+      "type": "healthy"
+     },
+     "labels": {},
+     "detail": {
+      "host": "shop.example.com",
+      "backend": "checkout-api"
+     }
+    },
+    {
+     "id": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "config_map",
+      "key": "checkout/checkout-config"
+     },
+     "parent": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "namespace",
+      "key": "checkout"
+     },
+     "name": "checkout-config",
+     "health": {
+      "type": "unknown"
+     },
+     "labels": {},
+     "detail": {
+      "keys": [
+       "LOG_LEVEL",
+       "CURRENCY"
+      ]
+     }
+    },
+    {
+     "id": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "secret",
+      "key": "checkout/payments-credentials"
+     },
+     "parent": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "namespace",
+      "key": "checkout"
+     },
+     "name": "payments-credentials",
+     "health": {
+      "type": "unknown"
+     },
+     "labels": {},
+     "detail": {
+      "type": "Opaque",
+      "keys": [
+       "API_KEY"
+      ]
+     }
+    },
+    {
+     "id": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "deployment",
+      "key": "staging/checkout-api"
+     },
+     "parent": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "namespace",
+      "key": "staging"
+     },
+     "name": "checkout-api",
+     "health": {
+      "type": "healthy"
+     },
+     "labels": {
+      "app": "checkout-api"
+     },
+     "detail": {
+      "replicas": 1,
+      "ready": 1,
+      "image": "shop/checkout-api:3.9.0-rc1"
+     }
+    },
+    {
+     "id": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "config_map",
+      "key": "staging/staging-config"
+     },
+     "parent": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "namespace",
+      "key": "staging"
+     },
+     "name": "staging-config",
+     "health": {
+      "type": "unknown"
+     },
+     "labels": {},
+     "detail": {
+      "keys": [
+       "LOG_LEVEL"
+      ]
+     }
+    },
+    {
+     "id": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "event",
+      "key": "checkout/payments-7f9c-x2kq.dd38c193"
+     },
+     "parent": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "namespace",
+      "key": "checkout"
+     },
+     "name": "payments-7f9c-x2kq.dd38c193",
+     "health": {
+      "type": "unknown"
+     },
+     "labels": {},
+     "detail": {
+      "reason": "Pulled",
+      "message": "Container image \"shop/payments:2.1.0\" already present on machine",
+      "type": "Normal",
+      "involved_object": {
+       "kind": "Pod",
+       "name": "payments-7f9c-x2kq",
+       "namespace": "checkout"
+      }
+     }
+    },
+    {
+     "id": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "event",
+      "key": "checkout/payments-7f9c-x2kq.ecbc89cd"
+     },
+     "parent": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "namespace",
+      "key": "checkout"
+     },
+     "name": "payments-7f9c-x2kq.ecbc89cd",
+     "health": {
+      "type": "unknown"
+     },
+     "labels": {},
+     "detail": {
+      "reason": "Started",
+      "message": "Started container payments",
+      "type": "Normal",
+      "involved_object": {
+       "kind": "Pod",
+       "name": "payments-7f9c-x2kq",
+       "namespace": "checkout"
+      }
+     }
+    },
+    {
+     "id": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "event",
+      "key": "checkout/payments-7f9c-x2kq.2296259b"
+     },
+     "parent": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "namespace",
+      "key": "checkout"
+     },
+     "name": "payments-7f9c-x2kq.2296259b",
+     "health": {
+      "type": "unknown"
+     },
+     "labels": {},
+     "detail": {
+      "reason": "BackOff",
+      "message": "Back-off restarting failed container payments in pod payments-7f9c-x2kq",
+      "type": "Warning",
+      "involved_object": {
+       "kind": "Pod",
+       "name": "payments-7f9c-x2kq",
+       "namespace": "checkout"
+      }
+     }
+    },
+    {
+     "id": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "event",
+      "key": "checkout/payments-7f9c-x2kq.317b1fbc"
+     },
+     "parent": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "namespace",
+      "key": "checkout"
+     },
+     "name": "payments-7f9c-x2kq.317b1fbc",
+     "health": {
+      "type": "unknown"
+     },
+     "labels": {},
+     "detail": {
+      "reason": "Unhealthy",
+      "message": "Readiness probe failed: HTTP probe failed with statuscode: 500",
+      "type": "Warning",
+      "involved_object": {
+       "kind": "Pod",
+       "name": "payments-7f9c-x2kq",
+       "namespace": "checkout"
+      }
+     }
+    }
+   ],
+   "logs": [
+    {
+     "resource": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "pod",
+      "key": "checkout/payments-7f9c-x2kq"
+     },
+     "line": {
+      "at": "2026-12-10T23:18:05.100Z",
+      "stream": "stderr",
+      "level": "error",
+      "tag": null,
+      "text": "panic: runtime error: invalid memory address or nil pointer dereference"
+     }
+    },
+    {
+     "resource": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "pod",
+      "key": "checkout/payments-7f9c-x2kq"
+     },
+     "line": {
+      "at": "2026-12-10T23:18:05.101Z",
+      "stream": "stderr",
+      "level": "error",
+      "tag": null,
+      "text": "goroutine 1 [running]:"
+     }
+    },
+    {
+     "resource": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "pod",
+      "key": "checkout/payments-7f9c-x2kq"
+     },
+     "line": {
+      "at": "2026-12-10T23:18:05.102Z",
+      "stream": "stderr",
+      "level": "error",
+      "tag": null,
+      "text": "main.(*Gateway).Charge(0x0, {0xc000123456, 0x8})\n\t/src/payments/gateway.go:88 +0x1d"
+     }
+    }
+   ],
+   "stats": [
+    {
+     "resource": {
+      "backend": "k8s:prod-eu-1",
+      "kind": "pod",
+      "key": "checkout/checkout-api-7d4b-h5jn"
+     },
+     "samples": [
+      {
+       "at": "2026-12-10T23:18:02.000Z",
+       "cpu_percent": 20.0,
+       "mem_bytes": 220200960,
+       "mem_limit_bytes": 536870912,
+       "net_rx_bytes": 50000,
+       "net_tx_bytes": 30000
+      },
+      {
+       "at": "2026-12-10T23:18:03.000Z",
+       "cpu_percent": 21.5,
+       "mem_bytes": 221249536,
+       "mem_limit_bytes": 536870912,
+       "net_rx_bytes": 100000,
+       "net_tx_bytes": 60000
+      },
+      {
+       "at": "2026-12-10T23:18:04.000Z",
+       "cpu_percent": 23.0,
+       "mem_bytes": 222298112,
+       "mem_limit_bytes": 536870912,
+       "net_rx_bytes": 150000,
+       "net_tx_bytes": 90000
+      },
+      {
+       "at": "2026-12-10T23:18:05.000Z",
+       "cpu_percent": 24.5,
+       "mem_bytes": 223346688,
+       "mem_limit_bytes": 536870912,
+       "net_rx_bytes": 200000,
+       "net_tx_bytes": 120000
+      },
+      {
+       "at": "2026-12-10T23:18:06.000Z",
+       "cpu_percent": 26.0,
+       "mem_bytes": 224395264,
+       "mem_limit_bytes": 536870912,
+       "net_rx_bytes": 250000,
+       "net_tx_bytes": 150000
+      },
+      {
+       "at": "2026-12-10T23:18:07.000Z",
+       "cpu_percent": 27.5,
+       "mem_bytes": 225443840,
+       "mem_limit_bytes": 536870912,
+       "net_rx_bytes": 300000,
+       "net_tx_bytes": 180000
+      },
+      {
+       "at": "2026-12-10T23:18:08.000Z",
+       "cpu_percent": 29.0,
+       "mem_bytes": 226492416,
+       "mem_limit_bytes": 536870912,
+       "net_rx_bytes": 350000,
+       "net_tx_bytes": 210000
+      },
+      {
+       "at": "2026-12-10T23:18:09.000Z",
+       "cpu_percent": 30.5,
+       "mem_bytes": 227540992,
+       "mem_limit_bytes": 536870912,
+       "net_rx_bytes": 400000,
+       "net_tx_bytes": 240000
+      },
+      {
+       "at": "2026-12-10T23:18:10.000Z",
+       "cpu_percent": 32.0,
+       "mem_bytes": 228589568,
+       "mem_limit_bytes": 536870912,
+       "net_rx_bytes": 450000,
+       "net_tx_bytes": 270000
+      },
+      {
+       "at": "2026-12-10T23:18:11.000Z",
+       "cpu_percent": 33.5,
+       "mem_bytes": 229638144,
+       "mem_limit_bytes": 536870912,
+       "net_rx_bytes": 500000,
+       "net_tx_bytes": 300000
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}
