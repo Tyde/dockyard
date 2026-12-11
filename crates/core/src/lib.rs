@@ -24,4 +24,4 @@ pub use event::{
 pub use fake::{FakeBackend, FakeError, FakeOptions};
 pub use health::{Health, HealthClass};
 pub use ids::{BackendId, CommandId, ExecSessionId, ResourceId, ResourceKind};
-pub use store::{Store, StoreChange, StoreConfig, pump};
+pub use store::{LogBatch, Store, StoreChange, StoreConfig, pump};

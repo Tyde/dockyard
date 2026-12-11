@@ -48,12 +48,25 @@ pub enum StoreChange {
     CommandDone(CommandId),
 }
 
+/// A consistent read of one resource's log ring. Sequence numbers are store-wide
+/// and increase in arrival order, even when timestamps repeat or go backwards.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LogBatch {
+    /// Pass this to the next read of this resource.
+    pub cursor: u64,
+    /// Discard cached entries before this sequence, or all entries if empty.
+    pub oldest: Option<u64>,
+    pub lines: Vec<(u64, LogLine)>,
+}
+
 #[derive(Default)]
 struct Inner {
     resources: HashMap<ResourceId, ResourceSnapshot>,
+    roots: HashMap<BackendId, BTreeSet<(ResourceKind, String, ResourceId)>>,
+    kinds: HashMap<(BackendId, ResourceKind), BTreeSet<(String, ResourceId)>>,
     /// parent -> children. The parent need not exist (yet).
     children: HashMap<ResourceId, BTreeSet<ResourceId>>,
-    logs: HashMap<ResourceId, VecDeque<LogLine>>,
+    logs: HashMap<ResourceId, VecDeque<(u64, LogLine)>>,
     stats: HashMap<ResourceId, VecDeque<StatsSample>>,
     connections: BTreeMap<BackendId, ConnState>,
     commands: HashMap<CommandId, Result<(), BackendError>>,
@@ -64,6 +77,38 @@ struct Inner {
 }
 
 impl Inner {
+    fn index_resource(&mut self, snap: &ResourceSnapshot) {
+        let id = &snap.id;
+        if snap.parent.is_none() {
+            self.roots.entry(id.backend.clone()).or_default().insert((
+                id.kind,
+                snap.name.clone(),
+                id.clone(),
+            ));
+        }
+        self.kinds
+            .entry((id.backend.clone(), id.kind))
+            .or_default()
+            .insert((snap.name.clone(), id.clone()));
+    }
+
+    fn unindex_resource(&mut self, snap: &ResourceSnapshot) {
+        let id = &snap.id;
+        if let Some(set) = self.roots.get_mut(&id.backend) {
+            set.remove(&(id.kind, snap.name.clone(), id.clone()));
+            if set.is_empty() {
+                self.roots.remove(&id.backend);
+            }
+        }
+        let key = (id.backend.clone(), id.kind);
+        if let Some(set) = self.kinds.get_mut(&key) {
+            set.remove(&(snap.name.clone(), id.clone()));
+            if set.is_empty() {
+                self.kinds.remove(&key);
+            }
+        }
+    }
+
     fn unindex(&mut self, parent: &ResourceId, child: &ResourceId) {
         if let Some(set) = self.children.get_mut(parent) {
             set.remove(child);
@@ -175,7 +220,16 @@ impl Store {
             match ev {
                 BackendEvent::Upsert(snap) => {
                     let id = snap.id.clone();
-                    let old_parent = g.resources.get(&id).and_then(|r| r.parent.clone());
+                    let old = g.resources.remove(&id);
+                    let old_parent = old.as_ref().and_then(|r| r.parent.clone());
+                    if old.as_ref().is_none_or(|r| {
+                        r.name != snap.name || r.parent.is_none() != snap.parent.is_none()
+                    }) {
+                        if let Some(old) = &old {
+                            g.unindex_resource(old);
+                        }
+                        g.index_resource(&snap);
+                    }
                     if old_parent != snap.parent {
                         if let Some(p) = old_parent {
                             g.unindex(&p, &id);
@@ -193,6 +247,9 @@ impl Store {
                     all.insert(0, id);
                     for rid in all {
                         let existed = g.resources.remove(&rid);
+                        if let Some(snap) = &existed {
+                            g.unindex_resource(snap);
+                        }
                         if let Some(parent) = existed.and_then(|r| r.parent) {
                             g.unindex(&parent, &rid);
                         }
@@ -215,7 +272,11 @@ impl Store {
                 }
                 BackendEvent::Log(id, line) => {
                     let cap = self.cfg.log_cap;
-                    push_capped(g.logs.entry(id.clone()).or_default(), line, cap);
+                    push_capped(
+                        g.logs.entry(id.clone()).or_default(),
+                        (g.version, line),
+                        cap,
+                    );
                     notes.push(StoreChange::Logs(id));
                 }
                 BackendEvent::Connection(b, state) => {
@@ -260,24 +321,22 @@ impl Store {
     /// Resources of `backend` without a parent, sorted by (kind, name).
     pub fn roots(&self, backend: &BackendId) -> Vec<ResourceId> {
         let g = self.inner.read();
-        let ids = g
-            .resources
-            .values()
-            .filter(|r| r.parent.is_none() && &r.id.backend == backend)
-            .map(|r| r.id.clone())
-            .collect();
-        g.sorted(ids)
+        g.roots
+            .get(backend)
+            .into_iter()
+            .flatten()
+            .map(|(_, _, id)| id.clone())
+            .collect()
     }
 
     pub fn by_kind(&self, backend: &BackendId, kind: ResourceKind) -> Vec<ResourceId> {
         let g = self.inner.read();
-        let ids = g
-            .resources
-            .keys()
-            .filter(|i| &i.backend == backend && i.kind == kind)
-            .cloned()
-            .collect();
-        g.sorted(ids)
+        g.kinds
+            .get(&(backend.clone(), kind))
+            .into_iter()
+            .flatten()
+            .map(|(_, id)| id.clone())
+            .collect()
     }
 
     /// Backends known through resources or connection state.
@@ -297,8 +356,24 @@ impl Store {
         let g = self.inner.read();
         g.logs
             .get(id)
-            .map(|q| q.iter().cloned().collect())
+            .map(|q| q.iter().map(|(_, l)| l.clone()).collect())
             .unwrap_or_default()
+    }
+
+    /// Start with zero. Only retained entries strictly after the cursor are cloned.
+    pub fn logs_after(&self, id: &ResourceId, cursor: u64) -> LogBatch {
+        let g = self.inner.read();
+        let q = g.logs.get(id);
+        LogBatch {
+            cursor: g.version,
+            oldest: q.and_then(|q| q.front()).map(|(seq, _)| *seq),
+            lines: q
+                .map(|q| {
+                    let start = q.partition_point(|(seq, _)| *seq <= cursor);
+                    q.range(start..).cloned().collect()
+                })
+                .unwrap_or_default(),
+        }
     }
 
     /// Logs of the resource and all its descendants merged, sorted by time (stable).
@@ -309,7 +384,7 @@ impl Store {
         let mut out: Vec<(ResourceId, LogLine)> = Vec::new();
         for rid in ids {
             if let Some(q) = g.logs.get(&rid) {
-                out.extend(q.iter().map(|l| (rid.clone(), l.clone())));
+                out.extend(q.iter().map(|(_, l)| (rid.clone(), l.clone())));
             }
         }
         out.sort_by_key(|(_, l)| l.at);
@@ -549,6 +624,38 @@ mod tests {
             removed,
             vec![StoreChange::Removed(sv), StoreChange::Removed(c)]
         );
+    }
+
+    #[test]
+    fn cursor_survives_eviction_removal_and_reuse() {
+        let s = Store::new(StoreConfig {
+            log_cap: 2,
+            ..Default::default()
+        });
+        let c = snap(ResourceKind::Container, "c", None, Health::Running);
+        let id = &c.id;
+        let append = |text| s.apply(BackendEvent::Log(id.clone(), line(1, text)));
+        append("a");
+        let first = s.logs_after(id, 0);
+        assert_eq!(first.lines.len(), 1);
+        assert!(s.logs_after(id, first.cursor).lines.is_empty());
+        append("b");
+        append("c");
+        append("d");
+        let next = s.logs_after(id, first.cursor);
+        assert_eq!(next.oldest, Some(next.lines[0].0));
+        assert_eq!(
+            next.lines
+                .iter()
+                .map(|(_, l)| l.text.as_str())
+                .collect::<Vec<_>>(),
+            ["c", "d"]
+        );
+        s.apply(BackendEvent::Removed(id.clone()));
+        assert_eq!(s.logs_after(id, next.cursor).oldest, None);
+        s.apply(BackendEvent::Upsert(c.clone()));
+        append("e");
+        assert_eq!(s.logs_after(id, next.cursor).lines[0].1.text, "e");
     }
 
     #[test]
@@ -863,5 +970,71 @@ mod tests {
         drop(sink);
         h.await.unwrap();
         assert!(s.get(&rid(ResourceKind::Container, "c")).is_some());
+    }
+}
+
+#[cfg(test)]
+mod resource_index_tests {
+    use super::*;
+    use crate::health::Health;
+
+    fn snapshot(
+        backend: &BackendId,
+        kind: ResourceKind,
+        key: &str,
+        name: &str,
+        parent: Option<ResourceId>,
+    ) -> ResourceSnapshot {
+        ResourceSnapshot {
+            id: ResourceId::new(backend, kind, key),
+            parent,
+            name: name.into(),
+            health: Health::Running,
+            labels: Default::default(),
+            detail: Default::default(),
+        }
+    }
+
+    #[test]
+    fn rename_reparent_cascade_and_backend_isolation() {
+        let store = Store::new(StoreConfig::default());
+        let a = BackendId("docker:a".into());
+        let b = BackendId("docker:b".into());
+        let project = snapshot(&a, ResourceKind::ComposeProject, "p", "project", None);
+        let mut first = snapshot(&a, ResourceKind::Container, "1", "z", None);
+        let second = snapshot(&a, ResourceKind::Container, "2", "m", None);
+        let other = snapshot(&b, ResourceKind::Container, "3", "other", None);
+        for snap in [&project, &first, &second, &other] {
+            store.apply(BackendEvent::Upsert(snap.clone()));
+        }
+        assert_eq!(
+            store.by_kind(&a, ResourceKind::Container),
+            vec![second.id.clone(), first.id.clone()]
+        );
+        first.name = "a".into();
+        store.apply(BackendEvent::Upsert(first.clone()));
+        assert_eq!(
+            store.by_kind(&a, ResourceKind::Container),
+            vec![first.id.clone(), second.id.clone()]
+        );
+        assert_eq!(
+            store.roots(&a),
+            vec![first.id.clone(), second.id.clone(), project.id.clone()]
+        );
+        first.parent = Some(project.id.clone());
+        store.apply(BackendEvent::Upsert(first.clone()));
+        assert_eq!(store.roots(&a), vec![second.id.clone(), project.id.clone()]);
+        assert_eq!(store.by_kind(&a, ResourceKind::Container).len(), 2);
+        store.apply(BackendEvent::Removed(project.id));
+        assert_eq!(
+            store.by_kind(&a, ResourceKind::Container),
+            vec![second.id.clone()]
+        );
+        assert_eq!(store.roots(&a), vec![second.id]);
+        assert_eq!(
+            store.by_kind(&b, ResourceKind::Container),
+            vec![other.id.clone()]
+        );
+        assert_eq!(store.roots(&b), vec![other.id]);
     }
 }

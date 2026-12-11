@@ -1,6 +1,6 @@
 //! Combined, selection-aware log stream.
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use dockyard_core::{BackendId, LogLevel, LogLine, ResourceId, ResourceKind, Store};
@@ -23,6 +23,8 @@ pub(crate) enum Message {
 #[derive(Clone)]
 struct Entry {
     id: ResourceId,
+    source: ResourceId,
+    seq: u64,
     line: LogLine,
 }
 
@@ -30,6 +32,8 @@ pub(crate) struct Logs {
     backend: Option<BackendId>,
     selected: Option<ResourceId>,
     entries: Vec<Entry>,
+    cursors: HashMap<ResourceId, u64>,
+    source_meta: HashMap<ResourceId, (Option<u64>, ResourceId)>,
     services: Vec<(ResourceId, String)>,
     disabled: HashSet<ResourceId>,
     query: String,
@@ -45,6 +49,8 @@ impl Default for Logs {
             backend: None,
             selected: None,
             entries: Vec::new(),
+            cursors: HashMap::new(),
+            source_meta: HashMap::new(),
             services: Vec::new(),
             disabled: HashSet::new(),
             query: String::new(),
@@ -66,7 +72,7 @@ impl Logs {
         let mut ids = if let Some(id) = &self.selected {
             vec![id.clone()]
         } else {
-            store.roots(backend)
+            store.by_kind(backend, ResourceKind::Container)
         };
         let mut seen: HashSet<_> = ids.iter().cloned().collect();
         let mut pos = 0;
@@ -79,34 +85,101 @@ impl Logs {
             );
             pos += 1;
         }
-        let mut entries = Vec::new();
+        let active = seen;
+        self.cursors.retain(|id, _| active.contains(id));
+        let mut metadata_changed = self.source_meta.keys().any(|id| !active.contains(id));
+        self.source_meta.retain(|id, _| active.contains(id));
+        let mut new_entries = Vec::new();
         let mut services = Vec::new();
         for id in ids {
-            let lines = store.logs(&id);
-            if !lines.is_empty() {
-                let resource = store.get(&id);
-                let service = resource
-                    .as_ref()
-                    .and_then(|r| r.parent.as_ref())
-                    .filter(|p| p.kind == ResourceKind::ComposeService)
-                    .cloned()
-                    .unwrap_or_else(|| id.clone());
+            let resource = store.get(&id);
+            let service = resource
+                .as_ref()
+                .and_then(|r| r.parent.as_ref())
+                .filter(|p| p.kind == ResourceKind::ComposeService)
+                .cloned()
+                .unwrap_or_else(|| id.clone());
+            let batch = store.logs_after(&id, self.cursors.get(&id).copied().unwrap_or(0));
+            self.cursors.insert(id.clone(), batch.cursor);
+            let metadata = (batch.oldest, service.clone());
+            if self.source_meta.get(&id) != Some(&metadata) {
+                metadata_changed = true;
+                self.source_meta.insert(id.clone(), metadata);
+            }
+            if batch.oldest.is_some() {
                 let name = store
                     .get(&service)
                     .map_or_else(|| service.key.clone(), |r| r.name);
                 if !services.iter().any(|(existing, _)| existing == &service) {
                     services.push((service.clone(), name));
                 }
-                entries.extend(lines.into_iter().map(|line| Entry {
-                    id: service.clone(),
-                    line,
-                }));
+            }
+            new_entries.extend(batch.lines.into_iter().map(|(seq, line)| Entry {
+                id: service.clone(),
+                source: id.clone(),
+                seq,
+                line,
+            }));
+        }
+        let mut changed = self.services != services;
+        if metadata_changed {
+            let previous_len = self.entries.len();
+            self.entries.retain(|entry| {
+                self.source_meta
+                    .get(&entry.source)
+                    .is_some_and(|(first, _)| first.is_some_and(|first| entry.seq >= first))
+            });
+            changed |= previous_len != self.entries.len();
+            for entry in &mut self.entries {
+                if let Some((_, service)) = self.source_meta.get(&entry.source)
+                    && entry.id != *service
+                {
+                    entry.id = service.clone();
+                    changed = true;
+                }
             }
         }
-        entries.sort_by_key(|e| e.line.at);
-        self.entries = entries;
         self.services = services;
-        self.refilter();
+        new_entries.sort_by_key(|e| (e.line.at, e.seq));
+        if !new_entries.is_empty() {
+            if self
+                .entries
+                .last()
+                .zip(new_entries.first())
+                .is_none_or(|(a, b)| (a.line.at, a.seq) <= (b.line.at, b.seq))
+            {
+                let first = self.entries.len();
+                self.entries.extend(new_entries);
+                if !changed {
+                    let query = self.query.to_lowercase();
+                    for i in first..self.entries.len() {
+                        if self.matches(&self.entries[i], &query) {
+                            self.hits.push(i);
+                        }
+                    }
+                }
+            } else {
+                let mut old = std::mem::take(&mut self.entries).into_iter().peekable();
+                let mut new = new_entries.into_iter().peekable();
+                let mut merged = Vec::with_capacity(old.len() + new.len());
+                while let (Some(a), Some(b)) = (old.peek(), new.peek()) {
+                    if (a.line.at, a.seq) <= (b.line.at, b.seq) {
+                        merged.push(old.next().unwrap());
+                    } else {
+                        merged.push(new.next().unwrap());
+                    }
+                }
+                merged.extend(old);
+                merged.extend(new);
+                self.entries = merged;
+                changed = true;
+            }
+        }
+        if changed {
+            self.refilter();
+        } else if self.follow {
+            self.offset = self.max_offset();
+        }
     }
 
     pub(crate) fn select(&mut self, store: &Store, id: Option<&ResourceId>) {
@@ -114,34 +187,36 @@ impl Logs {
             self.backend = Some(id.backend.clone());
         }
         self.selected = id.cloned();
+        let reset = !self.disabled.is_empty();
         self.disabled.clear();
-        if let Some(backend) = self
-            .backend
-            .clone()
-            .or_else(|| id.map(|id| id.backend.clone()))
-        {
+        if let Some(backend) = self.backend.clone() {
             self.refresh(store, &backend);
+            if reset {
+                self.refilter();
+            }
         }
     }
 
     fn max_offset(&self) -> f32 {
         (self.hits.len() as f32 * T.sizes.log_row - self.viewport.get().height).max(0.0)
     }
+    fn matches(&self, entry: &Entry, query: &str) -> bool {
+        !self.disabled.contains(&entry.id)
+            && (query.is_empty()
+                || entry.line.text.to_lowercase().contains(query)
+                || self
+                    .services
+                    .iter()
+                    .find(|(id, _)| id == &entry.id)
+                    .is_some_and(|(_, name)| name.to_lowercase().contains(query)))
+    }
     fn refilter(&mut self) {
         let query = self.query.to_lowercase();
-        let names: BTreeMap<_, _> = self.services.iter().map(|(id, name)| (id, name)).collect();
         self.hits = self
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| {
-                !self.disabled.contains(&e.id)
-                    && (query.is_empty()
-                        || e.line.text.to_lowercase().contains(&query)
-                        || names
-                            .get(&e.id)
-                            .is_some_and(|n| n.to_lowercase().contains(&query)))
-            })
+            .filter(|(_, entry)| self.matches(entry, &query))
             .map(|(i, _)| i)
             .collect();
         self.offset = if self.follow {
@@ -494,5 +569,68 @@ mod tests {
         assert_eq!(logs.entries[0].id, a);
         logs.select(&store, Some(&root));
         assert_eq!(logs.entries.len(), 2);
+    }
+    #[test]
+    fn incremental_cache_handles_out_of_order_eviction_and_removal() {
+        let store = Store::new(StoreConfig {
+            log_cap: 2,
+            ..StoreConfig::default()
+        });
+        let backend = BackendId("docker:test".into());
+        let service = ResourceId::new(&backend, ResourceKind::ComposeService, "stack/api");
+        let container = ResourceId::new(&backend, ResourceKind::Container, "container");
+        for (id, parent) in [(&service, None), (&container, Some(service.clone()))] {
+            store.apply(BackendEvent::Upsert(ResourceSnapshot {
+                id: id.clone(),
+                parent,
+                name: id.key.clone(),
+                health: Health::Running,
+                labels: Default::default(),
+                detail: Default::default(),
+            }));
+        }
+        let add = |time: &str, message: &str| {
+            store.apply(BackendEvent::Log(
+                container.clone(),
+                LogLine {
+                    at: time.parse().unwrap(),
+                    stream: LogStream::Stdout,
+                    level: LogLevel::Info,
+                    tag: None,
+                    text: message.into(),
+                },
+            ))
+        };
+        add("2026-01-01T00:00:02Z", "two");
+        let mut logs = Logs::default();
+        logs.refresh(&store, &backend);
+        assert_eq!(logs.entries[0].source, container);
+        assert_eq!(logs.entries[0].id, service);
+        let cursor = logs.cursors[&container];
+        logs.refresh(&store, &backend);
+        assert_eq!(logs.entries.len(), 1);
+        assert_eq!(logs.cursors[&container], cursor);
+        add("2026-01-01T00:00:01Z", "one");
+        logs.refresh(&store, &backend);
+        assert_eq!(
+            logs.entries
+                .iter()
+                .map(|e| e.line.text.as_str())
+                .collect::<Vec<_>>(),
+            ["one", "two"]
+        );
+        add("2026-01-01T00:00:03Z", "three");
+        logs.refresh(&store, &backend);
+        assert_eq!(
+            logs.entries
+                .iter()
+                .map(|e| e.line.text.as_str())
+                .collect::<Vec<_>>(),
+            ["one", "three"]
+        );
+        store.apply(BackendEvent::Removed(container.clone()));
+        logs.refresh(&store, &backend);
+        assert!(logs.entries.is_empty());
+        assert!(!logs.cursors.contains_key(&container));
     }
 }

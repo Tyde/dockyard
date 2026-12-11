@@ -11,7 +11,7 @@ workflow of a JetBrains IDE (New UI, dark theme). Working name: **Dockyard**.
 - `design/mockup.html`: the reference screen (open it in a browser). Match it.
 
 ## Current phase
-**Phase 1: Docker read-only, end to end** (`docker` → store → tree → inspector → logs). Step 1 complete. The iced 0.14 shell runs on FakeBackend. Next up are Store indexes and incremental logs.
+**Phase 1: Docker read-only, end to end** (`docker` → store → tree → inspector → logs). Steps 1–2 complete. The iced shell uses indexed Store queries and incremental logs. Next up is the Docker backend.
 Update this line when the phase changes.
 
 ## Ground rules
