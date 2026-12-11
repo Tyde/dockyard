@@ -1,7 +1,7 @@
 # Phase 0 framework spike: GPUI vs iced
 
 Status: **done** (2026-12-12). Result and recommendation: ARCHITECTURE.md § Decision log.
-The spikes were stopped early on purpose (no re-runs or tuning); numbers are single runs. The user makes the final call.
+The spikes were stopped early on purpose (no re-runs or tuning); numbers are single runs. Decision: iced (2026-12-12).
 
 ## Versions (checked 2026-12-11)
 | Crate | Version | Notes |

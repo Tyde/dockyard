@@ -7,13 +7,13 @@ workflow of a JetBrains IDE (New UI, dark theme). Working name: **Dockyard**.
 - `docs/UI-SPEC.md`: every screen region, what it is for, the main user workflows, theme tokens
 - `docs/ARCHITECTURE.md`: crates, data flow, backend libraries, the `core` contracts
 - `docs/WORKPLAN.md`: phases, workstreams, current phase, risks, testing strategy
-- `docs/SPIKE.md`: the approved GPUI vs iced spike plan (Phase 0)
+- `docs/SPIKE.md`: the Phase 0 GPUI vs iced spike (done: iced chosen)
 - `design/mockup.html`: the reference screen (open it in a browser). Match it.
 
 ## Current phase
-**Phase 0: contracts + framework spike.** Workspace, `dockyard-core` contracts, store, FakeBackend,
-`dockyard-ui::theme`, fonts and `spikes/spike-data` are done. Now: the GPUI and iced spikes per
-`docs/SPIKE.md`. See WORKPLAN.md § Phase 0.
+**Phase 1: Docker read-only, end to end** (`docker` → store → tree → inspector → logs). Phase 0 is
+done: contracts, store, FakeBackend, theme, fonts; UI framework is **iced 0.14** (see
+ARCHITECTURE.md § Decision log; the spikes in `spikes/` are reference only). See WORKPLAN.md § Phase 0.
 Update this line when the phase changes.
 
 ## Ground rules

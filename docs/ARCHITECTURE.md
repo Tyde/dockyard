@@ -11,12 +11,15 @@ backends (docker, k8s, compose) --BackendEvent--> store (core) --change notifica
 views --Command--> backends
 ```
 
-## UI framework (decided by the Phase 0 spike)
+## UI framework: iced 0.14 (decided 2026-12-12 by the Phase 0 spike)
+
+iced is the framework; the table below is kept as the original comparison. Only `ui` and `app` import it.
+
 
 | Option | Why | Risk |
 |---|---|---|
-| **GPUI** (preferred) | Built for a code editor (powers Zed). Now a standalone Apache-2.0 crate (`gpui`, v0.3.x in late 2026). | Pre-1.0, frequent breaking changes, several community forks: pick ONE package everywhere. |
-| **iced** (fallback) | Elm architecture, stable, used by COSMIC desktop. v0.14.x. | More editor work done by hand. |
+| **GPUI** (not chosen) | Built for a code editor (powers Zed). Now a standalone Apache-2.0 crate (`gpui`, v0.3.x in late 2026). | Pre-1.0, frequent breaking changes, several community forks: pick ONE package everywhere. |
+| **iced** (chosen) | Elm architecture, stable, used by COSMIC desktop. v0.14.x. | More editor work done by hand. |
 
 Spike: build the same three screens in both and measure:
 1. Services tree with 2,000 nodes
@@ -133,7 +136,7 @@ Extension hooks other crates register with:
 - Stats sampled about 1 Hz; keep ~10 minutes of history per container.
 
 ## Decision log
-- 2026-12-12: **Phase 0 spike result (recommendation: iced; awaiting the user's call).** Details:
+- 2026-12-12: **Decision: iced 0.14.0** (user confirmed after the Phase 0 spike). Details:
   `docs/SPIKE.md`, `spikes/{gpui,iced}/NOTES.md`, raw numbers in `spikes/results/`. macOS, 120 Hz,
   one run each, release builds.
 

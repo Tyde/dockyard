@@ -9,9 +9,9 @@ backend exists.
 - [x] `core`: ids, kinds, health, `BackendEvent`, `Command`, `Backend` trait, store API
 - [x] `core`: `FakeBackend` + `fixtures/mockup.json` reproducing the mockup data
 - [x] `ui`: theme tokens from UI-SPEC.md (framework-neutral, contrast test; see SPIKE.md step 1)
-- [ ] Framework spike: GPUI vs iced on tree (2k nodes), logs (200k lines), editor (5k-line YAML).
+- [x] Framework spike: GPUI vs iced on tree (2k nodes), logs (200k lines), editor (5k-line YAML).
       Plan, layout, metrics and targets: `docs/SPIKE.md`
-- [ ] Record decision + numbers in ARCHITECTURE.md § Decision log
+- [x] Record decision + numbers (iced) in ARCHITECTURE.md § Decision log
 - [ ] CI: build, test, clippy, fmt on Linux/macOS/Windows (workflow written, not yet run on GitHub)
 
 ## Phase 1: one thin feature end to end (~4 weeks)
@@ -55,7 +55,9 @@ first.
 
 ## Risks
 - **Critical path is editor + UI framework.** Start B on day one; YAML and Dockerfile only at first.
-- **GPUI churn**: pin the version, keep the `ui` wrapper thin.
+- **Framework**: iced 0.14 is pre-1.0; pin the version, keep the `ui` wrapper thin. No
+  screen-reader support yet (no accesskit integration): track upstream, needed by Phase 4.
+- **Startup**: the iced spike missed the 500 ms startup target on the tree screen (674 ms).
 - **Contract drift**: `core` changes are additive; anything else is logged in ARCHITECTURE.md.
 - **Docker connectivity** differs per OS: test socket, pipe, Podman, SSH from Phase 1.
 - **Kubernetes auth**: test kind plus at least one real cloud cluster with a credential plugin.
