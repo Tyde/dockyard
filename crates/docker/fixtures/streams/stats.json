@@ -1,0 +1,1 @@
+{"read":"2026-01-01T00:00:00.123456789Z","cpu_stats":{"cpu_usage":{"total_usage":300},"system_cpu_usage":1200,"online_cpus":4},"precpu_stats":{"cpu_usage":{"total_usage":200},"system_cpu_usage":1000},"memory_stats":{"usage":500,"limit":1000},"networks":{"eth0":{"rx_bytes":10,"tx_bytes":20},"eth1":{"rx_bytes":30,"tx_bytes":40}}}

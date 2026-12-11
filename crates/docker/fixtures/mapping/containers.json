@@ -1,0 +1,5 @@
+[
+  {"Id":"aaa","Name":"/stack-api-1","Config":{"Image":"example/api:1","Labels":{"com.docker.compose.project":"stack","com.docker.compose.service":"api"}},"State":{"Status":"running","Running":true,"Health":{"Status":"healthy"}},"HostConfig":{"Memory":1048576,"RestartPolicy":{"Name":"always"}},"NetworkSettings":{"Ports":{"80/tcp":[{"HostIp":"0.0.0.0","HostPort":"8080"}]},"Networks":{}}},
+  {"Id":"bbb","Name":"/stack-worker-1","Config":{"Image":"example/worker:1","Labels":{"com.docker.compose.project":"stack","com.docker.compose.service":"worker"}},"State":{"Status":"exited","Running":false,"ExitCode":137,"OOMKilled":true}},
+  {"Id":"ccc","Name":"/other","Config":{"Labels":{}},"State":{"Status":"restarting","Running":true,"Restarting":true}}
+]

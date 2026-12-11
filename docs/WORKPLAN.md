@@ -19,7 +19,7 @@ Docker, read-only, through every layer: `docker` → store → tree → inspecto
 Proves the threading model, the store and the framework under real load.
 - [x] Native iced shell, Services tree, inspector, combined logs and status bar on FakeBackend
 - [x] Store indexes and incremental log reads
-- [ ] Read-only Docker backend, event stream, stats, log commands and tests
+- [x] Read-only Docker backend, event stream, stats, log commands and tests
 - [ ] Default Docker wiring and disconnected window
 
 ## Phase 2: workstreams in parallel

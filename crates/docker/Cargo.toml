@@ -7,3 +7,19 @@ publish = false
 
 [lints]
 workspace = true
+
+[features]
+integration = []
+
+[dependencies]
+dockyard-core.workspace = true
+bollard = { version = "0.22.0", features = ["ssl"] }
+futures-util = "0.3.34"
+async-trait.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+jiff.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "io-util"] }

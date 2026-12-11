@@ -1,1 +1,440 @@
-//! Dockyard docker crate (Phase 0 placeholder).
+//! Read-only Docker Engine adapter. All I/O runs on the backend runtime.
+mod mapping;
+mod streams;
+
+use std::{collections::HashMap, time::Duration};
+
+use async_trait::async_trait;
+use bollard::{
+    Docker,
+    errors::Error,
+    models::{ContainerInspectResponse, EventMessageTypeEnum as Kind},
+    query_parameters::{
+        EventsOptionsBuilder, ListContainersOptionsBuilder, ListImagesOptions, ListVolumesOptions,
+    },
+};
+use dockyard_core::{
+    Backend, BackendError, BackendEvent, BackendId, Command, CommandEnvelope, ConnState, EventSink,
+    LogOpts, ResourceId, ResourceKind, ResourceSnapshot,
+};
+use futures_util::{StreamExt, TryStreamExt, stream};
+use tokio::{sync::mpsc, task::JoinHandle};
+
+#[derive(Default)]
+pub struct DockerBackend {
+    host: Option<String>,
+}
+
+impl DockerBackend {
+    /// Explicit endpoint, primarily for isolated API tests.
+    pub fn at(host: impl Into<String>) -> Self {
+        Self {
+            host: Some(host.into()),
+        }
+    }
+
+    async fn connect(&self) -> Result<Docker, Error> {
+        let client = match self.host.as_deref() {
+            Some(host) => Docker::connect_with_host(host)?,
+            None => Docker::connect_with_defaults()?,
+        };
+        client
+            .with_timeout(Duration::from_secs(15))
+            .negotiate_version()
+            .await
+    }
+
+    async fn session(
+        &self,
+        sink: &EventSink,
+        commands: &mut mpsc::Receiver<CommandEnvelope>,
+    ) -> Result<(), String> {
+        let docker = self.connect().await.map_err(reason)?;
+        let version = docker.version().await.map_err(reason)?;
+        // Replay changes from before the list so nothing can fall into the list/watch gap.
+        let since = docker
+            .info()
+            .await
+            .map_err(reason)?
+            .system_time
+            .as_deref()
+            .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+            .unwrap_or_else(jiff::Timestamp::now)
+            .as_second()
+            .to_string();
+        let options = EventsOptionsBuilder::new().since(&since).build();
+        let mut events = Box::pin(docker.events(Some(options)).ready_chunks(256));
+        let mut state = Session::default();
+        state
+            .refresh(&docker, sink, &self.id(), Changes::all())
+            .await?;
+        sink.send(BackendEvent::Connection(
+            self.id(),
+            ConnState::Connected {
+                server: "Docker Engine".into(),
+                version: version.version.unwrap_or_default(),
+            },
+        ))
+        .await
+        .map_err(reason)?;
+        loop {
+            tokio::select! {
+                envelope = commands.recv() => {
+                    let Some(envelope) = envelope else { return Ok(()) };
+                    let result = state.command(&docker, sink, envelope.cmd);
+                    sink.send(BackendEvent::CommandDone(envelope.id, result)).await.map_err(reason)?;
+                }
+                batch = events.next() => {
+                    let mut changes = Changes::default();
+                    for event in batch.ok_or("Docker event stream ended")? {
+                        changes.record(event.map_err(reason)?);
+                    }
+                    if changes != Changes::default() {
+                        state.refresh(&docker, sink, &self.id(), changes).await?;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn reason(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+#[async_trait]
+impl Backend for DockerBackend {
+    fn id(&self) -> BackendId {
+        let remote = self
+            .host
+            .clone()
+            .or_else(|| std::env::var("DOCKER_HOST").ok())
+            .is_some_and(|h| {
+                h.starts_with("tcp://") || h.starts_with("http://") || h.starts_with("https://")
+            });
+        BackendId(
+            if remote {
+                "docker:remote"
+            } else {
+                "docker:local"
+            }
+            .into(),
+        )
+    }
+    async fn run(&self, sink: EventSink, mut commands: mpsc::Receiver<CommandEnvelope>) {
+        if sink
+            .send(BackendEvent::Connection(self.id(), ConnState::Connecting))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if let Err(reason) = self.session(&sink, &mut commands).await {
+            if sink
+                .send(BackendEvent::Connection(
+                    self.id(),
+                    ConnState::Disconnected { reason },
+                ))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            while let Some(envelope) = commands.recv().await {
+                let error = match envelope.cmd {
+                    Command::FollowLogs(..) | Command::UnfollowLogs(_) => {
+                        BackendError::Disconnected
+                    }
+                    _ => unsupported(),
+                };
+                if sink
+                    .send(BackendEvent::CommandDone(envelope.id, Err(error)))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn unsupported() -> BackendError {
+    BackendError::Unsupported("Docker backend is read-only and supports container logs only".into())
+}
+
+#[derive(Default, PartialEq)]
+struct Changes {
+    containers: bool,
+    images: bool,
+    volumes: bool,
+    networks: bool,
+}
+impl Changes {
+    fn record(&mut self, event: bollard::models::EventMessage) {
+        match event.typ {
+            Some(Kind::CONTAINER)
+                if !event
+                    .action
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("exec_")) =>
+            {
+                self.containers = true
+            }
+            Some(Kind::IMAGE) => self.images = true,
+            Some(Kind::NETWORK) => {
+                self.networks = true;
+                self.containers = true;
+            }
+            Some(Kind::VOLUME) => self.volumes = true,
+            _ => {}
+        }
+    }
+
+    fn all() -> Self {
+        Self {
+            containers: true,
+            images: true,
+            volumes: true,
+            networks: true,
+        }
+    }
+    fn includes(&self, kind: ResourceKind) -> bool {
+        match kind {
+            ResourceKind::Image => self.images,
+            ResourceKind::Volume => self.volumes,
+            ResourceKind::Network => self.networks,
+            _ => self.containers,
+        }
+    }
+}
+
+async fn inspect_all(docker: &Docker) -> Result<Vec<ContainerInspectResponse>, Error> {
+    let list = docker
+        .list_containers(Some(ListContainersOptionsBuilder::new().all(true).build()))
+        .await?;
+    stream::iter(list.into_iter().filter_map(|c| c.id))
+        .map(|key| async move {
+            match docker.inspect_container(&key, None).await {
+                Ok(c) => Ok(Some(c)),
+                // A container can disappear between list and inspect.
+                Err(Error::DockerResponseServerError {
+                    status_code: 404, ..
+                }) => Ok(None),
+                Err(error) => Err(error),
+            }
+        })
+        .buffer_unordered(8)
+        .try_filter_map(|c| async move { Ok(c) })
+        .try_collect()
+        .await
+}
+
+struct Worker(JoinHandle<()>);
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[derive(Default)]
+struct Session {
+    inventory: HashMap<ResourceId, ResourceSnapshot>,
+    stats: HashMap<ResourceId, Worker>,
+    logs: HashMap<ResourceId, (LogOpts, Worker)>,
+}
+
+impl Session {
+    fn command(
+        &mut self,
+        docker: &Docker,
+        sink: &EventSink,
+        cmd: Command,
+    ) -> Result<(), BackendError> {
+        match cmd {
+            Command::FollowLogs(id, opts)
+                if id.kind == ResourceKind::Container && !opts.previous =>
+            {
+                if !self.inventory.contains_key(&id) {
+                    return Err(BackendError::NotFound(id));
+                }
+                let worker = Worker(tokio::spawn(streams::logs(
+                    docker.clone(),
+                    id.clone(),
+                    opts.clone(),
+                    sink.clone(),
+                )));
+                self.logs.insert(id, (opts, worker));
+            }
+            Command::UnfollowLogs(id) if id.kind == ResourceKind::Container => {
+                self.logs.remove(&id);
+            }
+            _ => return Err(unsupported()),
+        }
+        Ok(())
+    }
+
+    async fn refresh(
+        &mut self,
+        docker: &Docker,
+        sink: &EventSink,
+        backend: &BackendId,
+        changes: Changes,
+    ) -> Result<(), String> {
+        let containers = if changes.containers {
+            inspect_all(docker).await.map_err(reason)?
+        } else {
+            vec![]
+        };
+        let images = if changes.images {
+            docker
+                .list_images(None::<ListImagesOptions>)
+                .await
+                .map_err(reason)?
+        } else {
+            vec![]
+        };
+        let volumes = if changes.volumes {
+            docker
+                .list_volumes(None::<ListVolumesOptions>)
+                .await
+                .map_err(reason)?
+                .volumes
+                .unwrap_or_default()
+        } else {
+            vec![]
+        };
+        let networks = if changes.networks {
+            docker.list_networks(None).await.map_err(reason)?
+        } else {
+            vec![]
+        };
+        let mut old = std::mem::take(&mut self.inventory);
+        // Reparent surviving containers before removing obsolete groups. Store removal cascades.
+        for snapshot in mapping::snapshots(backend, containers, images, volumes, networks) {
+            let id = snapshot.id.clone();
+            let previous = old.remove(&id);
+            if previous.as_ref() != Some(&snapshot) {
+                sink.send(BackendEvent::Upsert(snapshot.clone()))
+                    .await
+                    .map_err(reason)?;
+            }
+            if id.kind == ResourceKind::Container {
+                if snapshot.detail["running"] == true {
+                    if self.stats.get(&id).is_none_or(|w| w.0.is_finished()) {
+                        self.stats.insert(
+                            id.clone(),
+                            Worker(tokio::spawn(streams::stats(
+                                docker.clone(),
+                                id.clone(),
+                                sink.clone(),
+                            ))),
+                        );
+                    }
+                    if previous.as_ref().is_some_and(|p| {
+                        p.detail["running"] != true
+                            || p.detail["started_at"] != snapshot.detail["started_at"]
+                    }) && let Some((opts, _)) = self.logs.remove(&id)
+                    {
+                        let mut resume = opts;
+                        // Include messages written before the restart event reached us.
+                        resume.since = snapshot.detail["started_at"]
+                            .as_str()
+                            .and_then(|s| s.parse().ok());
+                        resume.tail = if resume.since.is_some() {
+                            None
+                        } else {
+                            Some(0)
+                        };
+                        let worker = Worker(tokio::spawn(streams::logs(
+                            docker.clone(),
+                            id.clone(),
+                            resume.clone(),
+                            sink.clone(),
+                        )));
+                        self.logs.insert(id.clone(), (resume, worker));
+                    }
+                } else {
+                    self.stats.remove(&id);
+                }
+            }
+            self.inventory.insert(id, snapshot);
+        }
+        for (id, snap) in old {
+            if changes.includes(id.kind) {
+                self.stats.remove(&id);
+                self.logs.remove(&id);
+                sink.send(BackendEvent::Removed(id)).await.map_err(reason)?;
+            } else {
+                self.inventory.insert(id, snap);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dockyard_core::{CommandId, Health};
+
+    #[test]
+    fn recorded_inspect_response() {
+        let c = serde_json::from_str(include_str!("../fixtures/inspect.json")).unwrap();
+        let rows = mapping::snapshots(
+            &DockerBackend::default().id(),
+            vec![c],
+            vec![],
+            vec![],
+            vec![],
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "small_hodgkin");
+        assert_eq!(rows[0].health, Health::Healthy);
+        assert_eq!(rows[0].detail["running"], true);
+    }
+
+    #[tokio::test]
+    async fn unavailable_engine_still_answers_every_command() {
+        let backend = DockerBackend::at("invalid://missing");
+        let id = ResourceId::new(&backend.id(), ResourceKind::Container, "c");
+        let (sink, mut events) = EventSink::channel(8);
+        let (tx, rx) = mpsc::channel(2);
+        for (n, cmd) in [Command::Stop(id.clone()), Command::UnfollowLogs(id)]
+            .into_iter()
+            .enumerate()
+        {
+            tx.send(CommandEnvelope {
+                id: CommandId(n as u64),
+                cmd,
+            })
+            .await
+            .unwrap();
+        }
+        drop(tx);
+        backend.run(sink, rx).await;
+        assert!(matches!(
+            events.recv().await,
+            Some(BackendEvent::Connection(_, ConnState::Connecting))
+        ));
+        assert!(matches!(
+            events.recv().await,
+            Some(BackendEvent::Connection(_, ConnState::Disconnected { .. }))
+        ));
+        assert!(matches!(
+            events.recv().await,
+            Some(BackendEvent::CommandDone(
+                CommandId(0),
+                Err(BackendError::Unsupported(_))
+            ))
+        ));
+        assert_eq!(
+            events.recv().await,
+            Some(BackendEvent::CommandDone(
+                CommandId(1),
+                Err(BackendError::Disconnected)
+            ))
+        );
+        assert!(events.recv().await.is_none());
+    }
+}

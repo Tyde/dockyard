@@ -1,0 +1,59 @@
+{
+  "read": "2017-12-06T00:42:03.8352972Z",
+  "cpu_stats": {
+    "cpu_usage": {
+      "total_usage": 212198028,
+      "percpu_usage": [
+        71592953,
+        42494761,
+        59298344,
+        38811970
+      ],
+      "usage_in_kernelmode": 170000000,
+      "usage_in_usermode": 20000000
+    },
+    "system_cpu_usage": 545941980000000,
+    "online_cpus": 4,
+    "throttling_data": {
+      "periods": 0,
+      "throttled_periods": 0,
+      "throttled_time": 0
+    }
+  },
+  "precpu_stats": {
+    "cpu_usage": {
+      "total_usage": 211307214,
+      "percpu_usage": [
+        71451389,
+        42097782,
+        59298344,
+        38459699
+      ],
+      "usage_in_kernelmode": 170000000,
+      "usage_in_usermode": 20000000
+    },
+    "system_cpu_usage": 545937990000000,
+    "online_cpus": 4,
+    "throttling_data": {
+      "periods": 0,
+      "throttled_periods": 0,
+      "throttled_time": 0
+    }
+  },
+  "networks": {
+    "eth0": {
+      "rx_bytes": 1230,
+      "rx_packets": 19,
+      "rx_errors": 0,
+      "rx_dropped": 0,
+      "tx_bytes": 0,
+      "tx_packets": 0,
+      "tx_errors": 0,
+      "tx_dropped": 0
+    }
+  },
+  "memory_stats": {
+    "usage": 647168,
+    "limit": 2095874048
+  }
+}
