@@ -1,0 +1,28 @@
+{
+  "extra": {
+    "data_ms": 107.155292,
+    "dropped_frames": 29,
+    "first_draw_end_ms": 325.907959,
+    "frame_count": 600,
+    "frame_max_ms": 3.077333,
+    "frame_mean_ms": 0.2646026133333335,
+    "interval_p50_ms": 8.374625,
+    "interval_p95_ms": 12.369083,
+    "keystroke_max_ms": 16.92,
+    "keystroke_p50_ms": 8.340375,
+    "keystroke_p95_ms": 11.507209,
+    "keystrokes": 174,
+    "present_mode": "default (vsync)",
+    "refresh_period_ms_estimated": 8.293417000000002,
+    "reparse_p50_ms": 0.313666,
+    "reparse_p95_ms": 9.118292,
+    "typing_frame_p95_ms": 9.302792
+  },
+  "frame_p50_ms": 0.218333,
+  "frame_p95_ms": 0.508916,
+  "frame_p99_ms": 0.7748339999999999,
+  "framework": "iced",
+  "rss_mb": 131.890625,
+  "screen": "editor",
+  "startup_ms": 335.76887500000004
+}

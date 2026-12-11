@@ -133,7 +133,28 @@ Extension hooks other crates register with:
 - Stats sampled about 1 Hz; keep ~10 minutes of history per container.
 
 ## Decision log
-- (pending: record the Phase 0 framework decision here)
+- 2026-12-12: **Phase 0 spike result (recommendation: iced; awaiting the user's call).** Details:
+  `docs/SPIKE.md`, `spikes/{gpui,iced}/NOTES.md`, raw numbers in `spikes/results/`. macOS, 120 Hz,
+  one run each, release builds.
+
+  | | GPUI 0.3.0 | iced 0.14.0 |
+  |---|---|---|
+  | Builds on stable Rust | no: needs `RUSTC_BOOTSTRAP=1` + `feature(drop_guard)` | yes |
+  | All three screens working | no: no text glyphs render (cause not found) | yes |
+  | Startup tree / logs / editor | 266 / 326 / 289 ms | 674 / 456 / 336 ms |
+  | Frame interval p95, dropped frames (tree / logs / editor) | 11.5, 18 / 11.1, 5 / 10.9, 18 | 11.7, 21 / 11.1, 19 / 12.4, 29 |
+  | Keystroke p95 (max) | 9.4 (16.6) ms | 11.5 (16.9) ms |
+  | Filter 200k lines | 2–9 ms | 2–12 ms |
+  | RSS | 102–189 MB | 132–196 MB |
+  | Wavy underline / inline hints | native / ~60 lines | quads / easy |
+  | IME / accessibility | input handler present, untested / none | not wired / none (no accesskit in 0.14) |
+
+  CPU frame times are not comparable (the two frameworks expose different hooks), so the comparison
+  uses presented-frame intervals. Performance is close; GPUI is a bit smoother but the crates.io
+  release does not build on stable and did not render text in the spike. iced is complete and meets
+  the keystroke and filter targets; startup misses 500 ms on the tree screen. Open risks: iced has no
+  screen-reader support yet; GPUI could be revisited when a release builds on stable (the UI stays
+  behind `crates/ui`).
 - 2026-12-11: Crate packages are named `dockyard-<dir>` (`dockyard-core`, `dockyard-ui`, …); the
   directories stay `crates/<dir>`. A package named `core` shadows Rust's built-in `core` crate and
   breaks the `::core::…` paths emitted by serde/thiserror/tracing derives. Binary package: `app`.

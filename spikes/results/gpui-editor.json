@@ -1,0 +1,29 @@
+{
+  "framework": "gpui",
+  "screen": "editor",
+  "startup_ms": 288.55141699999996,
+  "frame_p50_ms": 6.251875,
+  "frame_p95_ms": 9.634375,
+  "frame_p99_ms": 13.310790999999998,
+  "rss_mb": 104.203125,
+  "extra": {
+    "frame_count": 600,
+    "frame_mean_ms": 5.204149615000004,
+    "frame_max_ms": 17.621041,
+    "data_ms": 0.33108299999999996,
+    "interval_p50_ms": 8.340542,
+    "interval_p95_ms": 10.933084,
+    "dropped_frames": 18,
+    "refresh_period_ms": 8.333333,
+    "draw_only_p50_ms": 0.5093749999999999,
+    "draw_only_p95_ms": 1.3147499999999999,
+    "present_only_p50_ms": 5.78625,
+    "present_only_p95_ms": 9.181375000000001,
+    "keystroke_p50_ms": 8.293958,
+    "keystroke_p95_ms": 9.385375,
+    "keystroke_max_ms": 16.633458,
+    "keystroke_count": 174,
+    "reparse_p50_ms": 0.27525,
+    "reparse_p95_ms": 7.9586250000000005
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "framework": "gpui",
+  "screen": "tree",
+  "startup_ms": 266.294875,
+  "frame_p50_ms": 2.488584,
+  "frame_p95_ms": 10.124333,
+  "frame_p99_ms": 11.433582999999999,
+  "rss_mb": 102.453125,
+  "extra": {
+    "frame_count": 600,
+    "frame_mean_ms": 4.465013358333341,
+    "frame_max_ms": 16.536709,
+    "data_ms": 11.299750000000001,
+    "interval_p50_ms": 8.372333,
+    "interval_p95_ms": 11.532375,
+    "dropped_frames": 18,
+    "refresh_period_ms": 8.333333,
+    "draw_only_p50_ms": 0.761292,
+    "draw_only_p95_ms": 2.548959,
+    "present_only_p50_ms": 1.2979999999999998,
+    "present_only_p95_ms": 9.151417
+  }
+}

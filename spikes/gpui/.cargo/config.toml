@@ -1,0 +1,6 @@
+# gpui 0.3.0 uses std::mem::DropGuard (unstable in rustc 1.99). Enable it on the stable toolchain.
+[env]
+RUSTC_BOOTSTRAP = "1"
+
+[build]
+rustflags = ["-Zcrate-attr=feature(drop_guard)", "-Aunused_features"]

@@ -1,0 +1,30 @@
+[package]
+name = "spike-gpui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone workspace: own Cargo.lock, not part of the root workspace.
+[workspace]
+
+[[bin]]
+name = "spike-gpui"
+path = "src/main.rs"
+
+[dependencies]
+dockyard-core = { path = "../../crates/core" }
+dockyard-ui = { path = "../../crates/ui" }
+spike-data = { path = "../spike-data" }
+gpui = { version = "0.3.0", features = ["profiler"] }
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }
+ropey = "1.6.1"
+tree-sitter = "0.27.2"
+tree-sitter-yaml = "0.7.2"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+serde_json = "1.0.157"
+
+[profile.release]
+debug = false
+
+[lints.clippy]
+all = "warn"

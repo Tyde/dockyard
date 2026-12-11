@@ -1,0 +1,28 @@
+{
+  "extra": {
+    "data_ms": 119.698375,
+    "dropped_frames": 19,
+    "filter_ms": {
+      "ch_": 2.161292,
+      "error": 2.791709,
+      "order": 11.995542
+    },
+    "first_draw_end_ms": 404.176125,
+    "follow_frame_p50_ms": 6.484000999999999,
+    "follow_frame_p95_ms": 7.952749,
+    "frame_count": 600,
+    "frame_max_ms": 0.511207,
+    "frame_mean_ms": 0.07044679,
+    "interval_p50_ms": 8.4125,
+    "interval_p95_ms": 11.116292,
+    "present_mode": "default (vsync)",
+    "refresh_period_ms_estimated": 8.35325
+  },
+  "frame_p50_ms": 0.059208,
+  "frame_p95_ms": 0.131999,
+  "frame_p99_ms": 0.255625,
+  "framework": "iced",
+  "rss_mb": 195.859375,
+  "screen": "logs",
+  "startup_ms": 455.602958
+}

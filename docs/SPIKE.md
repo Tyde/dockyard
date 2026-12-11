@@ -1,8 +1,7 @@
 # Phase 0 framework spike: GPUI vs iced
 
-Status: **in progress** (2026-12-12): theme, fonts and spike-data done; both spikes being built
-from the shared implementation spec `spikes/SPEC.md`. Result goes into ARCHITECTURE.md § Decision log;
-the user makes the final call.
+Status: **done** (2026-12-12). Result and recommendation: ARCHITECTURE.md § Decision log.
+The spikes were stopped early on purpose (no re-runs or tuning); numbers are single runs. The user makes the final call.
 
 ## Versions (checked 2026-12-11)
 | Crate | Version | Notes |
