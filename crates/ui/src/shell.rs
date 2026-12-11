@@ -1,0 +1,394 @@
+use crate::{T, color, inspector, logs, tree};
+use dockyard_core::{BackendId, ConnState, Health, ResourceId, ResourceKind, Store, StoreChange};
+use iced::widget::{Space, button, canvas, column, container, row, text, tooltip};
+use iced::{Center, Element, Fill, Font, Point, Size, Task};
+use tokio::sync::broadcast::error::TryRecvError;
+
+const U: f32 = T.sizes.unit;
+
+pub fn run(store: Store, backend: BackendId) -> iced::Result {
+    iced::application(
+        move || Shell::boot(store.clone(), backend.clone()),
+        Shell::update,
+        Shell::view,
+    )
+    .title("Dockyard")
+    .theme(|_: &Shell| iced::Theme::Dark)
+    .style(|_, _| iced::theme::Style {
+        background_color: color(T.bg.editor),
+        text_color: color(T.text.primary),
+    })
+    .default_font(Font::with_name(T.fonts.ui_family))
+    .font(include_bytes!("../../../assets/fonts/Inter-Regular.ttf").as_slice())
+    .font(include_bytes!("../../../assets/fonts/Inter-Medium.ttf").as_slice())
+    .font(include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf").as_slice())
+    .font(include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf").as_slice())
+    .font(include_bytes!("../../../assets/fonts/JetBrainsMono-Medium.ttf").as_slice())
+    .window(iced::window::Settings {
+        size: Size::new(T.sizes.window_width, T.sizes.window_height),
+        min_size: Some(Size::new(
+            T.sizes.tree_width * 2.5,
+            T.sizes.logs_height * 2.5,
+        )),
+        position: iced::window::Position::Centered,
+        ..Default::default()
+    })
+    .run()
+}
+
+struct Shell {
+    store: Store,
+    backend: BackendId,
+    tree: tree::Tree,
+    logs: logs::Logs,
+    selected: Option<ResourceId>,
+    counts: String,
+    show_tree: bool,
+    show_logs: bool,
+}
+
+#[derive(Clone, Debug)]
+enum Message {
+    Refresh { resources: bool, logs: bool },
+    Tree(tree::Message),
+    Logs(logs::Message),
+    Tool(Tool),
+    All,
+}
+
+impl Shell {
+    fn boot(store: Store, backend: BackendId) -> (Self, Task<Message>) {
+        let rx = store.subscribe();
+        // Wake on changes and coalesce bursts to one view update per frame.
+        let changes = iced::futures::stream::unfold(rx, |mut rx| async move {
+            let first = rx.recv().await;
+            if matches!(first, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                return None;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+            let mut resources = false;
+            let mut logs = false;
+            let mut change = first.ok();
+            loop {
+                match change {
+                    Some(StoreChange::Stats(_) | StoreChange::CommandDone(_)) => {}
+                    Some(StoreChange::Logs(_)) => logs = true,
+                    _ => {
+                        resources = true;
+                        break;
+                    }
+                }
+                change = match rx.try_recv() {
+                    Ok(c) => Some(c),
+                    Err(TryRecvError::Lagged(_)) => None,
+                    Err(_) => break,
+                }
+            }
+            if resources {
+                rx = rx.resubscribe();
+            }
+            Some((Message::Refresh { resources, logs }, rx))
+        });
+        (
+            Self {
+                store,
+                backend,
+                tree: Default::default(),
+                logs: Default::default(),
+                selected: None,
+                counts: String::new(),
+                show_tree: true,
+                show_logs: true,
+            },
+            Task::batch([
+                Task::done(Message::Refresh {
+                    resources: true,
+                    logs: true,
+                }),
+                Task::run(changes, |m| m),
+            ]),
+        )
+    }
+    fn update(&mut self, msg: Message) {
+        match msg {
+            Message::Refresh { resources, logs } => {
+                if resources {
+                    self.tree.refresh(&self.store, &self.backend);
+                    self.counts = counts(&self.store, &self.backend);
+                    if self
+                        .selected
+                        .as_ref()
+                        .is_some_and(|id| self.store.get(id).is_none())
+                    {
+                        self.selected = None;
+                        self.logs.select(&self.store, None);
+                    }
+                    if self.selected.is_none() {
+                        self.selected = self
+                            .store
+                            .by_kind(&self.backend, ResourceKind::Container)
+                            .into_iter()
+                            .next();
+                    }
+                }
+                if resources || logs {
+                    self.logs.refresh(&self.store, &self.backend)
+                }
+            }
+            Message::Tree(msg) => {
+                if let Some(id) = self.tree.update(msg) {
+                    self.logs.select(&self.store, Some(&id));
+                    self.selected = Some(id);
+                }
+            }
+            Message::Logs(msg) => self.logs.update(msg),
+            Message::All => {
+                self.logs.select(&self.store, None);
+                self.show_logs = true;
+            }
+            Message::Tool(Tool::Services) => self.show_tree = !self.show_tree,
+            Message::Tool(Tool::Logs) => self.show_logs = !self.show_logs,
+            Message::Tool(Tool::Folder(kind)) => {
+                self.show_tree = true;
+                self.tree.focus_kind(kind);
+            }
+        }
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        let target = self
+            .backend
+            .0
+            .strip_prefix("docker:")
+            .unwrap_or(&self.backend.0);
+        let (connection, dot) = match self.store.connection(&self.backend) {
+            Some(ConnState::Connected { server, version }) => {
+                (format!("{server} {version} · {target}"), T.status.ok)
+            }
+            Some(ConnState::Disconnected { .. }) => {
+                ("Docker · Disconnected".into(), T.status.error)
+            }
+            _ => ("Docker · Connecting…".into(), T.status.warn),
+        };
+        let logo = container(
+            text("DY")
+                .font(Font::with_name(T.fonts.code_family))
+                .size(T.fonts.log_size)
+                .color(color(T.text.on_accent)),
+        )
+        .center(T.sizes.tree_row)
+        .style(|_| {
+            container::rounded_box(&iced::Theme::Dark)
+                .background(color(T.bg.brand))
+                .border(iced::border::rounded(U))
+        });
+        let toolbar = row![
+            logo,
+            text("Dockyard").size(T.fonts.ui_size).font(Font {
+                weight: iced::font::Weight::Semibold,
+                ..Font::with_name(T.fonts.ui_family)
+            }),
+            text("/").color(color(T.text.muted)).size(T.fonts.ui_size),
+            text(format!("Docker · {target}")).size(T.fonts.ui_size),
+            Space::new().width(Fill),
+            text("Read only")
+                .size(T.fonts.log_size)
+                .color(color(T.text.secondary)),
+            button(text("All logs").size(T.fonts.ui_size))
+                .on_press(Message::All)
+                .style(tool_style(false))
+        ]
+        .align_y(Center)
+        .spacing(U * 3.)
+        .padding([0., U * 3.])
+        .height(T.sizes.toolbar);
+        let strip = column![
+            tool(Tool::Services, "Services", self.show_tree),
+            tool(Tool::Folder(ResourceKind::Image), "Images", false),
+            tool(Tool::Folder(ResourceKind::Volume), "Volumes", false),
+            tool(Tool::Folder(ResourceKind::Network), "Networks", false),
+            Space::new().height(Fill),
+            tool(Tool::Logs, "Logs", self.show_logs)
+        ]
+        .spacing(U)
+        .padding(U)
+        .height(Fill);
+        let mut upper = row![].height(Fill).spacing(U / 4.);
+        if self.show_tree {
+            upper = upper.push(self.tree.view(self.selected.as_ref()).map(Message::Tree));
+        }
+        upper = upper.push(inspector::view(&self.store, self.selected.as_ref()));
+        let mut workspace = column![upper].spacing(U / 4.).width(Fill);
+        if self.show_logs {
+            workspace = workspace.push(self.logs.view().map(Message::Logs));
+        }
+        let status = row![
+            container(Space::new())
+                .width(U * 2.)
+                .height(U * 2.)
+                .style(move |_| container::Style::default()
+                    .background(color(dot))
+                    .border(iced::border::rounded(U))),
+            text(connection).size(T.fonts.log_size),
+            Space::new().width(Fill),
+            text(&self.counts)
+                .size(T.fonts.log_size)
+                .color(color(T.text.secondary))
+        ]
+        .align_y(Center)
+        .spacing(U * 2.)
+        .padding([0., U * 3.])
+        .height(T.sizes.status_bar);
+        column![
+            container(toolbar).style(panel),
+            row![container(strip).style(panel), workspace]
+                .spacing(U / 4.)
+                .height(Fill),
+            container(status).style(panel)
+        ]
+        .spacing(U / 4.)
+        .into()
+    }
+}
+
+fn counts(store: &Store, backend: &BackendId) -> String {
+    let mut totals = [0; 5];
+    for id in store.by_kind(backend, ResourceKind::Container) {
+        if let Some(s) = store.get(&id) {
+            totals[match s.health {
+                Health::Running | Health::Healthy => 0,
+                Health::Exited { .. } | Health::Completed => 1,
+                Health::Restarting => 2,
+                Health::Starting => 3,
+                _ => 4,
+            }] += 1;
+        }
+    }
+    totals
+        .into_iter()
+        .zip(["running", "exited", "restarting", "starting", "other"])
+        .filter(|(n, name)| *n > 0 || *name == "running")
+        .map(|(n, name)| format!("{n} {name}"))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn panel(_: &iced::Theme) -> container::Style {
+    container::Style::default().background(color(T.bg.panel))
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Tool {
+    Services,
+    Folder(ResourceKind),
+    Logs,
+}
+
+fn tool_style(active: bool) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_, status| button::Style {
+        text_color: color(T.text.primary),
+        background: Some(
+            color(if active {
+                T.bg.active
+            } else if status == button::Status::Hovered {
+                T.bg.hover
+            } else {
+                T.bg.panel
+            })
+            .into(),
+        ),
+        border: iced::border::rounded(U * 1.5),
+        ..Default::default()
+    }
+}
+fn tool(id: Tool, title: &'static str, active: bool) -> Element<'static, Message> {
+    let size = U * 4.5;
+    let icon = canvas(id).width(size).height(size);
+    tooltip(
+        button(
+            container(icon)
+                .center_x(T.sizes.strip_icon_width)
+                .center_y(T.sizes.strip_icon_height),
+        )
+        .padding(0)
+        .style(tool_style(active))
+        .on_press(Message::Tool(id)),
+        container(text(title).size(T.fonts.ui_size))
+            .padding(U)
+            .style(panel),
+        tooltip::Position::Right,
+    )
+    .into()
+}
+
+impl canvas::Program<Message> for Tool {
+    type State = ();
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &iced::Renderer,
+        _: &iced::Theme,
+        bounds: iced::Rectangle,
+        _: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let p = |x: f32, y: f32| Point::new(x * bounds.width / 16., y * bounds.height / 16.);
+        let path = canvas::Path::new(|b| {
+            let line = |b: &mut canvas::path::Builder, x, y, u, v| {
+                b.move_to(p(x, y));
+                b.line_to(p(u, v));
+            };
+            match self {
+                Tool::Services => {
+                    for y in [2., 10.] {
+                        b.rectangle(p(2., y), Size::new(bounds.width * 0.75, bounds.height / 4.));
+                        line(b, 4., y + 2., 5., y + 2.);
+                    }
+                }
+                Tool::Logs => {
+                    for (i, x) in [14., 14., 11., 8.].into_iter().enumerate() {
+                        let y = 3. + 3. * i as f32;
+                        line(b, 2., y, x, y);
+                    }
+                }
+                Tool::Folder(ResourceKind::Image) => {
+                    b.move_to(p(8., 1.));
+                    for (x, y) in [(14., 4.), (14., 12.), (8., 15.), (2., 12.), (2., 4.)] {
+                        b.line_to(p(x, y))
+                    }
+                    b.close();
+                    line(b, 2., 4., 8., 7.);
+                    b.line_to(p(14., 4.));
+                    line(b, 8., 7., 8., 15.);
+                }
+                Tool::Folder(ResourceKind::Volume) => {
+                    for y in [3., 8., 13.] {
+                        b.move_to(p(2., y));
+                        b.bezier_curve_to(p(2., y + 3.), p(14., y + 3.), p(14., y));
+                    }
+                    b.move_to(p(2., 3.));
+                    b.bezier_curve_to(p(2., 0.), p(14., 0.), p(14., 3.));
+                    for x in [2., 14.] {
+                        line(b, x, 3., x, 13.);
+                    }
+                }
+                Tool::Folder(_) => {
+                    for (x, y) in [(8., 3.), (3., 13.), (13., 13.)] {
+                        b.move_to(p(x + 1.5, y));
+                        b.circle(p(x, y), bounds.width * 1.5 / 16.);
+                    }
+                    line(b, 8., 5., 8., 8.);
+                    line(b, 4., 11., 8., 8.);
+                    b.line_to(p(12., 11.));
+                }
+            }
+        });
+        frame.stroke(
+            &path,
+            canvas::Stroke::default()
+                .with_width(U / 3.)
+                .with_color(color(T.text.primary)),
+        );
+        vec![frame.into_geometry()]
+    }
+}

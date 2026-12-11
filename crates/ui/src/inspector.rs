@@ -1,0 +1,363 @@
+//! Read-only, resource-aware details for the selected item in the services tree.
+
+use crate::{T, color};
+use dockyard_core::{
+    ids::{ResourceId, ResourceKind},
+    store::Store,
+};
+use iced::{
+    Alignment, Element, Length,
+    widget::{column, container, progress_bar, row, scrollable, text},
+};
+use serde_json::Value;
+
+/// Render details for a selection. The inspector owns the snapshot and strings it displays,
+/// so the returned element does not borrow from the store.
+pub(crate) fn view<'a, M: Clone + 'a>(
+    store: &Store,
+    selected: Option<&ResourceId>,
+) -> Element<'a, M> {
+    let Some(snapshot) = selected.and_then(|id| store.get(id)) else {
+        return container(
+            column![
+                text("INSPECTOR").size(T.fonts.log_size),
+                text("Select a resource to inspect").size(T.fonts.ui_size)
+            ]
+            .spacing(unit(3.0)),
+        )
+        .padding(unit(4.0))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(color(T.bg.panel).into()),
+            ..Default::default()
+        })
+        .into();
+    };
+
+    let detail = snapshot.detail;
+    let stats = store.latest_stats(&snapshot.id);
+    let kind = kind_label(snapshot.id.kind);
+    let state = health_label(&snapshot.health);
+    let status_color = health_color(&snapshot.health);
+    let mut body = column![
+        text(format!("Inspector   /   {kind}"))
+            .size(T.fonts.log_size)
+            .color(color(T.text.muted)),
+        text(snapshot.name.clone())
+            .size(T.fonts.ui_size + unit(1.5))
+            .color(color(T.text.primary)),
+        row![
+            text("●").size(T.fonts.ui_size).color(color(status_color)),
+            text(state)
+                .size(T.fonts.ui_size)
+                .color(color(T.text.secondary))
+        ]
+        .spacing(unit(2.0))
+        .align_y(Alignment::Center),
+        separator(),
+    ]
+    .spacing(unit(3.0));
+
+    match snapshot.id.kind {
+        ResourceKind::Container => {
+            body = body.push(section("CONTAINER DETAILS"));
+            body = body.push(field("Image", string(&detail, "image")));
+            body = body.push(field("Digest", string(&detail, "image_digest")));
+            body = body.push(field("Ports", ports(&detail)));
+            body = body.push(field("Network", string(&detail, "network")));
+            body = body.push(field("Restart policy", string(&detail, "restart")));
+            body = body.push(field("Container ID", snapshot.id.key.clone()));
+            body = body.push(separator());
+            body = body.push(section("RESOURCE USAGE"));
+            if let Some(s) = stats {
+                body = body.push(metric(
+                    "CPU",
+                    format!("{:.1}%", s.cpu_percent),
+                    s.cpu_percent / 100.0,
+                    T.status.ok,
+                ));
+                let limit = s
+                    .mem_limit_bytes
+                    .or_else(|| number(&detail, "mem_limit_bytes"));
+                let pct = limit
+                    .filter(|v| *v > 0)
+                    .map(|v| s.mem_bytes as f32 / v as f32)
+                    .unwrap_or(0.0);
+                body = body.push(metric(
+                    "Memory",
+                    format!(
+                        "{} / {}",
+                        bytes(s.mem_bytes),
+                        limit.map(bytes).unwrap_or_else(|| "—".into())
+                    ),
+                    pct,
+                    if pct > 0.85 {
+                        T.status.warn
+                    } else {
+                        T.status.ok
+                    },
+                ));
+                body = body.push(field(
+                    "Network I/O",
+                    format!("↓ {}   ↑ {}", bytes(s.net_rx_bytes), bytes(s.net_tx_bytes)),
+                ));
+            } else {
+                body = body.push(field("CPU", "No samples yet"));
+                body = body.push(field("Memory", "No samples yet"));
+            }
+        }
+        ResourceKind::ComposeProject => {
+            let children = store.children(&snapshot.id);
+            let services = children
+                .iter()
+                .filter(|id| id.kind == ResourceKind::ComposeService)
+                .count();
+            let running = children
+                .iter()
+                .filter_map(|id| store.get(id))
+                .filter(|r| {
+                    matches!(
+                        r.health,
+                        dockyard_core::health::Health::Running
+                            | dockyard_core::health::Health::Healthy
+                    )
+                })
+                .count();
+            body = body.push(section("COMPOSE PROJECT"));
+            body = body.push(field("Services", format!("{services}")));
+            body = body.push(field("Running", format!("{running} of {services}")));
+            body = body.push(field("Backend", snapshot.id.backend.0.clone()));
+            if !snapshot.labels.is_empty() {
+                body = body.push(field("Labels", snapshot.labels.len().to_string()));
+            }
+            body = body.push(section("SERVICES"));
+            for id in children
+                .iter()
+                .filter(|id| id.kind == ResourceKind::ComposeService)
+            {
+                if let Some(service) = store.get(id) {
+                    body = body.push(field(service.name, health_label(&service.health)));
+                }
+            }
+        }
+        ResourceKind::ComposeService => {
+            body = body.push(section("SERVICE"));
+            body = body.push(field("Project", string(&detail, "project")));
+            body = body.push(field("Image", string(&detail, "image")));
+            let children = store.children(&snapshot.id);
+            body = body.push(field("Containers", children.len().to_string()));
+            for id in children {
+                if let Some(child) = store.get(&id) {
+                    body = body.push(field(child.name, health_label(&child.health)));
+                }
+            }
+        }
+        ResourceKind::Image => {
+            body = body.push(section("IMAGE"));
+            body = body.push(field("Tag", string(&detail, "tag")));
+            body = body.push(field("Image ID", snapshot.id.key.clone()));
+            body = body.push(field(
+                "Size",
+                number(&detail, "size_bytes")
+                    .map(bytes)
+                    .unwrap_or_else(|| "—".into()),
+            ));
+            body = body.push(field("Created", string(&detail, "created")));
+        }
+        ResourceKind::Volume => {
+            body = body.push(section("VOLUME"));
+            body = body.push(field("Driver", string(&detail, "driver")));
+            body = body.push(field("Mount point", string(&detail, "mountpoint")));
+            body = body.push(field("Scope", string(&detail, "scope")));
+            body = body.push(field("Attached to", string(&detail, "container")));
+        }
+        ResourceKind::Network => {
+            body = body.push(section("NETWORK"));
+            body = body.push(field("Driver", string(&detail, "driver")));
+            body = body.push(field("Subnet", string(&detail, "subnet")));
+            body = body.push(field("Gateway", string(&detail, "gateway")));
+            body = body.push(field("Scope", string(&detail, "scope")));
+            body = body.push(field(
+                "Connected containers",
+                number(&detail, "containers")
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "—".into()),
+            ));
+        }
+        _ => {
+            body = body.push(section("RESOURCE DETAILS"));
+            for (key, value) in detail.as_object().into_iter().flatten() {
+                body = body.push(field(key.replace('_', " "), display(value)));
+            }
+            if detail.as_object().is_none_or(|o| o.is_empty()) {
+                body = body.push(field("Backend", snapshot.id.backend.0.clone()));
+                body = body.push(field("Resource ID", snapshot.id.key.clone()));
+            }
+        }
+    }
+    if !snapshot.labels.is_empty() {
+        body = body.push(section("LABELS"));
+    }
+    for (key, value) in &snapshot.labels {
+        body = body.push(field(key.clone(), value.clone()));
+    }
+    container(scrollable(body).width(Length::Fill).height(Length::Fill))
+        .padding(unit(4.0))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(color(T.bg.panel).into()),
+            ..Default::default()
+        })
+        .into()
+}
+
+fn unit(n: f32) -> f32 {
+    T.sizes.unit * n
+}
+fn separator<'a, M: 'a>() -> Element<'a, M> {
+    container(text(" "))
+        .width(Length::Fill)
+        .height(unit(0.25))
+        .style(|_| container::Style {
+            background: Some(color(T.border.divider).into()),
+            ..Default::default()
+        })
+        .into()
+}
+fn section<'a, M: 'a>(s: impl Into<String>) -> Element<'a, M> {
+    text(s.into())
+        .size(T.fonts.log_size)
+        .color(color(T.text.muted))
+        .into()
+}
+fn field<'a, M: 'a>(label: impl Into<String>, value: impl Into<String>) -> Element<'a, M> {
+    row![
+        text(label.into())
+            .size(T.fonts.ui_size)
+            .color(color(T.text.muted))
+            .width(Length::FillPortion(2)),
+        text(value.into())
+            .size(T.fonts.ui_size)
+            .color(color(T.text.secondary))
+            .width(Length::FillPortion(3))
+    ]
+    .spacing(unit(2.0))
+    .into()
+}
+fn metric<'a, M: 'a>(
+    label: &'static str,
+    value: String,
+    ratio: f32,
+    tint: crate::theme::Rgba,
+) -> Element<'a, M> {
+    column![
+        row![
+            text(label)
+                .size(T.fonts.ui_size)
+                .color(color(T.text.secondary)),
+            text(value)
+                .size(T.fonts.ui_size)
+                .color(color(T.text.primary))
+        ]
+        .spacing(unit(2.0)),
+        progress_bar(0.0..=1.0, ratio.clamp(0.0, 1.0))
+            .length(Length::Fill)
+            .girth(unit(1.5))
+            .style(move |_| progress_bar::Style {
+                background: color(T.bg.hover).into(),
+                bar: color(tint).into(),
+                border: iced::Border::default().rounded(unit(0.5))
+            })
+    ]
+    .spacing(unit(1.0))
+    .into()
+}
+fn string(v: &Value, k: &str) -> String {
+    v.get(k)
+        .filter(|v| !v.is_null())
+        .map(display)
+        .unwrap_or_else(|| "—".into())
+}
+fn number(v: &Value, k: &str) -> Option<u64> {
+    v.get(k).and_then(Value::as_u64)
+}
+fn display(v: &Value) -> String {
+    v.as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| v.to_string())
+}
+fn ports(v: &Value) -> String {
+    v.get("ports")
+        .and_then(Value::as_array)
+        .map(|xs| {
+            xs.iter()
+                .map(|p| {
+                    let host = p
+                        .get("host")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!("{s}:"))
+                        .unwrap_or_default();
+                    let binding = p
+                        .get("host_port")
+                        .and_then(Value::as_u64)
+                        .map(|port| format!("{host}{port} → "))
+                        .unwrap_or_default();
+                    format!(
+                        "{binding}{}/{}",
+                        string(p, "container_port"),
+                        p.get("proto").and_then(Value::as_str).unwrap_or("tcp")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "—".into())
+}
+fn bytes(n: u64) -> String {
+    const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut x = n as f64;
+    let mut i = 0;
+    while x >= 1024.0 && i < U.len() - 1 {
+        x /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{n} B")
+    } else {
+        format!("{x:.1} {}", U[i])
+    }
+}
+fn kind_label(k: ResourceKind) -> &'static str {
+    match k {
+        ResourceKind::Container => "Container",
+        ResourceKind::ComposeProject => "Compose project",
+        ResourceKind::ComposeService => "Compose service",
+        ResourceKind::Image => "Image",
+        ResourceKind::Volume => "Volume",
+        ResourceKind::Network => "Network",
+        _ => "Resource",
+    }
+}
+fn health_label(h: &dockyard_core::health::Health) -> String {
+    use dockyard_core::Health::*;
+    match h {
+        Exited { code, oom } => format!("Exited {code}{}", if *oom { " · OOM killed" } else { "" }),
+        Degraded { ready, want } => format!("{ready}/{want} ready"),
+        CrashLoop { restarts } => format!("Crash loop · {restarts} restarts"),
+        Unknown => "Status unavailable".into(),
+        _ => format!("{h:?}"),
+    }
+}
+fn health_color(h: &dockyard_core::health::Health) -> crate::theme::Rgba {
+    use dockyard_core::health::Health::*;
+    match h {
+        Running | Healthy => T.status.ok,
+        Starting | Restarting | Degraded { .. } => T.status.warn,
+        Exited { .. } | CrashLoop { .. } => T.status.error,
+        _ => T.text.muted,
+    }
+}

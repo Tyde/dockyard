@@ -1,0 +1,498 @@
+//! Combined, selection-aware log stream.
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashSet};
+use std::rc::Rc;
+
+use dockyard_core::{BackendId, LogLevel, LogLine, ResourceId, ResourceKind, Store};
+use iced::advanced::text::{Alignment, LineHeight, Shaping, Text, Wrapping};
+use iced::advanced::widget::Tree;
+use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, renderer};
+use iced::widget::{button, column, container, row, scrollable, text, text_input};
+use iced::{Element, Event, Font, Length, Pixels, Point, Rectangle, Size, alignment};
+
+use crate::{T, color};
+
+#[derive(Debug, Clone)]
+pub(crate) enum Message {
+    Filter(String),
+    Toggle(ResourceId),
+    Follow,
+    Scroll(f32),
+}
+
+#[derive(Clone)]
+struct Entry {
+    id: ResourceId,
+    line: LogLine,
+}
+
+pub(crate) struct Logs {
+    backend: Option<BackendId>,
+    selected: Option<ResourceId>,
+    entries: Vec<Entry>,
+    services: Vec<(ResourceId, String)>,
+    disabled: HashSet<ResourceId>,
+    query: String,
+    hits: Vec<usize>,
+    offset: f32,
+    follow: bool,
+    viewport: Rc<Cell<Size>>,
+}
+
+impl Default for Logs {
+    fn default() -> Self {
+        Self {
+            backend: None,
+            selected: None,
+            entries: Vec::new(),
+            services: Vec::new(),
+            disabled: HashSet::new(),
+            query: String::new(),
+            hits: Vec::new(),
+            offset: 0.0,
+            follow: true,
+            viewport: Rc::new(Cell::new(Size::ZERO)),
+        }
+    }
+}
+
+impl Logs {
+    pub(crate) fn refresh(&mut self, store: &Store, backend: &BackendId) {
+        if self.backend.as_ref() != Some(backend) {
+            self.backend = Some(backend.clone());
+            self.selected = None;
+            self.disabled.clear();
+        }
+        let mut ids = if let Some(id) = &self.selected {
+            vec![id.clone()]
+        } else {
+            store.roots(backend)
+        };
+        let mut seen: HashSet<_> = ids.iter().cloned().collect();
+        let mut pos = 0;
+        while pos < ids.len() {
+            ids.extend(
+                store
+                    .children(&ids[pos])
+                    .into_iter()
+                    .filter(|id| seen.insert(id.clone())),
+            );
+            pos += 1;
+        }
+        let mut entries = Vec::new();
+        let mut services = Vec::new();
+        for id in ids {
+            let lines = store.logs(&id);
+            if !lines.is_empty() {
+                let resource = store.get(&id);
+                let service = resource
+                    .as_ref()
+                    .and_then(|r| r.parent.as_ref())
+                    .filter(|p| p.kind == ResourceKind::ComposeService)
+                    .cloned()
+                    .unwrap_or_else(|| id.clone());
+                let name = store
+                    .get(&service)
+                    .map_or_else(|| service.key.clone(), |r| r.name);
+                if !services.iter().any(|(existing, _)| existing == &service) {
+                    services.push((service.clone(), name));
+                }
+                entries.extend(lines.into_iter().map(|line| Entry {
+                    id: service.clone(),
+                    line,
+                }));
+            }
+        }
+        entries.sort_by_key(|e| e.line.at);
+        self.entries = entries;
+        self.services = services;
+        self.refilter();
+    }
+
+    pub(crate) fn select(&mut self, store: &Store, id: Option<&ResourceId>) {
+        if let Some(id) = id {
+            self.backend = Some(id.backend.clone());
+        }
+        self.selected = id.cloned();
+        self.disabled.clear();
+        if let Some(backend) = self
+            .backend
+            .clone()
+            .or_else(|| id.map(|id| id.backend.clone()))
+        {
+            self.refresh(store, &backend);
+        }
+    }
+
+    fn max_offset(&self) -> f32 {
+        (self.hits.len() as f32 * T.sizes.log_row - self.viewport.get().height).max(0.0)
+    }
+    fn refilter(&mut self) {
+        let query = self.query.to_lowercase();
+        let names: BTreeMap<_, _> = self.services.iter().map(|(id, name)| (id, name)).collect();
+        self.hits = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                !self.disabled.contains(&e.id)
+                    && (query.is_empty()
+                        || e.line.text.to_lowercase().contains(&query)
+                        || names
+                            .get(&e.id)
+                            .is_some_and(|n| n.to_lowercase().contains(&query)))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        self.offset = if self.follow {
+            self.max_offset()
+        } else {
+            self.offset.min(self.max_offset())
+        };
+    }
+    pub(crate) fn update(&mut self, msg: Message) {
+        match msg {
+            Message::Filter(q) => {
+                self.query = q;
+                self.refilter();
+            }
+            Message::Toggle(id) => {
+                if !self.disabled.remove(&id) {
+                    self.disabled.insert(id);
+                }
+                self.refilter();
+            }
+            Message::Follow => {
+                self.follow = !self.follow;
+                if self.follow {
+                    self.offset = self.max_offset();
+                }
+            }
+            Message::Scroll(delta) => {
+                if self.follow {
+                    self.offset = self.max_offset();
+                }
+                self.offset = (self.offset + delta).clamp(0.0, self.max_offset());
+                self.follow = self.offset >= self.max_offset();
+            }
+        }
+    }
+    pub(crate) fn view(&self) -> Element<'_, Message> {
+        let mut chips = row![]
+            .spacing(T.sizes.unit)
+            .align_y(alignment::Vertical::Center);
+        for (id, name) in &self.services {
+            let enabled = !self.disabled.contains(id);
+            chips = chips.push(
+                button(text(name).size(T.fonts.log_size))
+                    .padding([T.sizes.unit, T.sizes.unit * 2.0])
+                    .style(move |_, _| button::Style {
+                        background: Some(
+                            color(if enabled { T.bg.selection } else { T.bg.panel }).into(),
+                        ),
+                        text_color: color(if enabled {
+                            T.text.primary
+                        } else {
+                            T.text.secondary
+                        }),
+                        border: iced::Border {
+                            color: color(T.border.button),
+                            width: T.sizes.unit / 4.,
+                            radius: T.sizes.unit.into(),
+                        },
+                        ..button::Style::default()
+                    })
+                    .on_press(Message::Toggle(id.clone())),
+            );
+        }
+        let mut bar = row![
+            text("Logs").size(T.fonts.ui_size),
+            scrollable(chips)
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::default()
+                ))
+                .width(Length::Fill)
+        ]
+        .spacing(T.sizes.unit)
+        .align_y(alignment::Vertical::Center);
+        bar = bar.push(
+            text_input("Filter logs", &self.query)
+                .on_input(Message::Filter)
+                .padding(T.sizes.unit)
+                .style(|_, status| text_input::Style {
+                    background: color(T.bg.editor).into(),
+                    border: iced::Border {
+                        color: color(if matches!(status, text_input::Status::Focused { .. }) {
+                            T.border.accent
+                        } else {
+                            T.border.button
+                        }),
+                        width: T.sizes.unit / 4.,
+                        radius: T.sizes.unit.into(),
+                    },
+                    value: color(T.text.primary),
+                    placeholder: color(T.text.muted),
+                    icon: color(T.text.secondary),
+                    selection: color(T.bg.selection),
+                })
+                .size(T.fonts.log_size)
+                .width(T.sizes.unit * 38.0),
+        );
+        bar = bar.push(
+            button(text(if self.follow { "Following" } else { "Follow" }).size(T.fonts.log_size))
+                .padding([T.sizes.unit, T.sizes.unit * 2.])
+                .style(|_, _| button::Style {
+                    background: Some(
+                        color(if self.follow {
+                            T.bg.accent_button
+                        } else {
+                            T.bg.hover
+                        })
+                        .into(),
+                    ),
+                    text_color: color(T.text.on_accent),
+                    border: iced::border::rounded(T.sizes.unit),
+                    ..Default::default()
+                })
+                .on_press(Message::Follow),
+        );
+        let panel = column![
+            container(bar)
+                .padding(T.sizes.unit)
+                .height(T.sizes.panel_header),
+            Element::new(LogRows {
+                entries: &self.entries,
+                hits: &self.hits,
+                services: &self.services,
+                offset: self.offset,
+                follow: self.follow,
+                viewport: self.viewport.clone()
+            })
+        ]
+        .height(T.sizes.logs_height);
+        container(panel)
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(color(T.bg.panel).into()),
+                ..container::Style::default()
+            })
+            .into()
+    }
+}
+
+struct LogRows<'a> {
+    entries: &'a [Entry],
+    hits: &'a [usize],
+    services: &'a [(ResourceId, String)],
+    offset: f32,
+    follow: bool,
+    viewport: Rc<Cell<Size>>,
+}
+impl Widget<Message, iced::Theme, iced::Renderer> for LogRows<'_> {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+    fn layout(
+        &mut self,
+        _: &mut Tree,
+        _: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let size = limits.max();
+        self.viewport.set(size);
+        layout::Node::new(size)
+    }
+    fn update(
+        &mut self,
+        _: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _: &iced::Renderer,
+        _: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        _: &Rectangle,
+    ) {
+        if let Event::Mouse(mouse::Event::WheelScrolled { delta }) = event
+            && cursor.is_over(layout.bounds())
+        {
+            let d = match delta {
+                mouse::ScrollDelta::Lines { y, .. } => -y * T.sizes.log_row * 3.0,
+                mouse::ScrollDelta::Pixels { y, .. } => -y,
+            };
+            shell.publish(Message::Scroll(d));
+            shell.capture_event();
+        }
+    }
+    fn draw(
+        &self,
+        _: &Tree,
+        renderer: &mut iced::Renderer,
+        _: &iced::Theme,
+        _: &renderer::Style,
+        layout: Layout<'_>,
+        _: mouse::Cursor,
+        _: &Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+        use iced::advanced::text::Renderer as _;
+        let b = layout.bounds();
+        let h = T.sizes.log_row;
+        let offset = if self.follow {
+            (self.hits.len() as f32 * h - b.height).max(0.0)
+        } else {
+            self.offset
+        };
+        let first = (offset / h).floor() as usize;
+        let last = (((offset + b.height) / h).ceil() as usize + 1).min(self.hits.len());
+        let font = Font {
+            family: iced::font::Family::Name(T.fonts.code_family),
+            ..Font::default()
+        };
+        let cw = T.fonts.log_size * 0.6;
+        renderer.with_layer(b, |r| {
+            r.fill_quad(
+                renderer::Quad {
+                    bounds: b,
+                    ..Default::default()
+                },
+                color(T.bg.editor),
+            );
+            for i in first..last {
+                let entry = &self.entries[self.hits[i]];
+                let y = b.y + i as f32 * h - offset;
+                let (tint, level_color) = match entry.line.level {
+                    LogLevel::Warn => (Some(T.bg.warn), T.status.warn),
+                    LogLevel::Error => (Some(T.bg.error), T.text.error),
+                    _ => (None, T.text.link),
+                };
+                if let Some(bg) = tint {
+                    r.fill_quad(
+                        renderer::Quad {
+                            bounds: Rectangle::new(Point::new(b.x, y), Size::new(b.width, h)),
+                            ..Default::default()
+                        },
+                        color(bg),
+                    );
+                }
+                let svc = self
+                    .services
+                    .iter()
+                    .position(|(id, _)| id == &entry.id)
+                    .unwrap_or(0);
+                let name = self.services.get(svc).map_or("", |(_, n)| n.as_str());
+                let time = entry.line.at.strftime("%H:%M:%S%.3f").to_string();
+                let level = entry
+                    .line
+                    .tag
+                    .clone()
+                    .unwrap_or_else(|| format!("{:?}", entry.line.level).to_uppercase());
+                let x = b.x + T.sizes.unit * 3.0;
+                for (s, px, width, c) in [
+                    (
+                        time.to_owned(),
+                        x,
+                        12.0 * cw,
+                        if tint.is_some() {
+                            T.text.muted
+                        } else {
+                            T.text.line_number
+                        },
+                    ),
+                    (name.to_owned(), x + 14.0 * cw, 8.0 * cw, T.log_color(svc)),
+                    (level, x + 24.0 * cw, 5.0 * cw, level_color),
+                    (
+                        entry.line.text.clone(),
+                        x + 31.0 * cw,
+                        (b.width - 31.0 * cw).max(0.0),
+                        T.text.primary,
+                    ),
+                ] {
+                    r.fill_text(
+                        Text {
+                            content: s,
+                            bounds: Size::new(width, h),
+                            size: Pixels(T.fonts.log_size),
+                            line_height: LineHeight::Absolute(Pixels(h)),
+                            font,
+                            align_x: Alignment::Left,
+                            align_y: alignment::Vertical::Center,
+                            shaping: Shaping::Basic,
+                            wrapping: Wrapping::None,
+                        },
+                        Point::new(px, y + h / 2.0),
+                        color(c),
+                        Rectangle::new(Point::new(px, y), Size::new(width, h))
+                            .intersection(&b)
+                            .unwrap_or(Rectangle::new(Point::ORIGIN, Size::ZERO)),
+                    );
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dockyard_core::{
+        BackendEvent, Health, LogStream, ResourceKind, ResourceSnapshot, StoreConfig,
+    };
+
+    #[test]
+    fn selection_filters_merge_and_controls() {
+        let store = Store::new(StoreConfig::default());
+        let backend = BackendId("docker:test".into());
+        let root = ResourceId::new(&backend, ResourceKind::ComposeProject, "stack");
+        let a = ResourceId::new(&backend, ResourceKind::Container, "a");
+        let b = ResourceId::new(&backend, ResourceKind::Container, "b");
+        for (id, parent) in [
+            (&root, None),
+            (&a, Some(root.clone())),
+            (&b, Some(root.clone())),
+        ] {
+            store.apply(BackendEvent::Upsert(ResourceSnapshot {
+                id: id.clone(),
+                parent,
+                name: id.key.clone(),
+                health: Health::Running,
+                labels: Default::default(),
+                detail: Default::default(),
+            }));
+        }
+        for (id, time, content) in [
+            (&a, "2026-01-01T00:00:02Z", "later"),
+            (&b, "2026-01-01T00:00:01Z", "earlier"),
+        ] {
+            store.apply(BackendEvent::Log(
+                id.clone(),
+                LogLine {
+                    at: time.parse().unwrap(),
+                    stream: LogStream::Stdout,
+                    level: LogLevel::Info,
+                    tag: None,
+                    text: content.into(),
+                },
+            ));
+        }
+        let mut logs = Logs::default();
+        logs.refresh(&store, &backend);
+        assert_eq!(
+            logs.entries
+                .iter()
+                .map(|e| e.line.text.as_str())
+                .collect::<Vec<_>>(),
+            ["earlier", "later"]
+        );
+        logs.update(Message::Filter("LATER".into()));
+        assert_eq!(logs.hits.len(), 1);
+        logs.update(Message::Filter(String::new()));
+        logs.update(Message::Toggle(a.clone()));
+        assert_eq!(logs.hits.len(), 1);
+        logs.select(&store, Some(&a));
+        assert_eq!(logs.entries.len(), 1);
+        assert_eq!(logs.entries[0].id, a);
+        logs.select(&store, Some(&root));
+        assert_eq!(logs.entries.len(), 2);
+    }
+}

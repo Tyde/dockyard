@@ -11,9 +11,7 @@ workflow of a JetBrains IDE (New UI, dark theme). Working name: **Dockyard**.
 - `design/mockup.html`: the reference screen (open it in a browser). Match it.
 
 ## Current phase
-**Phase 1: Docker read-only, end to end** (`docker` → store → tree → inspector → logs). Phase 0 is
-done: contracts, store, FakeBackend, theme, fonts; UI framework is **iced 0.14** (see
-ARCHITECTURE.md § Decision log; the spikes in `spikes/` are reference only). See WORKPLAN.md § Phase 0.
+**Phase 1: Docker read-only, end to end** (`docker` → store → tree → inspector → logs). Step 1 complete. The iced 0.14 shell runs on FakeBackend. Next up are Store indexes and incremental logs.
 Update this line when the phase changes.
 
 ## Ground rules
@@ -35,7 +33,7 @@ Update this line when the phase changes.
 ## Commands
 - `cargo build` / `cargo test --workspace`
 - `cargo clippy --workspace -- -D warnings` and `cargo fmt --all` before every commit
-- `cargo run -p app -- --fake` loads FakeBackend and logs the tree (no UI yet)
+- `cargo run -p app -- --fake` opens the Docker fixture in the native window
 - No git remote yet: work and verify locally, CI is not running.
 
 ## Style

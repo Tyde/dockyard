@@ -202,6 +202,12 @@ pub struct LogPalette {
 /// Layout sizes in logical px.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sizes {
+    pub log_row: f32,
+    pub logs_height: f32,
+    pub tree_width: f32,
+    pub window_height: f32,
+    pub window_width: f32,
+    pub unit: f32,
     pub toolbar: f32,
     pub panel_header: f32,
     pub tree_row: f32,
@@ -302,6 +308,12 @@ impl Theme {
                 ],
             },
             sizes: Sizes {
+                log_row: 19.0,
+                logs_height: 244.0,
+                tree_width: 320.0,
+                window_height: 900.0,
+                window_width: 1440.0,
+                unit: 4.0,
                 toolbar: 44.0,
                 panel_header: 38.0,
                 tree_row: 26.0,

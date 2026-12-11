@@ -1,3 +1,14 @@
-//! Dockyard UI crate: framework-neutral building blocks (theme tokens) shared by the app.
-
+//! Native Dockyard window. iced stays behind this boundary.
+mod inspector;
+mod logs;
+mod shell;
 pub mod theme;
+mod tree;
+
+use theme::{Rgba, Theme};
+const T: Theme = Theme::dark();
+fn color(c: Rgba) -> iced::Color {
+    let [r, g, b, a] = c.to_f32();
+    iced::Color::from_rgba(r, g, b, a)
+}
+pub use shell::run;

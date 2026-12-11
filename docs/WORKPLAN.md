@@ -17,7 +17,10 @@ backend exists.
 ## Phase 1: one thin feature end to end (~4 weeks)
 Docker, read-only, through every layer: `docker` → store → tree → inspector → logs.
 Proves the threading model, the store and the framework under real load.
-In parallel: editor (B) and Kubernetes (E) start against FakeBackend.
+- [x] Native iced shell, Services tree, inspector, combined logs and status bar on FakeBackend
+- [ ] Store indexes and incremental log reads
+- [ ] Read-only Docker backend, event stream, stats, log commands and tests
+- [ ] Default Docker wiring and disconnected window
 
 ## Phase 2: workstreams in parallel
 Compose on top of Docker + editor hooks; Kubernetes plugs into existing tree/inspector with new
