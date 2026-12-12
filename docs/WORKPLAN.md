@@ -28,6 +28,11 @@ Phase 1 implementation is complete. The local API replay passed. The live integr
 Compose on top of Docker + editor hooks; Kubernetes plugs into existing tree/inspector with new
 kinds only; exec terminals. Nobody edits another workstream's crate, only the contracts.
 
+- [x] Editor foundation on FakeBackend with in-memory YAML and Dockerfile tabs, tree-sitter
+      highlighting, Ropey history and YAML breadcrumbs
+- [ ] Editor extension hooks for gutter icons, inlays, diagnostics and quick fixes
+- [ ] YAML language server integration for validation and completion
+
 ## Phase 3: features that cross workstreams
 Inline status, diagnostics with quick fixes, live-vs-file diff, jump to definition. Each is a
 joint ticket with one named owner.

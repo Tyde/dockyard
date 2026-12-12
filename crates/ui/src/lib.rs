@@ -1,4 +1,5 @@
 //! Native Dockyard window. iced stays behind this boundary.
+mod editor;
 mod inspector;
 mod logs;
 mod shell;
@@ -11,4 +12,4 @@ fn color(c: Rgba) -> iced::Color {
     let [r, g, b, a] = c.to_f32();
     iced::Color::from_rgba(r, g, b, a)
 }
-pub use shell::run;
+pub use shell::{run, run_demo};

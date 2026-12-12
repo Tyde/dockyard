@@ -200,17 +200,34 @@ pub(crate) fn view<'a, M: Clone + 'a>(
         body = body.push(section("LABELS"));
     }
     for (key, value) in &snapshot.labels {
-        body = body.push(field(key.clone(), value.clone()));
+        body = body.push(
+            column![
+                text(key.clone())
+                    .size(T.fonts.log_size)
+                    .color(color(T.text.muted))
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                text(value.clone())
+                    .size(T.fonts.ui_size)
+                    .color(color(T.text.secondary))
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(unit(1.)),
+        );
     }
-    container(scrollable(body).width(Length::Fill).height(Length::Fill))
-        .padding(unit(4.0))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(color(T.bg.panel).into()),
-            ..Default::default()
-        })
-        .into()
+    container(
+        scrollable(body)
+            .spacing(unit(2.))
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .padding(unit(4.0))
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(|_| container::Style {
+        background: Some(color(T.bg.panel).into()),
+        ..Default::default()
+    })
+    .into()
 }
 
 fn unit(n: f32) -> f32 {
@@ -237,10 +254,12 @@ fn field<'a, M: 'a>(label: impl Into<String>, value: impl Into<String>) -> Eleme
         text(label.into())
             .size(T.fonts.ui_size)
             .color(color(T.text.muted))
+            .wrapping(text::Wrapping::WordOrGlyph)
             .width(Length::FillPortion(2)),
         text(value.into())
             .size(T.fonts.ui_size)
             .color(color(T.text.secondary))
+            .wrapping(text::Wrapping::WordOrGlyph)
             .width(Length::FillPortion(3))
     ]
     .spacing(unit(2.0))

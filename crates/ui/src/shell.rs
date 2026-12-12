@@ -1,4 +1,4 @@
-use crate::{T, color, inspector, logs, tree};
+use crate::{T, color, editor, inspector, logs, tree};
 use dockyard_core::{BackendId, ConnState, Health, ResourceId, ResourceKind, Store, StoreChange};
 use iced::widget::{Space, button, canvas, column, container, row, text, tooltip};
 use iced::{Center, Element, Fill, Font, Point, Size, Task};
@@ -7,8 +7,16 @@ use tokio::sync::broadcast::error::TryRecvError;
 const U: f32 = T.sizes.unit;
 
 pub fn run(store: Store, backend: BackendId) -> iced::Result {
+    open(store, backend, false)
+}
+
+pub fn run_demo(store: Store, backend: BackendId) -> iced::Result {
+    open(store, backend, true)
+}
+
+fn open(store: Store, backend: BackendId, demo: bool) -> iced::Result {
     iced::application(
-        move || Shell::boot(store.clone(), backend.clone()),
+        move || Shell::boot(store.clone(), backend.clone(), demo),
         Shell::update,
         Shell::view,
     )
@@ -39,6 +47,7 @@ pub fn run(store: Store, backend: BackendId) -> iced::Result {
 struct Shell {
     store: Store,
     backend: BackendId,
+    editor: Option<editor::Editor>,
     tree: tree::Tree,
     logs: logs::Logs,
     selected: Option<ResourceId>,
@@ -50,6 +59,7 @@ struct Shell {
 #[derive(Clone, Debug)]
 enum Message {
     Refresh { resources: bool, logs: bool },
+    Editor(editor::Message),
     Tree(tree::Message),
     Logs(logs::Message),
     Tool(Tool),
@@ -57,7 +67,7 @@ enum Message {
 }
 
 impl Shell {
-    fn boot(store: Store, backend: BackendId) -> (Self, Task<Message>) {
+    fn boot(store: Store, backend: BackendId, demo: bool) -> (Self, Task<Message>) {
         let rx = store.subscribe();
         // Wake on changes and coalesce bursts to one view update per frame.
         let changes = iced::futures::stream::unfold(rx, |mut rx| async move {
@@ -93,6 +103,7 @@ impl Shell {
             Self {
                 store,
                 backend,
+                editor: demo.then(editor::Editor::examples),
                 tree: Default::default(),
                 logs: Default::default(),
                 selected: None,
@@ -133,6 +144,11 @@ impl Shell {
                 }
                 if resources || logs {
                     self.logs.refresh(&self.store, &self.backend)
+                }
+            }
+            Message::Editor(msg) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.update(msg);
                 }
             }
             Message::Tree(msg) => {
@@ -192,9 +208,13 @@ impl Shell {
             text("/").color(color(T.text.muted)).size(T.fonts.ui_size),
             text(format!("Docker · {target}")).size(T.fonts.ui_size),
             Space::new().width(Fill),
-            text("Read only")
-                .size(T.fonts.log_size)
-                .color(color(T.text.secondary)),
+            text(if self.editor.is_some() {
+                "Demo · edits in memory only"
+            } else {
+                "Read only"
+            })
+            .size(T.fonts.log_size)
+            .color(color(T.text.secondary)),
             button(text("All logs").size(T.fonts.ui_size))
                 .on_press(Message::All)
                 .style(tool_style(false))
@@ -217,6 +237,9 @@ impl Shell {
         let mut upper = row![].height(Fill).spacing(U / 4.);
         if self.show_tree {
             upper = upper.push(self.tree.view(self.selected.as_ref()).map(Message::Tree));
+        }
+        if let Some(editor) = &self.editor {
+            upper = upper.push(editor.view().map(Message::Editor));
         }
         upper = match &state {
             Some(ConnState::Disconnected { reason }) => upper.push(
@@ -432,7 +455,7 @@ mod tests {
         for snapshot in &backend.data().resources {
             store.apply(BackendEvent::Upsert(snapshot.clone()));
         }
-        let (mut shell, _) = Shell::boot(store.clone(), backend.id());
+        let (mut shell, _) = Shell::boot(store.clone(), backend.id(), true);
         let refresh = Message::Refresh {
             resources: true,
             logs: true,

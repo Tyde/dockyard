@@ -1,0 +1,41 @@
+name: shop-platform
+
+services:
+  api:
+    build: ./api
+    image: shop/api:1.14.2
+    ports: ["8080:8080"]
+    environment:
+      DATABASE_URL: postgres://shop@postgres:5432/shop
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      postgres: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+
+  web:
+    image: shop/web:2.3.0
+    ports: ["3000:3000"]
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: shop
+      POSTGRES_DB: shop
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U shop -d shop"]
+
+  worker:
+    image: shop/worker:1.14.2
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  redis:
+    image: redis:7.4
+    mem_limit: 64m
+    volumes: [redis-data:/data]
+
+volumes:
+  pgdata:
+  redis-data:

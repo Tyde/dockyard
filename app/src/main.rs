@@ -19,13 +19,18 @@ fn main() -> Result<()> {
             .into_iter()
             .find(|b| b.id().0.starts_with("docker:"))
             .context("missing Docker fixture")?;
-        run(backend, false)
+        run(backend, Mode::Demo)
     } else {
-        run(dockyard_docker::DockerBackend::default(), true)
+        run(dockyard_docker::DockerBackend::default(), Mode::Live)
     }
 }
 
-fn run(backend: impl Backend + 'static, stream_logs: bool) -> Result<()> {
+enum Mode {
+    Demo,
+    Live,
+}
+
+fn run(backend: impl Backend + 'static, mode: Mode) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -34,7 +39,7 @@ fn run(backend: impl Backend + 'static, stream_logs: bool) -> Result<()> {
     let (commands, crx) = mpsc::channel(64);
     let id = backend.id();
     // Fixture logs are already supplied by FakeBackend.
-    if stream_logs {
+    if matches!(mode, Mode::Live) {
         rt.spawn(follow_containers(
             store.clone(),
             id.clone(),
@@ -43,7 +48,11 @@ fn run(backend: impl Backend + 'static, stream_logs: bool) -> Result<()> {
     }
     rt.spawn(pump(store.clone(), rx));
     rt.spawn(async move { backend.run(sink, crx).await });
-    dockyard_ui::run(store, id).context("opening Dockyard")
+    match mode {
+        Mode::Live => dockyard_ui::run(store, id),
+        Mode::Demo => dockyard_ui::run_demo(store, id),
+    }
+    .context("opening Dockyard")
 }
 
 /// Keep a combined stream available while the user changes local filters.

@@ -1,0 +1,214 @@
+use std::ops::Range;
+
+use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator, Tree};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Language {
+    Yaml,
+    Dockerfile,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Token {
+    Key,
+    String,
+    Number,
+    Comment,
+}
+
+pub struct Syntax {
+    language: Language,
+    parser: Parser,
+    query: Query,
+    tree: Option<Tree>,
+}
+
+impl Syntax {
+    pub fn new(language: Language) -> Self {
+        let (grammar, source) = match language {
+            Language::Yaml => (
+                tree_sitter_yaml::LANGUAGE,
+                tree_sitter_yaml::HIGHLIGHTS_QUERY,
+            ),
+            Language::Dockerfile => (tree_sitter_containerfile::LANGUAGE, DOCKERFILE_QUERY),
+        };
+        let grammar_language = grammar.into();
+        let mut parser = Parser::new();
+        parser
+            .set_language(&grammar_language)
+            .expect("tree-sitter grammar should load");
+        let query = Query::new(&grammar_language, source).expect("highlight query should compile");
+        Self {
+            language,
+            parser,
+            query,
+            tree: None,
+        }
+    }
+
+    /// Return highlighted byte ranges, grouped by source line.
+    pub fn highlight(&mut self, source: &str) -> Vec<Vec<(Range<usize>, Token)>> {
+        let line_starts = line_starts(source);
+        let mut lines = vec![Vec::new(); line_starts.len()];
+        let Some(tree) = self.parser.parse(source, None) else {
+            return lines;
+        };
+        self.tree = Some(tree);
+        let tree = self.tree.as_ref().expect("tree was just stored");
+        let names = self.query.capture_names();
+        let mut cursor = QueryCursor::new();
+        let mut captures = cursor.captures(&self.query, tree.root_node(), source.as_bytes());
+        while let Some((matched, capture_index)) = captures.next() {
+            let capture = &matched.captures()[*capture_index];
+            let token = match names[capture.index as usize] {
+                "key" | "property" | "keyword" => Token::Key,
+                "string" => Token::String,
+                "number" => Token::Number,
+                "comment" => Token::Comment,
+                _ => continue,
+            };
+            let start = capture.node.start_byte();
+            let end = capture.node.end_byte();
+            if start >= end {
+                continue;
+            }
+            let mut line_index = line_starts
+                .partition_point(|offset| *offset <= start)
+                .saturating_sub(1);
+            let mut byte = start;
+            while byte < end && line_index < lines.len() {
+                let line_start = line_starts[line_index];
+                let line_end = source[byte..end]
+                    .find('\n')
+                    .map_or(end, |relative| byte + relative);
+                if byte < line_end {
+                    lines[line_index].push((byte - line_start..line_end - line_start, token));
+                }
+                if line_end == end {
+                    break;
+                }
+                byte = line_end + 1;
+                line_index += 1;
+            }
+        }
+        for line in &mut lines {
+            // Prefer a key/property capture when grammar queries also call it a string.
+            line.sort_by_key(|(range, token)| (token_priority(*token), range.start, range.end));
+            let mut selected: Vec<(Range<usize>, Token)> = Vec::new();
+            for candidate in line.drain(..) {
+                if selected.iter().all(|(range, _)| {
+                    candidate.0.end <= range.start || candidate.0.start >= range.end
+                }) {
+                    selected.push(candidate);
+                }
+            }
+            selected.sort_by_key(|(range, _)| (range.start, range.end));
+            *line = selected;
+        }
+        lines
+    }
+
+    /// Return the nested YAML mapping keys enclosing a zero-based line and UTF-8 byte column.
+    pub fn breadcrumb(&self, source: &str, line: usize, column: usize) -> Vec<String> {
+        if self.language == Language::Dockerfile {
+            return Vec::new();
+        }
+        let Some(tree) = self.tree.as_ref() else {
+            return Vec::new();
+        };
+        let point = tree_sitter::Point::new(line, column);
+        let mut node = tree.root_node().descendant_for_point_range(point, point);
+        let mut keys = Vec::new();
+        while let Some(current) = node {
+            if matches!(current.kind(), "block_mapping_pair" | "flow_pair")
+                && let Some(key) = current.child_by_field_name("key")
+            {
+                let text = source.get(key.byte_range()).unwrap_or_default();
+                let unquoted = text
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .or_else(|| text.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                    .unwrap_or(text);
+                keys.push(unquoted.to_owned());
+            }
+            node = current.parent();
+        }
+        keys.reverse();
+        keys
+    }
+}
+
+fn line_starts(source: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    starts.extend(source.match_indices('\n').map(|(index, _)| index + 1));
+    starts
+}
+
+fn token_priority(token: Token) -> u8 {
+    match token {
+        Token::Key => 0,
+        Token::Comment => 1,
+        Token::String => 2,
+        Token::Number => 3,
+    }
+}
+
+const DOCKERFILE_QUERY: &str = r#"
+[
+  "FROM" "AS" "RUN" "CMD" "LABEL" "EXPOSE" "ENV" "ADD" "COPY"
+  "ENTRYPOINT" "VOLUME" "USER" "WORKDIR" "ARG" "ONBUILD" "STOPSIGNAL"
+  "HEALTHCHECK" "SHELL" "MAINTAINER" "CROSS_BUILD"
+] @keyword
+(comment) @comment
+[(double_quoted_string) (single_quoted_string) (json_string) (heredoc_block)] @string
+(expose_port) @number
+(arg_pair name: (unquoted_string) @property)
+(env_pair name: (unquoted_string) @property)
+(label_pair key: (_) @property)
+(param name: (_) @property)
+(mount_param name: (_) @property)
+(mount_param_param) @property
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::{Language, Syntax, Token};
+
+    #[test]
+    fn highlights_yaml_keys_values_numbers_and_comments() {
+        let mut syntax = Syntax::new(Language::Yaml);
+        let result = syntax.highlight("name: \"shop-platform\"\nreplicas: 3 # ready\n");
+        assert!(result[0].contains(&(0..4, Token::Key)));
+        assert!(result[0].contains(&(6..21, Token::String)));
+        assert!(result[1].contains(&(0..8, Token::Key)));
+        assert!(result[1].contains(&(10..11, Token::Number)));
+        assert!(result[1].contains(&(12..19, Token::Comment)));
+    }
+
+    #[test]
+    fn highlights_dockerfile_and_unicode_ranges_are_utf8_bytes() {
+        let mut syntax = Syntax::new(Language::Dockerfile);
+        let result = syntax.highlight("# café\nENV MESSAGE=\"héllo\"\nEXPOSE 8080\n");
+        assert!(result[0].contains(&(0..7, Token::Comment)));
+        assert!(result[1].contains(&(0..3, Token::Key)));
+        assert!(result[1].contains(&(12..20, Token::String)));
+        assert!(result[2].contains(&(7..11, Token::Number)));
+        for line in &result {
+            for pair in line.windows(2) {
+                assert!(pair[0].0.end <= pair[1].0.start);
+            }
+        }
+    }
+
+    #[test]
+    fn breadcrumb_returns_nested_yaml_mapping_keys() {
+        let source = "services:\n  api:\n    image: shop/api:1.14.2\n";
+        let mut syntax = Syntax::new(Language::Yaml);
+        syntax.highlight(source);
+        assert_eq!(
+            syntax.breadcrumb(source, 2, 10),
+            ["services", "api", "image"]
+        );
+        assert_eq!(syntax.breadcrumb(source, 0, 0), ["services"]);
+    }
+}
