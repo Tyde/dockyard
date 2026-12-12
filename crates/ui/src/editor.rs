@@ -327,6 +327,31 @@ impl Editor {
         Some(self.update(Message::Problem(index), store, backend))
     }
 
+    /// The active local tab's name and its diagnostics as (1-based line, message).
+    /// Read-only previews have none.
+    pub fn issues(&self) -> Option<(String, Vec<(usize, String)>)> {
+        if self.read_only {
+            return None;
+        }
+        let tab = &self.tabs[self.active];
+        Some((
+            tab.name.clone(),
+            tab.decorations
+                .diagnostics
+                .iter()
+                .map(|d| {
+                    let end = d.range.start.min(tab.source.len());
+                    let line = tab.source.as_bytes()[..end]
+                        .iter()
+                        .filter(|b| **b == b'\n')
+                        .count()
+                        + 1;
+                    (line, d.message.clone())
+                })
+                .collect(),
+        ))
+    }
+
     pub fn start_yaml(&mut self) -> Task<Message> {
         if self.read_only {
             return Task::none();

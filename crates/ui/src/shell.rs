@@ -1,5 +1,6 @@
 use crate::{
-    T, color, compose, diagnostics, editor, inspector, lifecycle, logs, remote, terminal, tree,
+    T, color, compose, diagnostics, editor, inspector, lifecycle, logs, problems, remote, terminal,
+    tree,
 };
 use dockyard_core::{BackendId, ConnState, Health, ResourceId, ResourceKind, Store, StoreChange};
 use iced::widget::{Space, button, canvas, column, container, row, text, tooltip};
@@ -189,6 +190,7 @@ struct Shell {
     prefer_inspector: bool,
     show_tree: bool,
     show_logs: bool,
+    show_problems: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -208,6 +210,7 @@ enum Message {
     Tree(tree::Message),
     Logs(logs::Message),
     Tool(Tool),
+    Problems(problems::Message),
     All,
     Resize(Size),
     SwitchPane,
@@ -318,6 +321,7 @@ impl Shell {
                 prefer_inspector: false,
                 show_tree: true,
                 show_logs: true,
+                show_problems: false,
             },
             Task::batch([
                 Task::done(Message::Refresh {
@@ -394,9 +398,28 @@ impl Shell {
                     self.prefer_inspector = true;
                     self.show_tree = true;
                     self.show_logs = true;
+                    self.show_problems = false;
                     if let Some(tabs) = &mut self.terminals {
                         tabs.show_logs();
                     }
+                }
+            }
+            Message::Terminal(terminal::Message::Logs(logs::Message::Problems))
+            | Message::Logs(logs::Message::Problems) => {
+                self.show_problems = true;
+                self.show_logs = true;
+            }
+            Message::Problems(problems::Message::Logs) => {
+                return self.update(Message::Tool(Tool::Logs));
+            }
+            Message::Problems(problems::Message::Open(problems::Target::Container(id))) => {
+                self.select(id, true);
+                self.prefer_inspector = true;
+            }
+            Message::Problems(problems::Message::Open(problems::Target::File(index))) => {
+                if self.editor.is_some() {
+                    self.prefer_inspector = false;
+                    return self.update(Message::Editor(editor::Message::Problem(index)));
                 }
             }
 
@@ -410,6 +433,7 @@ impl Shell {
                 if let Some(tabs) = &mut self.terminals {
                     if matches!(msg, terminal::Message::Open(..)) {
                         self.show_logs = true;
+                        self.show_problems = false;
                     }
                     tabs.update(msg, &self.store, self.selected.as_ref(), enabled);
                 }
@@ -463,6 +487,7 @@ impl Shell {
                 {
                     self.select(id, true);
                     self.show_logs = true;
+                    self.show_problems = false;
                     if let Some(tabs) = &mut self.terminals {
                         tabs.show_logs();
                     }
@@ -546,10 +571,17 @@ impl Shell {
                 self.focus_project = None;
                 self.logs.select(&self.store, None);
                 self.show_logs = true;
+                self.show_problems = false;
             }
             Message::Tool(Tool::Services) => self.show_tree = !self.show_tree,
+            Message::Tool(Tool::Problems) => {
+                self.show_problems = !(self.show_problems && self.show_logs);
+                self.show_logs = self.show_problems;
+            }
             Message::Tool(Tool::Logs) => {
-                self.show_logs = !self.show_logs
+                let was_problems = std::mem::take(&mut self.show_problems);
+                self.show_logs = was_problems
+                    || !self.show_logs
                     || self
                         .terminals
                         .as_ref()
@@ -559,8 +591,9 @@ impl Shell {
                 }
             }
             Message::Tool(Tool::Terminal) => {
+                let was_problems = std::mem::take(&mut self.show_problems);
                 if let Some(tabs) = &mut self.terminals {
-                    self.show_logs = !self.show_logs || !tabs.showing_shell();
+                    self.show_logs = was_problems || !self.show_logs || !tabs.showing_shell();
                     if !tabs.showing_shell() {
                         tabs.update(
                             terminal::Message::Select(tabs.last()),
@@ -580,6 +613,17 @@ impl Shell {
             controls.refresh(&self.store, self.selected.as_ref());
         }
         Task::none()
+    }
+
+    fn problem_rows(&self) -> Vec<problems::Row> {
+        let file = self.editor.as_ref().and_then(editor::Editor::issues);
+        problems::rows(
+            &self.store,
+            &self.backend,
+            &self.diagnostics,
+            file.as_ref()
+                .map(|(name, list)| (name.as_str(), list.as_slice())),
+        )
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -683,8 +727,21 @@ impl Shell {
             self.terminals
                 .as_ref()
                 .and_then(terminal::Tabs::last)
-                .map(|_| tool(Tool::Terminal, "Terminal", self.show_logs && showing_shell)),
-            tool(Tool::Logs, "Logs", self.show_logs && !showing_shell)
+                .map(|_| tool(
+                    Tool::Terminal,
+                    "Terminal",
+                    self.show_logs && showing_shell && !self.show_problems
+                )),
+            tool(
+                Tool::Logs,
+                "Logs",
+                self.show_logs && !showing_shell && !self.show_problems
+            ),
+            tool(
+                Tool::Problems,
+                "Problems",
+                self.show_logs && self.show_problems
+            )
         ]
         .spacing(U)
         .padding(U)
@@ -767,13 +824,30 @@ impl Shell {
                 },
             )),
         };
+        let problem_rows = self.problem_rows();
         let mut workspace = column![upper].spacing(U / 4.).width(Fill);
         if self.show_logs {
-            workspace = workspace.push(match &self.terminals {
-                Some(tabs) => tabs
-                    .view(self.logs.view().map(terminal::Message::Logs))
-                    .map(Message::Terminal),
-                None => self.logs.view().map(Message::Logs),
+            workspace = workspace.push(if self.show_problems {
+                problems::view(&problem_rows).map(Message::Problems)
+            } else {
+                match &self.terminals {
+                    Some(tabs) => tabs
+                        .view(
+                            self.logs
+                                .view(
+                                    tabs.last()
+                                        .is_none()
+                                        .then(|| problems::count(&problem_rows)),
+                                )
+                                .map(terminal::Message::Logs),
+                            problems::count(&problem_rows),
+                        )
+                        .map(Message::Terminal),
+                    None => self
+                        .logs
+                        .view(Some(problems::count(&problem_rows)))
+                        .map(Message::Logs),
+                }
             });
         }
         let status = row![
@@ -874,6 +948,7 @@ enum Tool {
     Folder(ResourceKind),
     Terminal,
     Logs,
+    Problems,
 }
 
 pub(crate) fn tool_style(active: bool) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
@@ -947,6 +1022,12 @@ impl canvas::Program<Message> for Tool {
                         let y = 3. + 3. * i as f32;
                         line(b, 2., y, x, y);
                     }
+                }
+                Tool::Problems => {
+                    b.move_to(p(14., 8.));
+                    b.circle(p(8., 8.), bounds.width * 6. / 16.);
+                    line(b, 8., 4.5, 8., 9.);
+                    line(b, 8., 11.5, 8., 12.);
                 }
                 Tool::Folder(ResourceKind::Image) => {
                     b.move_to(p(8., 1.));
@@ -1095,5 +1176,48 @@ mod tests {
         store.apply(BackendEvent::Removed(selected.clone()));
         let _ = shell.update(refresh);
         assert_ne!(shell.selected, Some(selected));
+    }
+
+    #[test]
+    fn problems_tool_toggles_and_rows_select_containers() {
+        let store = Store::new(Default::default());
+        let backend = FakeBackend::mockup(Default::default()).remove(0);
+        for snapshot in &backend.data().resources {
+            store.apply(BackendEvent::Upsert(snapshot.clone()));
+        }
+        let (mut shell, _) = Shell::boot(
+            store.clone(),
+            backend.id(),
+            Some(Workspace::Examples(vec![], None)),
+            None,
+        );
+        let _ = shell.update(Message::Refresh {
+            resources: true,
+            logs: true,
+            stats: false,
+        });
+        shell.show_logs = false;
+        let _ = shell.update(Message::Tool(Tool::Problems));
+        assert!(shell.show_problems && shell.show_logs);
+        let _ = shell.update(Message::Tool(Tool::Problems));
+        assert!(!shell.show_problems && !shell.show_logs);
+        let _ = shell.update(Message::Tool(Tool::Problems));
+        let _ = shell.update(Message::Tool(Tool::Logs));
+        assert!(!shell.show_problems && shell.show_logs);
+        let _ = shell.update(Message::Logs(logs::Message::Problems));
+        assert!(shell.show_problems && shell.show_logs);
+        let _ = shell.update(Message::All);
+        assert!(!shell.show_problems);
+        let rows = shell.problem_rows();
+        let Some(problems::Target::Container(id)) = rows.first().map(|r| r.target.clone()) else {
+            panic!("expected a runtime row first: {rows:?}");
+        };
+        let other = shell.counts[1].first().cloned().unwrap();
+        shell.select(other, false);
+        let _ = shell.update(Message::Problems(problems::Message::Open(
+            problems::Target::Container(id.clone()),
+        )));
+        assert_eq!(shell.selected, Some(id));
+        assert!(shell.prefer_inspector);
     }
 }

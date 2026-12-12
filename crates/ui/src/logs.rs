@@ -19,6 +19,8 @@ pub(crate) enum Message {
     AllSources,
     Follow,
     Scroll(f32),
+    /// Handled by the shell: open the Problems panel.
+    Problems,
 }
 
 #[derive(Clone)]
@@ -255,9 +257,10 @@ impl Logs {
                 self.offset = (self.offset + delta).clamp(0.0, self.max_offset());
                 self.follow = self.offset >= self.max_offset();
             }
+            Message::Problems => {}
         }
     }
-    pub(crate) fn view(&self) -> Element<'_, Message> {
+    pub(crate) fn view(&self, problems: Option<crate::problems::Count>) -> Element<'_, Message> {
         let mut chips = row![]
             .spacing(T.sizes.unit)
             .align_y(alignment::Vertical::Center);
@@ -306,6 +309,7 @@ impl Logs {
                     .height(T.sizes.unit * 0.5)
                     .style(|_| container::Style::default().background(color(T.border.accent)))
             ],
+            problems.map(crate::problems::header_button),
             scrollable(chips)
                 .direction(scrollable::Direction::Horizontal(
                     scrollable::Scrollbar::default()

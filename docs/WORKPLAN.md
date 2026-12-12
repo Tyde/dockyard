@@ -18,8 +18,13 @@ and `git log -5 --oneline` for newer work. The workflow file exists but there is
   reports a high restart count. A `core` event for `oom`, `die` and `restart` is deferred, so
   child-process OOM kills without a container exit stay hidden. The OOM editor warning is
   dropped once the file limit differs from the deployed one.
-- **Suggested next step, pending user direction**: a Problems tab listing all findings, or the
-  deferred Docker event contract for `oom`, `die` and `restart` with timestamps.
+- **Problems tab is done.** The bottom panel switches between Logs, shell tabs and Problems.
+  Problems lists container findings (errors first) and the open local Compose tab's issues
+  with file and line. Rows select the container or jump to the issue. The Problems header does
+  not list shell tabs; use Logs or the Terminal strip icon to return to a shell.
+- **Suggested next step, pending user direction**: the deferred Docker event contract for
+  `oom`, `die` and `restart` with timestamps, so restart loops and child-process OOM kills are
+  detected without waiting for repeated snapshots.
 - **Current limits** — no file saving, remote Compose writes from the preview, container file
   browser, image build or push, or Kubernetes backend. A local `--compose` file can still target
   a remote Engine. Exec opens a real shell immediately on a live container.
@@ -85,6 +90,8 @@ The other workstreams below remain longer-term goals.
 - [x] Docker diagnostics for OOM kills, restart loops, memory pressure and failing health checks
       with tree labels, inspector cards and a link to the Compose `mem_limit` fix. Verified on
       FakeBackend at 1440×900 and 900×720. The read-only Rocky suite checks the new fields.
+- [x] Problems tab in the bottom panel with a strip icon, counts, container findings and
+      Compose issues. Verified on FakeBackend at 1440×900 and 900×720.
 
 ## Phase 3: features that cross workstreams
 Inline status, diagnostics with quick fixes, live-vs-file diff, jump to definition. Each is a

@@ -30,8 +30,11 @@ The sections below this summary describe the target design. Use the Phase 2 chec
   three cards for the selected container. Otherwise it shows the worst problem among the
   selection's containers or elsewhere, with a link to that container. OOM and memory
   pressure cards link to the Compose `mem_limit` fix in the open editor tab.
-- Project and branch menus, host switching inside the window, context menus, Files, a Problems
-  tab, image builds and Kubernetes controls remain design goals.
+- The Problems panel (strip icon or the "Problems N" button in the Logs and terminal headers)
+  replaces the bottom output. It lists container findings of Warning or worse, errors first, then
+  issues in the open Compose file. A row selects its container or jumps to the editor diagnostic.
+  Logs returns to the output.
+- Project and branch menus, host switching inside the window, context menus, Files, image builds and Kubernetes controls remain design goals.
 
 ## Core rule
 

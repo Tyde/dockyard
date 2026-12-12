@@ -278,7 +278,11 @@ impl Tabs {
         }
     }
 
-    pub fn view<'a>(&'a self, logs: Element<'a, Message>) -> Element<'a, Message> {
+    pub fn view<'a>(
+        &'a self,
+        logs: Element<'a, Message>,
+        problems: crate::problems::Count,
+    ) -> Element<'a, Message> {
         if self.tabs.is_empty() {
             return logs;
         }
@@ -303,6 +307,7 @@ impl Tabs {
                         .on_press(Message::Close(tab.id)),
                 );
         }
+        bar = bar.push(crate::problems::header_button(problems).map(Message::Logs));
         let header = container(
             scrollable(bar).direction(scrollable::Direction::Horizontal(Default::default())),
         )

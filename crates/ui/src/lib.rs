@@ -5,6 +5,7 @@ mod editor;
 mod inspector;
 mod lifecycle;
 mod logs;
+mod problems;
 mod remote;
 mod shell;
 mod terminal;
