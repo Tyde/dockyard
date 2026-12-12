@@ -651,6 +651,12 @@ dependencies = [
 [[package]]
 name = "dockyard-diagnostics"
 version = "0.1.0"
+dependencies = [
+ "dockyard-core",
+ "jiff",
+ "serde_json",
+ "tokio",
+]
 
 [[package]]
 name = "dockyard-docker"

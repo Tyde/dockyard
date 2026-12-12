@@ -1,0 +1,745 @@
+//! Pure diagnostic rules for container snapshots.
+
+use std::collections::HashMap;
+
+use dockyard_core::{Health, ResourceId, ResourceKind, ResourceSnapshot, StatsSample};
+use jiff::{SignedDuration, Timestamp};
+use serde_json::Value;
+
+const MIB: f64 = 1024.0 * 1024.0;
+const HISTORY_CAP: usize = 32;
+const HISTORY_SPAN: SignedDuration = SignedDuration::from_mins(30);
+const LOOP_WINDOW: SignedDuration = SignedDuration::from_mins(10);
+const PRESSURE_WINDOW: SignedDuration = SignedDuration::from_secs(30);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Severity {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FindingKind {
+    OomKilled,
+    KilledBySignal,
+    ExitedWithError,
+    RestartLoop,
+    GaveUpRestarting,
+    MemoryPressure,
+    Unhealthy,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Finding {
+    pub kind: FindingKind,
+    pub severity: Severity,
+    /// Tree status text, about 16 characters at most.
+    pub short: String,
+    /// One sentence for the inspector card.
+    pub title: String,
+    pub evidence: Vec<String>,
+    pub suggestion: Option<String>,
+}
+
+/// Restart counts observed over time, per container.
+#[derive(Debug, Default)]
+pub struct RestartHistory {
+    seen: HashMap<ResourceId, Vec<(Timestamp, u64)>>,
+}
+
+impl RestartHistory {
+    pub fn observe(&mut self, id: &ResourceId, restart_count: u64, at: Timestamp) {
+        let list = self.seen.entry(id.clone()).or_default();
+        if let Some(&(_, last)) = list.last() {
+            if restart_count < last {
+                list.clear();
+            } else if restart_count == last {
+                return;
+            }
+        }
+        list.push((at, restart_count));
+        let newest = list.iter().map(|(t, _)| *t).max().unwrap_or(at);
+        list.retain(|(t, _)| newest.duration_since(*t) <= HISTORY_SPAN);
+        if list.len() > HISTORY_CAP {
+            let excess = list.len() - HISTORY_CAP;
+            list.drain(..excess);
+        }
+    }
+
+    pub fn restarts_within(&self, id: &ResourceId, window: SignedDuration, now: Timestamp) -> u64 {
+        let Some(list) = self.seen.get(id) else {
+            return 0;
+        };
+        let Some(&(_, latest)) = list.last() else {
+            return 0;
+        };
+        let Some(cutoff) = now.checked_sub(window).ok() else {
+            return 0;
+        };
+        let base = list
+            .iter()
+            .rev()
+            .find(|(t, _)| *t <= cutoff)
+            .or_else(|| list.first())
+            .map(|&(_, c)| c)
+            .unwrap_or(latest);
+        latest.saturating_sub(base)
+    }
+
+    pub fn forget(&mut self, id: &ResourceId) {
+        self.seen.remove(id);
+    }
+}
+
+fn mib(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / MIB)
+}
+
+fn get_u64(d: &Value, key: &str) -> Option<u64> {
+    d.get(key).and_then(Value::as_u64)
+}
+
+fn get_str<'a>(d: &'a Value, key: &str) -> Option<&'a str> {
+    d.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+/// Findings for one container, most severe first, otherwise in rule order.
+pub fn container_findings(
+    snapshot: &ResourceSnapshot,
+    stats: &[StatsSample],
+    history: &RestartHistory,
+    now: Timestamp,
+) -> Vec<Finding> {
+    if snapshot.id.kind != ResourceKind::Container {
+        return Vec::new();
+    }
+    let d = &snapshot.detail;
+    let exited = match snapshot.health {
+        Health::Exited { code, oom } => Some((code, oom)),
+        _ => None,
+    };
+    let exit_code: Option<i64> = exited
+        .map(|(c, _)| c)
+        .or_else(|| d.get("exit_code").and_then(Value::as_i64));
+    let oom = d.get("oom_killed").and_then(Value::as_bool) == Some(true)
+        || matches!(exited, Some((_, true)));
+    let limit = get_u64(d, "mem_limit_bytes").filter(|l| *l > 0);
+    let restart_count = get_u64(d, "restart_count");
+    let policy = get_str(d, "restart");
+    let mut out = Vec::new();
+
+    // 1. OOM
+    if oom {
+        let mut ev = Vec::new();
+        if let Some(c) = exit_code {
+            ev.push(format!("Exit code {c}"));
+        }
+        match limit {
+            Some(l) => ev.push(format!("Memory limit {}", mib(l))),
+            None => {
+                ev.push("No memory limit is configured, so the host ran out of memory.".to_string())
+            }
+        }
+        if let Some(peak) = stats.iter().map(|s| s.mem_bytes).max() {
+            ev.push(format!("Peak working set {}", mib(peak)));
+        }
+        out.push(Finding {
+            kind: FindingKind::OomKilled,
+            severity: Severity::Error,
+            short: "OOM killed".into(),
+            title: "The kernel OOM killer stopped this container.".into(),
+            evidence: ev,
+            suggestion: Some(
+                if limit.is_some() {
+                    "Raise the memory limit above the observed peak."
+                } else {
+                    "Set a memory limit or reduce memory use on the host."
+                }
+                .into(),
+            ),
+        });
+    }
+
+    // 5 (computed early, it suppresses the loop and the generic exit).
+    let gave_up = match (exited, restart_count, get_u64(d, "restart_max_retries")) {
+        (Some((code, _)), Some(count), Some(max)) => {
+            code != 0 && policy == Some("on-failure") && count >= max
+        }
+        _ => false,
+    };
+
+    // 4. Restart loop
+    let windowed = history.restarts_within(&snapshot.id, LOOP_WINDOW, now);
+    let by_history = windowed >= 3;
+    let by_state = matches!(snapshot.health, Health::Restarting) && restart_count >= Some(3);
+    let looping = (by_history || by_state) && !gave_up;
+    if looping {
+        let n = restart_count.unwrap_or(windowed);
+        let mut ev = Vec::new();
+        if by_history {
+            ev.push(format!("{windowed} restarts in the last 10 minutes"));
+        }
+        if let Some(p) = policy {
+            ev.push(format!("Restart policy: {p}"));
+        }
+        if let Some(c) = exit_code.filter(|c| *c != 0) {
+            ev.push(format!("Last exit code: {c}"));
+        }
+        if d.get("oom_killed").and_then(Value::as_bool) == Some(true) {
+            ev.push("Last exit was an OOM kill.".into());
+        }
+        out.push(Finding {
+            kind: FindingKind::RestartLoop,
+            severity: Severity::Error,
+            short: format!("restarting ×{n}"),
+            title: "The container keeps restarting.".into(),
+            evidence: ev,
+            suggestion: Some("Check the logs before the last exit.".into()),
+        });
+    }
+
+    if gave_up {
+        let n = restart_count.unwrap_or(0);
+        out.push(Finding {
+            kind: FindingKind::GaveUpRestarting,
+            severity: Severity::Error,
+            short: "gave up".into(),
+            title: format!("Docker stopped retrying after {n} restarts."),
+            evidence: vec![
+                "Restart policy: on-failure".into(),
+                format!(
+                    "Maximum retries: {}",
+                    get_u64(d, "restart_max_retries").unwrap_or(0)
+                ),
+            ],
+            suggestion: Some("Check the logs before the last exit.".into()),
+        });
+    }
+
+    // 2 and 3
+    if let Some((code, _)) = exited.filter(|_| !oom) {
+        if code == 137 {
+            out.push(Finding {
+                kind: FindingKind::KilledBySignal,
+                severity: Severity::Warning,
+                short: "killed (137)".into(),
+                title: "The container received SIGKILL.".into(),
+                evidence: vec![
+                    "Docker did not report an OOM kill. A stop timeout or docker kill also exits with 137."
+                        .into(),
+                ],
+                suggestion: None,
+            });
+        } else if !matches!(code, 0 | 143) && !looping && !gave_up {
+            let mut ev = Vec::new();
+            if let Some(e) = get_str(d, "state_error") {
+                ev.push(format!("Docker reported: {e}"));
+            }
+            if let Some(f) = get_str(d, "finished_at") {
+                ev.push(format!("Finished at {f}"));
+            }
+            out.push(Finding {
+                kind: FindingKind::ExitedWithError,
+                severity: Severity::Error,
+                short: format!("exited {code}"),
+                title: format!("The main process exited with code {code}."),
+                evidence: ev,
+                suggestion: Some("Check the logs before the last exit.".into()),
+            });
+        }
+    }
+
+    // 6. Memory pressure
+    let running = !matches!(
+        snapshot.health,
+        Health::Exited { .. } | Health::Completed | Health::Unknown
+    ) && d.get("running").and_then(Value::as_bool) != Some(false);
+    if let (Some(limit), true) = (limit, running)
+        && let Some(cutoff) = now.checked_sub(PRESSURE_WINDOW).ok()
+    {
+        let recent: Vec<&StatsSample> = stats.iter().filter(|s| s.at >= cutoff).collect();
+        let threshold = limit as f64 * 0.9;
+        if recent.len() >= 5 && recent.iter().all(|s| s.mem_bytes as f64 >= threshold) {
+            let latest = recent.iter().max_by_key(|s| s.at).copied().unwrap();
+            let peak = recent.iter().map(|s| s.mem_bytes).max().unwrap_or(0);
+            let pct = (latest.mem_bytes as f64 / limit as f64 * 100.0).round() as u64;
+            out.push(Finding {
+                kind: FindingKind::MemoryPressure,
+                severity: Severity::Warning,
+                short: format!("memory {pct}%"),
+                title: "Memory use is close to the configured limit.".into(),
+                evidence: vec![
+                    format!("Working set {} of {}", mib(latest.mem_bytes), mib(limit)),
+                    format!("Peak {}", mib(peak)),
+                ],
+                suggestion: Some(
+                    "Raise the limit or reduce memory use before the OOM killer stops it.".into(),
+                ),
+            });
+        }
+    }
+
+    // 7. Unhealthy
+    if get_str(d, "health_status") == Some("unhealthy") {
+        let mut ev = Vec::new();
+        if let Some(n) = get_u64(d, "health_failing_streak") {
+            ev.push(format!("Failed {n} times in a row"));
+        }
+        if let Some(o) = get_str(d, "health_last_output")
+            && let Some(line) = o.lines().map(str::trim).find(|l| !l.is_empty())
+        {
+            let line: String = line.chars().take(200).collect();
+            ev.push(format!("Last output: {line}"));
+        }
+        out.push(Finding {
+            kind: FindingKind::Unhealthy,
+            severity: Severity::Warning,
+            short: "unhealthy".into(),
+            title: "The health check is failing.".into(),
+            evidence: ev,
+            suggestion: None,
+        });
+    }
+
+    out.sort_by_key(|f| std::cmp::Reverse(f.severity));
+    out
+}
+
+/// The most severe finding; the first one when severities tie.
+pub fn worst(findings: &[Finding]) -> Option<&Finding> {
+    let mut best: Option<&Finding> = None;
+    for f in findings {
+        if best.is_none_or(|b| f.severity > b.severity) {
+            best = Some(f);
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dockyard_core::Backend;
+    use dockyard_core::{BackendId, EventSink, FakeBackend, FakeOptions, Store, StoreConfig, pump};
+    use serde_json::json;
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::mpsc;
+
+    const MB: u64 = 1024 * 1024;
+
+    fn backend() -> BackendId {
+        BackendId("docker:local".into())
+    }
+
+    fn cid(key: &str) -> ResourceId {
+        ResourceId::new(&backend(), ResourceKind::Container, key)
+    }
+
+    fn snap(health: Health, detail: Value) -> ResourceSnapshot {
+        ResourceSnapshot {
+            id: cid("c1"),
+            parent: None,
+            name: "c1".into(),
+            health,
+            labels: Default::default(),
+            detail,
+        }
+    }
+
+    fn t(secs: i64) -> Timestamp {
+        Timestamp::from_second(1_800_000_000 + secs).unwrap()
+    }
+
+    fn sample(at: Timestamp, mem: u64) -> StatsSample {
+        StatsSample {
+            at,
+            cpu_percent: 0.0,
+            mem_bytes: mem,
+            mem_limit_bytes: Some(64 * 1024 * MB),
+            net_rx_bytes: 0,
+            net_tx_bytes: 0,
+        }
+    }
+
+    fn run(s: &ResourceSnapshot, st: &[StatsSample]) -> Vec<Finding> {
+        container_findings(s, st, &RestartHistory::default(), t(0))
+    }
+
+    fn kinds(f: &[Finding]) -> Vec<FindingKind> {
+        f.iter().map(|f| f.kind).collect()
+    }
+
+    #[test]
+    fn non_container_is_empty() {
+        let mut s = snap(
+            Health::Exited {
+                code: 1,
+                oom: false,
+            },
+            json!({}),
+        );
+        s.id.kind = ResourceKind::Image;
+        assert!(run(&s, &[]).is_empty());
+    }
+
+    #[test]
+    fn oom_with_limit_and_peak() {
+        let s = snap(
+            Health::Exited {
+                code: 137,
+                oom: true,
+            },
+            json!({"mem_limit_bytes": 64 * MB}),
+        );
+        let f = run(&s, &[sample(t(0), 10 * MB), sample(t(1), 212 * MB)]);
+        assert_eq!(kinds(&f), vec![FindingKind::OomKilled]);
+        assert_eq!(f[0].short, "OOM killed");
+        assert!(f[0].evidence.contains(&"Exit code 137".to_string()));
+        assert!(f[0].evidence.contains(&"Memory limit 64.0 MiB".to_string()));
+        assert!(
+            f[0].evidence
+                .contains(&"Peak working set 212.0 MiB".to_string())
+        );
+        assert_eq!(
+            f[0].suggestion.as_deref(),
+            Some("Raise the memory limit above the observed peak.")
+        );
+    }
+
+    #[test]
+    fn oom_from_detail_without_limit() {
+        let s = snap(Health::Running, json!({"oom_killed": true}));
+        let f = run(&s, &[]);
+        assert_eq!(kinds(&f), vec![FindingKind::OomKilled]);
+        assert!(f[0].evidence[0].starts_with("No memory limit"));
+        assert!(
+            f[0].suggestion
+                .as_deref()
+                .unwrap()
+                .starts_with("Set a memory limit")
+        );
+    }
+
+    #[test]
+    fn exit_137_without_oom_is_signal() {
+        let s = snap(
+            Health::Exited {
+                code: 137,
+                oom: false,
+            },
+            json!({}),
+        );
+        let f = run(&s, &[]);
+        assert_eq!(kinds(&f), vec![FindingKind::KilledBySignal]);
+        assert_eq!(f[0].severity, Severity::Warning);
+        assert_eq!(f[0].short, "killed (137)");
+    }
+
+    #[test]
+    fn exit_0_and_143_are_quiet() {
+        for code in [0, 143] {
+            let s = snap(Health::Exited { code, oom: false }, json!({}));
+            assert!(run(&s, &[]).is_empty());
+        }
+    }
+
+    #[test]
+    fn exit_error() {
+        let s = snap(
+            Health::Exited {
+                code: 2,
+                oom: false,
+            },
+            json!({"state_error": "boom", "finished_at": "2026-12-10T23:15:54Z"}),
+        );
+        let f = run(&s, &[]);
+        assert_eq!(kinds(&f), vec![FindingKind::ExitedWithError]);
+        assert_eq!(f[0].short, "exited 2");
+        assert_eq!(f[0].title, "The main process exited with code 2.");
+        assert_eq!(f[0].evidence.len(), 2);
+    }
+
+    #[test]
+    fn restart_loop_by_state_suppresses_exit_error() {
+        let s = snap(
+            Health::Restarting,
+            json!({"restart_count": 6, "restart": "on-failure", "exit_code": 1}),
+        );
+        let f = run(&s, &[]);
+        assert_eq!(kinds(&f), vec![FindingKind::RestartLoop]);
+        assert_eq!(f[0].short, "restarting ×6");
+        assert!(
+            f[0].evidence
+                .contains(&"Restart policy: on-failure".to_string())
+        );
+        assert!(f[0].evidence.contains(&"Last exit code: 1".to_string()));
+        let few = snap(Health::Restarting, json!({"restart_count": 2}));
+        assert!(run(&few, &[]).is_empty());
+    }
+
+    #[test]
+    fn restart_loop_by_history_keeps_oom_drops_exit_error() {
+        let s = snap(
+            Health::Exited {
+                code: 137,
+                oom: true,
+            },
+            json!({"restart_count": 9, "oom_killed": true}),
+        );
+        let mut h = RestartHistory::default();
+        h.observe(&s.id, 6, t(-300));
+        h.observe(&s.id, 9, t(-10));
+        let f = container_findings(&s, &[], &h, t(0));
+        assert_eq!(
+            kinds(&f),
+            vec![FindingKind::OomKilled, FindingKind::RestartLoop]
+        );
+        assert!(f[1].evidence[0].starts_with("3 restarts in the last 10 minutes"));
+        assert!(
+            f[1].evidence
+                .contains(&"Last exit was an OOM kill.".to_string())
+        );
+
+        let s2 = snap(
+            Health::Exited {
+                code: 1,
+                oom: false,
+            },
+            json!({"restart_count": 9}),
+        );
+        let mut h2 = RestartHistory::default();
+        h2.observe(&s2.id, 1, t(-300));
+        h2.observe(&s2.id, 9, t(-10));
+        assert_eq!(
+            kinds(&container_findings(&s2, &[], &h2, t(0))),
+            vec![FindingKind::RestartLoop]
+        );
+    }
+
+    #[test]
+    fn restart_loop_count_falls_back_to_window() {
+        let s = snap(Health::Running, json!({}));
+        let mut h = RestartHistory::default();
+        h.observe(&s.id, 0, t(-200));
+        h.observe(&s.id, 4, t(-5));
+        let f = container_findings(&s, &[], &h, t(0));
+        assert_eq!(f[0].short, "restarting ×4");
+    }
+
+    #[test]
+    fn gave_up() {
+        let s = snap(
+            Health::Exited {
+                code: 1,
+                oom: false,
+            },
+            json!({"restart": "on-failure", "restart_max_retries": 5, "restart_count": 5}),
+        );
+        let f = run(&s, &[]);
+        assert_eq!(kinds(&f), vec![FindingKind::GaveUpRestarting]);
+        assert_eq!(f[0].title, "Docker stopped retrying after 5 restarts.");
+        let s = snap(
+            Health::Exited {
+                code: 1,
+                oom: false,
+            },
+            json!({"restart": "on-failure", "restart_max_retries": 5, "restart_count": 4}),
+        );
+        assert_eq!(kinds(&run(&s, &[])), vec![FindingKind::ExitedWithError]);
+    }
+
+    fn pressure_samples(n: usize, mem: u64) -> Vec<StatsSample> {
+        (0..n).map(|i| sample(t(-(i as i64) * 5), mem)).collect()
+    }
+
+    #[test]
+    fn pressure_fires_and_reports_latest() {
+        let s = snap(Health::Running, json!({"mem_limit_bytes": 100 * MB}));
+        let f = run(&s, &pressure_samples(5, 94 * MB));
+        assert_eq!(kinds(&f), vec![FindingKind::MemoryPressure]);
+        assert_eq!(f[0].short, "memory 94%");
+        assert_eq!(f[0].evidence[0], "Working set 94.0 MiB of 100.0 MiB");
+        assert_eq!(f[0].severity, Severity::Warning);
+    }
+
+    #[test]
+    fn pressure_needs_five_recent_samples_all_high() {
+        let s = snap(Health::Running, json!({"mem_limit_bytes": 100 * MB}));
+        assert!(run(&s, &pressure_samples(4, 95 * MB)).is_empty());
+        let mut st = pressure_samples(5, 95 * MB);
+        st[2].mem_bytes = 50 * MB;
+        assert!(run(&s, &st).is_empty());
+        // old samples do not count
+        let old: Vec<_> = (0..8).map(|i| sample(t(-100 - i), 95 * MB)).collect();
+        assert!(run(&s, &old).is_empty());
+    }
+
+    #[test]
+    fn pressure_ignores_stats_limit_without_configured_limit() {
+        let s = snap(Health::Running, json!({"mem_limit_bytes": null}));
+        let mut st = pressure_samples(6, 95 * MB);
+        for x in &mut st {
+            x.mem_limit_bytes = Some(96 * MB);
+        }
+        assert!(run(&s, &st).is_empty());
+    }
+
+    #[test]
+    fn pressure_needs_running() {
+        let s = snap(
+            Health::Exited {
+                code: 0,
+                oom: false,
+            },
+            json!({"mem_limit_bytes": 100 * MB}),
+        );
+        assert!(run(&s, &pressure_samples(6, 99 * MB)).is_empty());
+    }
+
+    #[test]
+    fn unhealthy() {
+        let s = snap(
+            Health::Running,
+            json!({
+                "health_status": "unhealthy",
+                "health_failing_streak": 4,
+                "health_last_output": "\ncurl: (7) refused\nsecond line"
+            }),
+        );
+        let f = run(&s, &[]);
+        assert_eq!(kinds(&f), vec![FindingKind::Unhealthy]);
+        assert_eq!(f[0].evidence[0], "Failed 4 times in a row");
+        assert_eq!(f[0].evidence[1], "Last output: curl: (7) refused");
+        let ok = snap(Health::Running, json!({"health_status": "healthy"}));
+        assert!(run(&ok, &[]).is_empty());
+        let long = snap(
+            Health::Running,
+            json!({"health_status": "unhealthy", "health_last_output": "x".repeat(500)}),
+        );
+        assert_eq!(
+            run(&long, &[])[0].evidence[0].len(),
+            "Last output: ".len() + 200
+        );
+    }
+
+    #[test]
+    fn sorted_most_severe_first_and_worst() {
+        let s = snap(
+            Health::Exited {
+                code: 137,
+                oom: true,
+            },
+            json!({"health_status": "unhealthy", "oom_killed": true}),
+        );
+        let mut h = RestartHistory::default();
+        h.observe(&s.id, 0, t(-100));
+        h.observe(&s.id, 5, t(-1));
+        let f = container_findings(&s, &[], &h, t(0));
+        assert_eq!(
+            kinds(&f),
+            vec![
+                FindingKind::OomKilled,
+                FindingKind::RestartLoop,
+                FindingKind::Unhealthy
+            ]
+        );
+        assert_eq!(worst(&f).unwrap().kind, FindingKind::OomKilled);
+        assert!(worst(&[]).is_none());
+    }
+
+    #[test]
+    fn history_window_arithmetic() {
+        let id = cid("a");
+        let mut h = RestartHistory::default();
+        h.observe(&id, 2, t(-1500));
+        h.observe(&id, 4, t(-700));
+        h.observe(&id, 5, t(-100));
+        let w = SignedDuration::from_mins(10);
+        // baseline: newest observation at or before now-600s is the one at -700
+        assert_eq!(h.restarts_within(&id, w, t(0)), 1);
+        // nothing old enough: earliest observation
+        assert_eq!(
+            h.restarts_within(&id, SignedDuration::from_mins(60), t(0)),
+            3
+        );
+        assert_eq!(h.restarts_within(&cid("zz"), w, t(0)), 0);
+        h.forget(&id);
+        assert_eq!(h.restarts_within(&id, w, t(0)), 0);
+    }
+
+    #[test]
+    fn history_recreate_resets_and_equal_skipped() {
+        let id = cid("a");
+        let mut h = RestartHistory::default();
+        h.observe(&id, 5, t(-100));
+        h.observe(&id, 5, t(-50));
+        assert_eq!(h.seen[&id].len(), 1);
+        h.observe(&id, 8, t(-20));
+        h.observe(&id, 0, t(-10));
+        assert_eq!(h.seen[&id], vec![(t(-10), 0)]);
+        assert_eq!(
+            h.restarts_within(&id, SignedDuration::from_mins(10), t(0)),
+            0
+        );
+    }
+
+    #[test]
+    fn history_prunes_old_and_caps() {
+        let id = cid("a");
+        let mut h = RestartHistory::default();
+        h.observe(&id, 1, t(0));
+        h.observe(&id, 2, t(60));
+        h.observe(&id, 3, t(60 + 1800));
+        assert_eq!(h.seen[&id].len(), 2);
+        assert_eq!(h.seen[&id][0].1, 2);
+
+        let id2 = cid("b");
+        for i in 0..50u64 {
+            h.observe(&id2, i, t(i as i64));
+        }
+        let list = &h.seen[&id2];
+        assert_eq!(list.len(), 32);
+        assert_eq!(list[0].1, 18);
+        assert_eq!(list[31].1, 49);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fixture_findings() {
+        let store = Store::new(StoreConfig::default());
+        let (sink, rx) = EventSink::channel(4096);
+        tokio::spawn(pump(store.clone(), rx));
+        for b in FakeBackend::mockup(FakeOptions::default()) {
+            let (tx, crx) = mpsc::channel(16);
+            let sink = sink.clone();
+            let b = Arc::new(b);
+            tokio::spawn(async move {
+                let _keep = tx;
+                b.run(sink, crx).await
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let history = RestartHistory::default();
+        let now = Timestamp::now();
+        let mut seen = 0;
+        for id in store.by_kind(&backend(), ResourceKind::Container) {
+            let snap = store.get(&id).unwrap();
+            let stats = store.stats(&id);
+            let f = container_findings(&snap, &stats, &history, now);
+            let name = snap.name.as_str();
+            if name.ends_with("redis-1") {
+                assert_eq!(worst(&f).unwrap().kind, FindingKind::OomKilled);
+            } else if name.ends_with("worker-1") {
+                assert!(kinds(&f).contains(&FindingKind::RestartLoop));
+            } else {
+                assert!(
+                    f.iter().all(|x| x.severity < Severity::Error),
+                    "{name}: {f:?}"
+                );
+            }
+            seen += 1;
+        }
+        assert_eq!(seen, 5);
+    }
+}

@@ -36,7 +36,7 @@ dockyard/
 │  ├─ k8s/           # placeholder for deferred Kubernetes work
 │  ├─ editor/        # Ropey history, tree-sitter highlighting, LSP client, extension hooks
 │  ├─ terminal/      # Alacritty emulator wrapper, with rendering in ui and exec transport in docker
-│  └─ diagnostics/   # Compose memory limit rule and replacement suggestion
+│  └─ diagnostics/   # container findings (OOM, restart loops, memory pressure, health) and the Compose memory limit rule
 ├─ spikes/           # Phase 0 only: standalone workspaces (gpui, iced, spike-data), excluded from root
 └─ assets/fonts/     # Inter + JetBrains Mono (SIL OFL)
 ```

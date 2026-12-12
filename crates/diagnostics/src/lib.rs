@@ -1,5 +1,9 @@
 //! Small, framework independent diagnostic helpers.
 
+pub mod container;
+
+pub use container::{Finding, FindingKind, RestartHistory, Severity, container_findings, worst};
+
 const MIB: u64 = 1024 * 1024;
 
 /// Warn when a Compose memory limit is lower than the observed peak.

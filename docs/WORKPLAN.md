@@ -17,7 +17,10 @@ and `git log -5 --oneline` for newer work. The workflow file exists but there is
   event for `oom`, `die` and `restart` is deferred, so child-process OOM kills without a
   container exit stay hidden. An exit code of 137 alone does not establish an OOM kill.
   Step 1 is done: container details carry restart, exit, OOM and health fields, and
-  `mem_bytes` is the working set as in `docker stats`. Next is step 2.
+  `mem_bytes` is the working set as in `docker stats`. Step 2 is done:
+  `dockyard_diagnostics::container_findings` and `RestartHistory` cover OOM kills, SIGKILL
+  without OOM, error exits, restart loops, exhausted retries, memory pressure against the
+  configured limit and failing health checks. Next is step 3 (UI).
 - **Current limits** — no file saving, remote Compose writes from the preview, container file
   browser, image build or push, or Kubernetes backend. A local `--compose` file can still target
   a remote Engine. Exec opens a real shell immediately on a live container.
