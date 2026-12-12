@@ -1,5 +1,10 @@
 //! Link Compose source positions to label-derived Docker resources.
 mod model;
+mod runner;
+pub use runner::valid_project_name;
+mod worker;
+pub use worker::{Session, run};
+
 use dockyard_core::{Health, ResourceId, ResourceKind, Store};
 use dockyard_editor::{Decorations, Diagnostic, Document, Gutter, Inlay, Provider, QuickFix};
 use model::Project;
@@ -20,6 +25,17 @@ pub struct Services {
 }
 
 impl Services {
+    /// Resolve a literal name once for the file opened at startup. Compose
+    /// itself remains responsible for interpreting the stack configuration.
+    pub fn project_name(&self, source: &str) -> Option<String> {
+        if let Some(name) = &self.project_override {
+            return Some(name.clone());
+        }
+        let mut syntax = dockyard_editor::Syntax::new(dockyard_editor::Language::Yaml);
+        syntax.highlight(source);
+        model::project_name(source, &syntax.mappings(source), self.directory.as_deref())
+    }
+
     pub fn new(project_override: Option<String>, directory: Option<String>) -> Self {
         Self {
             project_override,

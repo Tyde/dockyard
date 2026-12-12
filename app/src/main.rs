@@ -21,13 +21,25 @@ fn main() -> Result<()> {
             .into_iter()
             .find(|b| b.id().0.starts_with("docker:"))
             .context("missing Docker fixture")?;
-        run(backend, options)
+        run(backend, options, None)
     } else {
-        run(dockyard_docker::DockerBackend::default(), options)
+        use dockyard_docker::DockerBackend;
+        // Pin both clients to one resolved endpoint even if the CLI context
+        // changes while the window is open. Keep normal disconnected handling.
+        let host = options
+            .compose
+            .as_ref()
+            .and_then(|_| DockerBackend::resolve_host().ok());
+        let backend = host.clone().map(DockerBackend::at).unwrap_or_default();
+        run(backend, options, host)
     }
 }
 
-fn run(backend: impl Backend + 'static, options: options::Options) -> Result<()> {
+fn run(
+    backend: impl Backend + 'static,
+    options: options::Options,
+    host: Option<String>,
+) -> Result<()> {
     let file = options
         .compose
         .map(|path| -> Result<_> {
@@ -38,19 +50,27 @@ fn run(backend: impl Backend + 'static, options: options::Options) -> Result<()>
                 .context("missing file name")?
                 .to_string_lossy()
                 .into_owned();
-            let directory = path
+            let absolute = path
                 .canonicalize()
                 .with_context(|| format!("resolving {}", path.display()))?;
-            let fallback = directory
+            let workdir = absolute
                 .parent()
-                .and_then(|p| p.file_name())
+                .context("missing Compose directory")?
+                .to_owned();
+            let fallback = workdir
+                .file_name()
                 .and_then(|s| s.to_str())
                 .map(str::to_owned);
-            Ok((
-                name,
-                source,
-                dockyard_compose::Services::new(options.project_name, fallback),
-            ))
+            let services = dockyard_compose::Services::new(options.project_name, fallback);
+            let project = services
+                .project_name(&source)
+                .filter(|name| dockyard_compose::valid_project_name(name))
+                .map(|name| dockyard_core::ProjectRef {
+                    name,
+                    files: vec![absolute],
+                    workdir,
+                });
+            Ok((name, source, services, project))
         })
         .transpose()?;
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -69,21 +89,47 @@ fn run(backend: impl Backend + 'static, options: options::Options) -> Result<()>
         ));
     }
     rt.spawn(pump(store.clone(), rx));
-    rt.spawn(async move { backend.run(sink, crx).await });
+    let backend_sink = sink.clone();
+    rt.spawn(async move { backend.run(backend_sink, crx).await });
     match file {
-        Some((name, source, services)) => dockyard_ui::run_compose(
-            store,
-            id,
-            name,
-            source,
-            vec![std::sync::Arc::new(services)],
-            options.fake,
-        ),
+        Some((name, source, services, project)) => {
+            let actions = project.and_then(|project| {
+                let (commands, endpoint) = if options.fake {
+                    (commands, "Fixture".to_owned())
+                } else {
+                    let host = host?;
+                    let (tx, rx) = mpsc::channel(1);
+                    let session = dockyard_compose::Session {
+                        backend: id.clone(),
+                        host: host.clone(),
+                        project: project.clone(),
+                        original: source.clone(),
+                    };
+                    rt.spawn(dockyard_compose::run(session, store.clone(), sink, rx));
+                    (tx, host)
+                };
+                Some(dockyard_ui::ComposeActions {
+                    project,
+                    commands,
+                    endpoint,
+                })
+            });
+            dockyard_ui::run_compose(
+                store,
+                id,
+                name,
+                source,
+                vec![std::sync::Arc::new(services)],
+                options.fake,
+                actions,
+            )
+        }
         None if !options.fake => dockyard_ui::run(store, id),
-        None => dockyard_ui::run_demo_with(
+        None => dockyard_ui::run_simulation(
             store,
             id,
             vec![std::sync::Arc::new(dockyard_compose::DemoServices)],
+            commands,
         ),
     }
     .context("opening Dockyard")

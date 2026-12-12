@@ -1,4 +1,4 @@
-use crate::{T, color, editor, inspector, logs, tree};
+use crate::{T, color, compose, editor, inspector, logs, tree};
 use dockyard_core::{BackendId, ConnState, Health, ResourceId, ResourceKind, Store, StoreChange};
 use iced::widget::{Space, button, canvas, column, container, row, text, tooltip};
 use iced::{Center, Element, Fill, Font, Point, Size, Task};
@@ -19,17 +19,47 @@ pub fn run_demo(store: Store, backend: BackendId) -> iced::Result {
 }
 
 pub fn run_demo_with(store: Store, backend: BackendId, providers: Providers) -> iced::Result {
-    open(store, backend, Some(Workspace::Examples(providers)))
+    open(store, backend, Some(Workspace::Examples(providers, None)))
+}
+
+pub fn run_simulation(
+    store: Store,
+    backend: BackendId,
+    providers: Providers,
+    commands: tokio::sync::mpsc::Sender<dockyard_core::CommandEnvelope>,
+) -> iced::Result {
+    let actions = ComposeActions {
+        project: dockyard_core::ProjectRef {
+            name: "dev-stack".into(),
+            files: vec![],
+            workdir: Default::default(),
+        },
+        commands,
+        endpoint: "Fixture".into(),
+    };
+    open(
+        store,
+        backend,
+        Some(Workspace::Examples(providers, Some(actions))),
+    )
+}
+
+#[derive(Clone)]
+pub struct ComposeActions {
+    pub project: dockyard_core::ProjectRef,
+    pub commands: tokio::sync::mpsc::Sender<dockyard_core::CommandEnvelope>,
+    pub endpoint: String,
 }
 
 #[derive(Clone)]
 enum Workspace {
-    Examples(Providers),
+    Examples(Providers, Option<ComposeActions>),
     Compose {
         name: String,
         source: Arc<str>,
         providers: Providers,
         fake: bool,
+        actions: Option<ComposeActions>,
     },
 }
 
@@ -42,6 +72,7 @@ pub fn run_compose(
     source: String,
     providers: Providers,
     fake: bool,
+    actions: Option<ComposeActions>,
 ) -> iced::Result {
     open(
         store,
@@ -51,6 +82,7 @@ pub fn run_compose(
             source: source.into(),
             providers,
             fake,
+            actions,
         }),
     )
 }
@@ -90,6 +122,9 @@ struct Shell {
     backend: BackendId,
     editor: Option<editor::Editor>,
     fake: bool,
+    controls: Option<compose::Controls>,
+    endpoint: Option<String>,
+    focus_project: Option<String>,
     tree: tree::Tree,
     logs: logs::Logs,
     selected: Option<ResourceId>,
@@ -102,6 +137,7 @@ struct Shell {
 enum Message {
     Refresh { resources: bool, logs: bool },
     Editor(editor::Message),
+    Compose(compose::Message),
     Tree(tree::Message),
     Logs(logs::Message),
     Tool(Tool),
@@ -150,23 +186,25 @@ impl Shell {
             }
             Some((Message::Refresh { resources, logs }, rx))
         });
-        let (editor, yaml, fake) = match workspace {
-            Some(Workspace::Examples(providers)) => {
+        let (editor, yaml, fake, actions) = match workspace {
+            Some(Workspace::Examples(providers, actions)) => {
                 let mut editor = editor::Editor::examples(providers);
                 let yaml = editor.start_yaml();
-                (Some(editor), yaml, true)
+                (Some(editor), yaml, true, actions)
             }
             Some(Workspace::Compose {
                 name,
                 source,
                 providers,
                 fake,
+                actions,
             }) => (
                 Some(editor::Editor::compose(&name, &source, providers)),
                 Task::none(),
                 fake,
+                actions,
             ),
-            None => (None, Task::none(), false),
+            None => (None, Task::none(), false, None),
         };
         (
             Self {
@@ -174,6 +212,9 @@ impl Shell {
                 backend,
                 editor,
                 fake,
+                endpoint: actions.as_ref().map(|a| a.endpoint.clone()),
+                controls: actions.map(|a| compose::Controls::new(a.project, a.commands, fake)),
+                focus_project: None,
                 tree: Default::default(),
                 logs: Default::default(),
                 selected: None,
@@ -191,9 +232,40 @@ impl Shell {
             ]),
         )
     }
+    fn actions_enabled(&self) -> bool {
+        matches!(
+            self.store.connection(&self.backend),
+            Some(ConnState::Connected { .. })
+        ) && self.editor.as_ref().is_some_and(|editor| !editor.dirty())
+    }
+
     fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
+            Message::Compose(msg) => {
+                self.focus_project = None;
+                let enabled = self.actions_enabled();
+                if let Some(controls) = &mut self.controls {
+                    controls.update(msg, enabled);
+                }
+            }
             Message::Refresh { resources, logs } => {
+                if let Some(controls) = &mut self.controls
+                    && let Some(name) = controls.refresh(&self.store)
+                {
+                    self.focus_project = Some(name);
+                }
+                if let Some(name) = &self.focus_project
+                    && let Some(id) = self
+                        .store
+                        .by_kind(&self.backend, ResourceKind::ComposeProject)
+                        .into_iter()
+                        .find(|id| self.store.get(id).is_some_and(|s| s.name == *name))
+                {
+                    self.logs.select(&self.store, Some(&id));
+                    self.selected = Some(id);
+                    self.show_logs = true;
+                    self.focus_project = None;
+                }
                 if let Some(editor) = &mut self.editor
                     && resources
                 {
@@ -226,6 +298,7 @@ impl Shell {
                 if self.store.get(&id).is_some() {
                     self.logs.select(&self.store, Some(&id));
                     self.selected = Some(id);
+                    self.focus_project = None;
                 }
             }
             Message::Editor(msg) => {
@@ -239,10 +312,12 @@ impl Shell {
                 if let Some(id) = self.tree.update(msg) {
                     self.logs.select(&self.store, Some(&id));
                     self.selected = Some(id);
+                    self.focus_project = None;
                 }
             }
             Message::Logs(msg) => self.logs.update(msg),
             Message::All => {
+                self.focus_project = None;
                 self.logs.select(&self.store, None);
                 self.show_logs = true;
             }
@@ -284,6 +359,11 @@ impl Shell {
                 .background(color(T.bg.brand))
                 .border(iced::border::rounded(U))
         });
+        let actions: Element<'_, Message> = if let Some(controls) = &self.controls {
+            controls.view(self.actions_enabled()).map(Message::Compose)
+        } else {
+            Space::new().into()
+        };
         let toolbar = row![
             logo,
             text("Dockyard").size(T.fonts.ui_size).font(Font {
@@ -291,15 +371,25 @@ impl Shell {
                 ..Font::with_name(T.fonts.ui_family)
             }),
             text("/").color(color(T.text.muted)).size(T.fonts.ui_size),
-            text(format!("Docker · {target}")).size(T.fonts.ui_size),
+            text(format!(
+                "Docker · {}",
+                self.endpoint.as_deref().unwrap_or(target)
+            ))
+            .size(T.fonts.ui_size),
             Space::new().width(Fill),
-            text(if self.fake {
-                "Demo · edits in memory only"
-            } else if self.editor.is_some() {
-                "Docker read only · edits in memory only"
-            } else {
-                "Read only"
-            })
+            text(
+                if self.controls.is_some() && self.editor.as_ref().is_some_and(|e| e.dirty()) {
+                    "Undo Compose edits to run"
+                } else if self.fake {
+                    "Demo · edits in memory only"
+                } else if self.controls.is_some() {
+                    "Edits in memory only"
+                } else if self.editor.is_some() {
+                    "Docker read only · edits in memory only"
+                } else {
+                    "Read only"
+                }
+            )
             .size(T.fonts.log_size)
             .color(color(T.text.secondary)),
             button(text("All logs").size(T.fonts.ui_size))
@@ -377,6 +467,7 @@ impl Shell {
         .height(T.sizes.status_bar);
         column![
             container(toolbar).style(panel),
+            actions,
             row![container(strip).style(panel), workspace]
                 .spacing(U / 4.)
                 .height(Fill),
@@ -536,6 +627,65 @@ mod tests {
     use dockyard_core::{Backend, BackendEvent, FakeBackend};
 
     #[test]
+    fn compose_requires_connection_and_clean_file_then_focuses_new_project() {
+        use compose::Message::{Confirm, Up};
+        use iced::widget::text_editor::{Action, Edit};
+        let store = Store::new(Default::default());
+        let backend = FakeBackend::mockup(Default::default()).remove(0);
+        let (commands, mut rx) = tokio::sync::mpsc::channel(1);
+        let workspace = Workspace::Compose {
+            name: "compose.yaml".into(),
+            source: "name: dev-stack\nservices: {}\n".into(),
+            fake: true,
+            providers: vec![],
+            actions: Some(ComposeActions {
+                commands,
+                endpoint: "Fixture".into(),
+                project: dockyard_core::ProjectRef {
+                    name: "dev-stack".into(),
+                    files: vec![],
+                    workdir: Default::default(),
+                },
+            }),
+        };
+        let (mut shell, _) = Shell::boot(store.clone(), backend.id(), Some(workspace));
+        assert!(!shell.actions_enabled());
+        store.apply(BackendEvent::Connection(
+            backend.id(),
+            backend.data().connection.clone(),
+        ));
+        assert!(shell.actions_enabled());
+        let _ = shell.update(Message::Editor(editor::Message::Action(Action::Edit(
+            Edit::Insert('#'),
+        ))));
+        assert!(!shell.actions_enabled());
+        let _ = shell.update(Message::Editor(editor::Message::Undo));
+        let _ = shell.update(Message::Compose(Up));
+        let _ = shell.update(Message::Compose(Confirm));
+        let command = rx.try_recv().unwrap();
+        store.apply(BackendEvent::CommandDone(command.id, Ok(())));
+        shell.show_logs = false;
+        let _ = shell.update(Message::Refresh {
+            resources: false,
+            logs: false,
+        });
+        assert!(shell.selected.is_none());
+        let project = backend
+            .data()
+            .resources
+            .iter()
+            .find(|r| r.id.kind == ResourceKind::ComposeProject)
+            .unwrap();
+        store.apply(BackendEvent::Upsert(project.clone()));
+        let _ = shell.update(Message::Refresh {
+            resources: true,
+            logs: false,
+        });
+        assert_eq!(shell.selected.as_ref(), Some(&project.id));
+        assert!(shell.show_logs);
+    }
+
+    #[test]
     fn fixture_counts_only_containers_and_removes_stale_selection() {
         let store = Store::new(Default::default());
         let backend = FakeBackend::mockup(Default::default()).remove(0);
@@ -545,7 +695,7 @@ mod tests {
         let (mut shell, _) = Shell::boot(
             store.clone(),
             backend.id(),
-            Some(Workspace::Examples(vec![])),
+            Some(Workspace::Examples(vec![], None)),
         );
         let refresh = Message::Refresh {
             resources: true,

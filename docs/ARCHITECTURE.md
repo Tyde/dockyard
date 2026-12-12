@@ -128,7 +128,7 @@ Extension hooks other crates register with:
 - diagnostics + quick fixes (from `diagnostics`)
 - breadcrumb provider (YAML path)
 
-The demo registers `dockyard_compose::DemoServices` through `dockyard_ui::run_demo_with`.
+The demo registers `dockyard_compose::DemoServices` through `dockyard_ui::run_simulation`.
 Each `dockyard_editor::Provider` receives the current source, YAML mappings, store and backend.
 Gutter and inlay lines are zero-based. Diagnostics and their optional replacements use absolute
 UTF-8 byte ranges. Providers run synchronously on edits and store refreshes, so keep them local
@@ -139,8 +139,7 @@ Gutter arrows select resources, and fixes use the tab’s undo history. Neither 
 
 `cargo run -p app -- --compose path/to/compose.yaml` reads one UTF-8 file at startup.
 Add `--fake` to use the fixture inventory. Only the embedded demo starts a language server.
-Editing a local file affects the in-memory tab until the window closes. Dockyard neither
-writes the file nor runs Compose commands.
+Editing a local file affects the in-memory tab until the window closes. Dockyard never writes the file. Opening a file does not run Compose.
 
 `dockyard_compose::Services` matches `--project-name` first, then a literal top-level
 `name`, then the exact parent directory name when the key is absent. Use the override for
@@ -149,6 +148,25 @@ This is a source navigation feature. It does not evaluate includes, merge files 
 environment variables. Docker already groups resources by project and service labels.
 The provider uses that hierarchy on each refresh, omits ambiguous service links and
 removes links when the corresponding resources disappear.
+
+### Compose lifecycle controls
+
+For a valid project name, the toolbar offers Up and Down. Confirm Up to run
+`docker compose up --detach` for the whole project. Down requires typing the displayed
+project name and runs `docker compose down` without volume deletion flags. Both use the
+displayed name, absolute file path and parent directory. Only run trusted configurations.
+The CLI interprets the file and any referenced files, build instructions and environment.
+
+The editor disables commands while its Compose buffer has unsaved changes. Before launching,
+the worker checks the connection, project identity and main file contents against the original.
+This check does not cover included files or changes made after the check. The worker drains
+stderr, retains its last 8 KiB for errors and returns one CommandDone per request. A timeout
+after five minutes for Up or two for Down can leave changes on the daemon. Inspect the tree
+before retrying. Docker events update the tree independently. Successful Up selects the
+project and its combined logs when it appears.
+
+In fake mode the same controls dispatch to FakeBackend. Down removes the fixture project
+subtree. Up restores simulated running services and emits log entries. No CLI is launched.
 
 ### Optional YAML language server
 
@@ -203,8 +221,11 @@ If the server is absent or exits, the editor keeps local highlighting and diagno
   Pods, …) are UI grouping by `ResourceKind`, not store nodes. Container → ComposeService →
   ComposeProject. Namespaced k8s objects → Namespace → Context. Pod → Deployment ownership lives in
   `detail.owner` and labels, not in `parent`.
-- Open (Phase 2): is Compose its own `Backend` or an overlay on `docker`? Decides routing of
-  `ComposeUp` / `ComposeDown` (`Command::target()` returns `None` for them).
+- 2026-12-12: Compose is an overlay on the Docker inventory. The app resolves the Docker
+  endpoint once and pins both clients to it. A separate Tokio worker accepts project commands
+  over its own channel and shares the Docker event sink. This keeps the Engine event stream
+  responsive during CLI operations and requires no new backend identity or core types.
+  Compose command IDs count down from u64::MAX while log subscriptions count up from 1.
 
 ## Contract changes
 - 2026-12-11 (before first implementation, so nothing to migrate):

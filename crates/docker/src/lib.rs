@@ -26,6 +26,15 @@ pub struct DockerBackend {
 }
 
 impl DockerBackend {
+    /// Freeze the same endpoint for both the Engine API and a companion CLI.
+    pub fn resolve_host() -> Result<String, Error> {
+        #[cfg(unix)]
+        let default = "unix:///var/run/docker.sock";
+        #[cfg(windows)]
+        let default = "npipe:////./pipe/docker_engine";
+        bollard::context::resolve_host(default)
+    }
+
     /// Explicit endpoint, primarily for isolated API tests.
     pub fn at(host: impl Into<String>) -> Self {
         Self {

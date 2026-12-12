@@ -10,7 +10,7 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 
 use crate::backend::Backend;
-use crate::command::{Command, CommandEnvelope};
+use crate::command::{Command, CommandEnvelope, ProjectRef};
 use crate::event::{
     BackendError, BackendEvent, ConnState, EventSink, LogLine, ResourceSnapshot, SinkClosed,
     StatsSample,
@@ -107,9 +107,16 @@ impl FakeBackend {
         state: &mut HashMap<ResourceId, ResourceSnapshot>,
         cmd: &Command,
     ) -> Result<Vec<BackendEvent>, BackendError> {
+        match cmd {
+            Command::ComposeUp(project, services) => {
+                return self.compose_up(state, project, services);
+            }
+            Command::ComposeDown(project) => return self.compose_down(state, project),
+            _ => {}
+        }
         let Some(target) = cmd.target() else {
             return Err(BackendError::Unsupported(
-                "project-level commands are not simulated".into(),
+                "this command is not simulated".into(),
             ));
         };
         if target.backend != self.id || !state.contains_key(target) {
@@ -186,6 +193,125 @@ impl FakeBackend {
             }
             _ => Err(BackendError::Unsupported(format!("{cmd:?}"))),
         }
+    }
+
+    fn compose_up(
+        &self,
+        state: &mut HashMap<ResourceId, ResourceSnapshot>,
+        project: &ProjectRef,
+        requested: &[String],
+    ) -> Result<Vec<BackendEvent>, BackendError> {
+        let project_template = self
+            .data
+            .resources
+            .iter()
+            .find(|r| r.id.kind == ResourceKind::ComposeProject && r.name == project.name)
+            .ok_or_else(|| {
+                BackendError::NotFound(ResourceId::new(
+                    &self.id,
+                    ResourceKind::ComposeProject,
+                    &project.name,
+                ))
+            })?;
+        let project_id = project_template.id.clone();
+        let services: Vec<_> = self
+            .data
+            .resources
+            .iter()
+            .filter(|r| {
+                r.id.kind == ResourceKind::ComposeService && r.parent.as_ref() == Some(&project_id)
+            })
+            .collect();
+
+        let selected: Vec<_> = if requested.is_empty() {
+            services
+        } else {
+            let mut selected = Vec::with_capacity(requested.len());
+            for name in requested {
+                let Some(service) = services.iter().find(|service| service.name == *name) else {
+                    return Err(BackendError::NotFound(ResourceId::new(
+                        &self.id,
+                        ResourceKind::ComposeService,
+                        format!("{}/{}", project.name, name),
+                    )));
+                };
+                if !selected
+                    .iter()
+                    .any(|existing: &&ResourceSnapshot| existing.id == service.id)
+                {
+                    selected.push(*service);
+                }
+            }
+            selected
+        };
+
+        let mut restored = Vec::with_capacity(1 + selected.len() * 2);
+        let mut project_snapshot = project_template.clone();
+        project_snapshot.health = Health::Running;
+        restored.push(project_snapshot);
+        for service in selected {
+            let mut service_snapshot = service.clone();
+            service_snapshot.health = Health::Running;
+            restored.push(service_snapshot);
+            restored.extend(
+                self.data
+                    .resources
+                    .iter()
+                    .filter(|r| {
+                        r.id.kind == ResourceKind::Container
+                            && r.parent.as_ref() == Some(&service.id)
+                    })
+                    .cloned()
+                    .map(|mut container| {
+                        container.health = Health::Running;
+                        container
+                    }),
+            );
+        }
+
+        let mut events = Vec::new();
+        for snapshot in restored {
+            let id = snapshot.id.clone();
+            state.insert(id.clone(), snapshot.clone());
+            events.push(BackendEvent::Upsert(snapshot));
+            if id.kind == ResourceKind::Container {
+                events.push(BackendEvent::Log(
+                    id,
+                    LogLine {
+                        at: jiff::Timestamp::now(),
+                        stream: crate::event::LogStream::System,
+                        level: crate::event::LogLevel::Info,
+                        tag: Some("DEMO".into()),
+                        text: "Compose up simulated · container running".into(),
+                    },
+                ));
+            }
+        }
+        Ok(events)
+    }
+
+    fn compose_down(
+        &self,
+        state: &mut HashMap<ResourceId, ResourceSnapshot>,
+        project: &ProjectRef,
+    ) -> Result<Vec<BackendEvent>, BackendError> {
+        let project_id = self
+            .data
+            .resources
+            .iter()
+            .find(|r| r.id.kind == ResourceKind::ComposeProject && r.name == project.name)
+            .map(|r| r.id.clone())
+            .ok_or_else(|| {
+                BackendError::NotFound(ResourceId::new(
+                    &self.id,
+                    ResourceKind::ComposeProject,
+                    &project.name,
+                ))
+            })?;
+        if !state.contains_key(&project_id) {
+            return Ok(Vec::new());
+        }
+        self.apply_command(state, &Command::Remove(project_id))
     }
 
     fn tick_samples(
@@ -376,6 +502,14 @@ mod tests {
         ResourceId::new(b, kind, key)
     }
 
+    fn project_ref(name: &str) -> ProjectRef {
+        ProjectRef {
+            name: name.into(),
+            files: Vec::new(),
+            workdir: ".".into(),
+        }
+    }
+
     struct Harness {
         store: Store,
         cmds: HashMap<BackendId, mpsc::Sender<CommandEnvelope>>,
@@ -513,6 +647,127 @@ mod tests {
         assert_eq!(
             h.store.command_result(CommandId(2)),
             Some(Err(BackendError::NotFound(nope)))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn compose_down_removes_only_the_named_project_subtree_and_up_restores_it() {
+        let h = harness(FakeOptions::default()).await;
+        let project = rid(&docker(), ResourceKind::ComposeProject, "dev-stack");
+        let image = rid(&docker(), ResourceKind::Image, "sha256:ff0d6ee13a4b");
+
+        h.send(
+            &docker(),
+            20,
+            Command::ComposeDown(project_ref("dev-stack")),
+        )
+        .await;
+        assert_eq!(h.store.command_result(CommandId(20)), Some(Ok(())));
+        assert!(h.store.get(&project).is_none());
+        assert!(
+            h.store
+                .get(&rid(
+                    &docker(),
+                    ResourceKind::ComposeService,
+                    "dev-stack/api"
+                ))
+                .is_none()
+        );
+        assert!(
+            h.store
+                .get(&rid(&docker(), ResourceKind::Container, "fc40fd8b1bfd"))
+                .is_none()
+        );
+        assert!(h.store.get(&image).is_some());
+
+        h.send(
+            &docker(),
+            21,
+            Command::ComposeUp(project_ref("dev-stack"), Vec::new()),
+        )
+        .await;
+        assert_eq!(h.store.command_result(CommandId(21)), Some(Ok(())));
+        assert_eq!(h.store.children(&project).len(), 5);
+        assert_eq!(h.store.logs_subtree(&project).len(), 5);
+        assert_eq!(h.store.by_kind(&docker(), ResourceKind::Container).len(), 5);
+        for id in h.store.by_kind(&docker(), ResourceKind::ComposeService) {
+            assert_eq!(h.store.get(&id).unwrap().health, Health::Running);
+        }
+        for id in h.store.by_kind(&docker(), ResourceKind::Container) {
+            assert_eq!(h.store.get(&id).unwrap().health, Health::Running);
+        }
+        assert!(h.store.get(&image).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn compose_up_filters_services_and_rejects_unknown_names_without_changes() {
+        let h = harness(FakeOptions::default()).await;
+        h.send(
+            &docker(),
+            22,
+            Command::ComposeDown(project_ref("dev-stack")),
+        )
+        .await;
+        h.send(
+            &docker(),
+            23,
+            Command::ComposeUp(project_ref("dev-stack"), vec!["api".into()]),
+        )
+        .await;
+
+        let project = rid(&docker(), ResourceKind::ComposeProject, "dev-stack");
+        let api = rid(&docker(), ResourceKind::ComposeService, "dev-stack/api");
+        let web = rid(&docker(), ResourceKind::ComposeService, "dev-stack/web");
+        assert_eq!(h.store.command_result(CommandId(23)), Some(Ok(())));
+        assert!(h.store.get(&project).is_some());
+        assert_eq!(h.store.children(&project), vec![api.clone()]);
+        assert_eq!(h.store.get(&api).unwrap().health, Health::Running);
+        assert!(h.store.get(&web).is_none());
+        assert_eq!(h.store.by_kind(&docker(), ResourceKind::Container).len(), 1);
+
+        let unknown = rid(&docker(), ResourceKind::ComposeService, "dev-stack/missing");
+        h.send(
+            &docker(),
+            24,
+            Command::ComposeUp(project_ref("dev-stack"), vec!["missing".into()]),
+        )
+        .await;
+        assert_eq!(
+            h.store.command_result(CommandId(24)),
+            Some(Err(BackendError::NotFound(unknown)))
+        );
+        assert_eq!(h.store.children(&project), vec![api]);
+        assert!(h.store.get(&web).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn compose_commands_reject_unknown_fixture_projects() {
+        let h = harness(FakeOptions::default()).await;
+        let unknown = rid(&docker(), ResourceKind::ComposeProject, "not-in-fixture");
+        h.send(
+            &docker(),
+            25,
+            Command::ComposeDown(project_ref("not-in-fixture")),
+        )
+        .await;
+        assert_eq!(
+            h.store.command_result(CommandId(25)),
+            Some(Err(BackendError::NotFound(unknown.clone())))
+        );
+        h.send(
+            &docker(),
+            26,
+            Command::ComposeUp(project_ref("not-in-fixture"), Vec::new()),
+        )
+        .await;
+        assert_eq!(
+            h.store.command_result(CommandId(26)),
+            Some(Err(BackendError::NotFound(unknown)))
+        );
+        assert!(
+            h.store
+                .get(&rid(&docker(), ResourceKind::ComposeProject, "dev-stack"))
+                .is_some()
         );
     }
 

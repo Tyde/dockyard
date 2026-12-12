@@ -1,5 +1,5 @@
 //! Index the editor's YAML mappings in source order. Ambiguous keys have no link.
-use dockyard_editor::Document;
+use dockyard_editor::{Document, Mapping};
 use std::{collections::HashMap, ops::Range};
 
 pub(crate) struct Project {
@@ -14,22 +14,27 @@ pub(crate) struct Service {
     pub memory_limit: Option<Range<usize>>,
 }
 
+pub(crate) fn project_name(
+    source: &str,
+    mappings: &[Mapping],
+    directory: Option<&str>,
+) -> Option<String> {
+    let mut names = mappings.iter().filter(|m| m.path.as_slice() == ["name"]);
+    // Only fall back to the directory when the name key is absent.
+    match (names.next(), names.next()) {
+        (None, _) => directory.map(str::to_owned),
+        (Some(mapping), None) => mapping
+            .value
+            .clone()
+            .and_then(|range| source.get(range))
+            .map(|s| s.trim_matches(['\'', '"']).to_owned()),
+        _ => None,
+    }
+}
+
 impl Project {
     pub fn parse(doc: &Document<'_>, directory: Option<&str>) -> Self {
-        let mut names = doc
-            .mappings
-            .iter()
-            .filter(|m| m.path.as_slice() == ["name"]);
-        // Only fall back to the directory when the name key is absent.
-        let name = match (names.next(), names.next()) {
-            (None, _) => directory.map(str::to_owned),
-            (Some(mapping), None) => mapping
-                .value
-                .clone()
-                .and_then(|range| doc.source.get(range))
-                .map(|s| s.trim_matches(['\'', '"']).to_owned()),
-            _ => None,
-        };
+        let name = project_name(doc.source, doc.mappings, directory);
         let mut roots = doc
             .mappings
             .iter()

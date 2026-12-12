@@ -36,7 +36,9 @@ kinds only; exec terminals. Nobody edits another workstream's crate, only the co
       example. Verified against an installed server and with an in-memory protocol peer.
 - [x] Open a local Compose file in memory on FakeBackend or live Docker. Match project and
       service keys to the label-derived tree for status, inspector navigation and log filtering.
-- [ ] Compose CLI runner and routing for lifecycle commands (decision still open)
+- [x] Compose CLI worker for confirmed project Up and Down, with typed Down confirmation,
+      endpoint and file checks, FakeBackend simulation and project log selection after Up.
+      Tested with a stand-in CLI. Live lifecycle operations have not been exercised.
 
 ## Phase 3: features that cross workstreams
 Inline status, diagnostics with quick fixes, live-vs-file diff, jump to definition. Each is a

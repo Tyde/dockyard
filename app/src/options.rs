@@ -44,7 +44,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options> {
             let value = value
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("project name must be valid UTF-8"))?;
-            if !valid_project_name(&value) {
+            if !dockyard_compose::valid_project_name(&value) {
                 bail!("invalid Compose project name {value:?}");
             }
             project_name = Some(value);
@@ -66,12 +66,6 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options> {
 
 fn is_flag(value: &OsString) -> bool {
     value.to_string_lossy().starts_with("--")
-}
-
-fn valid_project_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit())
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
 #[cfg(test)]

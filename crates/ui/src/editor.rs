@@ -278,6 +278,10 @@ impl Editor {
         }
     }
 
+    pub fn dirty(&self) -> bool {
+        self.tabs[0].history.is_dirty()
+    }
+
     pub fn start_yaml(&mut self) -> Task<Message> {
         self.yaml.start(self.tabs[0].source.clone())
     }
