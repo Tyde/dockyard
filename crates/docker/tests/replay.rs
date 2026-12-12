@@ -15,12 +15,19 @@ use tokio::{
 
 #[tokio::test]
 async fn engine_streams_and_removal() {
-    timeout(Duration::from_secs(8), replay())
+    timeout(Duration::from_secs(8), replay(false))
         .await
         .expect("Docker API replay stalled");
 }
 
-async fn replay() {
+#[tokio::test]
+async fn reconnects_after_event_stream_disconnect() {
+    timeout(Duration::from_secs(5), replay(true))
+        .await
+        .expect("Docker API reconnect replay stalled");
+}
+
+async fn replay(reconnect: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backend = DockerBackend::at(format!("tcp://{}", listener.local_addr().unwrap()));
     let (release, mut wait) = mpsc::channel::<()>(1);
@@ -30,6 +37,10 @@ async fn replay() {
         loop {
             tokio::select! {
                 Some(()) = wait.recv(), if event_stream.is_some() => {
+                    if reconnect {
+                        drop(event_stream.take());
+                        continue;
+                    }
                     removed = true;
                     let stream:&mut tokio::net::TcpStream=event_stream.as_mut().unwrap();
                     stream.write_all(b"{\"Type\":\"container\",\"Action\":\"destroy\",\"Actor\":{\"ID\":\"aaa\"}}\n").await.unwrap();
@@ -46,40 +57,76 @@ async fn replay() {
     let (sink, mut events) = EventSink::channel(64);
     let (tx, rx) = mpsc::channel(4);
     let task = tokio::spawn(async move { backend.run(sink, rx).await });
-    let mut container = None;
-    let (mut stats, mut log, mut done) = (false, false, false);
-    loop {
-        match events.recv().await.unwrap() {
-            BackendEvent::Connection(_, ConnState::Disconnected { reason }) => panic!("{reason}"),
-            BackendEvent::Upsert(s) if s.id.kind == ResourceKind::Container => {
-                container = Some(s.id)
+    for pass in 0..=u64::from(reconnect) {
+        let mut container = None;
+        let mut roots = Vec::new();
+        let (mut stats, mut log, mut done) = (false, false, false);
+        while !(stats && log && done) {
+            match events.recv().await.unwrap() {
+                BackendEvent::Connection(_, ConnState::Disconnected { reason }) => {
+                    panic!("{reason}")
+                }
+                BackendEvent::Upsert(s) => {
+                    if s.parent.is_none() {
+                        roots.push(s.id.clone());
+                    }
+                    if s.id.kind == ResourceKind::Container {
+                        container = Some(s.id);
+                    }
+                }
+                BackendEvent::Connection(_, ConnState::Connected { version, .. }) => {
+                    assert_eq!(version, "27.3.1");
+                    assert!(!roots.is_empty());
+                    tx.send(CommandEnvelope {
+                        id: CommandId(pass),
+                        cmd: Command::FollowLogs(
+                            container.clone().unwrap(),
+                            LogOpts {
+                                tail: Some(5),
+                                since: None,
+                                previous: false,
+                                timestamps: true,
+                            },
+                        ),
+                    })
+                    .await
+                    .unwrap();
+                }
+                BackendEvent::Stats(_, s) => stats = s.mem_bytes == 647168,
+                BackendEvent::Log(_, line) => log = line.text == "ready",
+                BackendEvent::CommandDone(id, result) => {
+                    assert_eq!(id, CommandId(pass));
+                    result.unwrap();
+                    done = true;
+                }
+                _ => {}
             }
-            BackendEvent::Connection(_, ConnState::Connected { version, .. }) => {
-                assert_eq!(version, "27.3.1");
-                tx.send(CommandEnvelope {
-                    id: CommandId(7),
-                    cmd: Command::FollowLogs(
-                        container.clone().unwrap(),
-                        LogOpts {
-                            tail: Some(5),
-                            since: None,
-                            previous: false,
-                            timestamps: true,
-                        },
-                    ),
-                })
-                .await
-                .unwrap();
-            }
-            BackendEvent::Stats(_, s) => stats = s.mem_bytes == 647168,
-            BackendEvent::Log(_, line) => log = line.text == "ready",
-            BackendEvent::CommandDone(CommandId(7), Ok(())) => done = true,
-            BackendEvent::Removed(id) if Some(&id) == container.as_ref() => break,
-            _ => {}
         }
-        if stats && log && done {
-            release.send(()).await.unwrap();
-            done = false;
+        if pass == 1 {
+            break;
+        }
+        release.send(()).await.unwrap();
+        let container = container.unwrap();
+        loop {
+            match events.recv().await.unwrap() {
+                BackendEvent::Connection(_, ConnState::Disconnected { .. }) if reconnect => {
+                    tx.send(CommandEnvelope {
+                        id: CommandId(3),
+                        cmd: Command::UnfollowLogs(container.clone()),
+                    })
+                    .await
+                    .unwrap();
+                }
+                BackendEvent::Removed(id) if !reconnect && id == container => break,
+                BackendEvent::Removed(id) => roots.retain(|root| root != &id),
+                BackendEvent::CommandDone(CommandId(3), result) => {
+                    assert_eq!(result, Err(dockyard_core::BackendError::Disconnected));
+                    assert!(roots.is_empty(), "old inventory roots were not removed");
+                    break;
+                }
+                BackendEvent::Connection(_, state) => panic!("unexpected state {state:?}"),
+                _ => {}
+            }
         }
     }
     drop(tx);

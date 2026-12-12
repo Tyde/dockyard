@@ -76,6 +76,7 @@ impl DockerBackend {
         &self,
         sink: &EventSink,
         commands: &mut mpsc::Receiver<CommandEnvelope>,
+        state: &mut Session,
     ) -> Result<(), String> {
         let docker = self.connect().await?;
         let version = docker.version().await.map_err(reason)?;
@@ -92,7 +93,6 @@ impl DockerBackend {
             .to_string();
         let options = EventsOptionsBuilder::new().since(&since).build();
         let mut events = Box::pin(docker.events(Some(options)).ready_chunks(256));
-        let mut state = Session::default();
         state
             .refresh(&docker, sink, &self.id(), Changes::all())
             .await?;
@@ -105,6 +105,7 @@ impl DockerBackend {
         ))
         .await
         .map_err(reason)?;
+        state.connected_at = Some(tokio::time::Instant::now());
         loop {
             tokio::select! {
                 envelope = commands.recv() => {
@@ -147,14 +148,28 @@ impl Backend for DockerBackend {
         }
     }
     async fn run(&self, sink: EventSink, mut commands: mpsc::Receiver<CommandEnvelope>) {
-        if sink
-            .send(BackendEvent::Connection(self.id(), ConnState::Connecting))
-            .await
-            .is_err()
-        {
-            return;
-        }
-        if let Err(mut reason) = self.session(&sink, &mut commands).await {
+        let mut delay = Duration::from_secs(1);
+        loop {
+            if sink
+                .send(BackendEvent::Connection(self.id(), ConnState::Connecting))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let mut state = Session::default();
+            let Err(mut reason) = self.session(&sink, &mut commands, &mut state).await else {
+                return;
+            };
+            // A server that immediately closes /events should also back off.
+            if state
+                .connected_at
+                .is_some_and(|start| start.elapsed() >= Duration::from_secs(30))
+            {
+                delay = Duration::from_secs(1);
+            }
+            state.logs.clear();
+            state.stats.clear();
             if self.host().is_some_and(|host| host.starts_with("ssh://")) {
                 reason.push_str(
                     ". Check SSH access, the known host key and remote Docker permissions.",
@@ -170,7 +185,24 @@ impl Backend for DockerBackend {
             {
                 return;
             }
-            while let Some(envelope) = commands.recv().await {
+            // Store removal cascades, clearing log cursors, stats and the app's
+            // subscriptions even for containers that return with the same ID.
+            for snapshot in state.inventory.into_values().filter(|s| s.parent.is_none()) {
+                if sink.send(BackendEvent::Removed(snapshot.id)).await.is_err() {
+                    return;
+                }
+            }
+            let retry = tokio::time::sleep(delay);
+            tokio::pin!(retry);
+            delay = (delay * 2).min(Duration::from_secs(30));
+            loop {
+                let envelope = tokio::select! {
+                    _ = &mut retry, if self.host().is_some() => break,
+                    next = commands.recv() => match next {
+                        Some(envelope) => envelope,
+                        None => return,
+                    }
+                };
                 let error = match envelope.cmd {
                     Command::FollowLogs(..) | Command::UnfollowLogs(_) => {
                         BackendError::Disconnected
@@ -182,7 +214,7 @@ impl Backend for DockerBackend {
                     .await
                     .is_err()
                 {
-                    break;
+                    return;
                 }
             }
         }
@@ -269,6 +301,7 @@ impl Drop for Worker {
 
 #[derive(Default)]
 struct Session {
+    connected_at: Option<tokio::time::Instant>,
     inventory: HashMap<ResourceId, ResourceSnapshot>,
     stats: HashMap<ResourceId, Worker>,
     logs: HashMap<ResourceId, (LogOpts, Worker)>,

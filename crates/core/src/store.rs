@@ -62,6 +62,7 @@ pub struct LogBatch {
 #[derive(Default)]
 struct Inner {
     resources: HashMap<ResourceId, ResourceSnapshot>,
+    first_seen: HashMap<ResourceId, u64>,
     roots: HashMap<BackendId, BTreeSet<(ResourceKind, String, ResourceId)>>,
     kinds: HashMap<(BackendId, ResourceKind), BTreeSet<(String, ResourceId)>>,
     /// parent -> children. The parent need not exist (yet).
@@ -220,6 +221,7 @@ impl Store {
             match ev {
                 BackendEvent::Upsert(snap) => {
                     let id = snap.id.clone();
+                    g.first_seen.entry(id.clone()).or_insert(g.version);
                     let old = g.resources.remove(&id);
                     let old_parent = old.as_ref().and_then(|r| r.parent.clone());
                     if old.as_ref().is_none_or(|r| {
@@ -246,6 +248,7 @@ impl Store {
                     let mut all = g.descendants(&id);
                     all.insert(0, id);
                     for rid in all {
+                        g.first_seen.remove(&rid);
                         let existed = g.resources.remove(&rid);
                         if let Some(snap) = &existed {
                             g.unindex_resource(snap);
@@ -296,6 +299,12 @@ impl Store {
                 }
             }
         }
+    }
+
+    /// Store version when this resource appeared. Stable across updates, but
+    /// changes on removal and re-addition even if a subscriber missed both.
+    pub fn first_seen_version(&self, id: &ResourceId) -> Option<u64> {
+        self.inner.read().first_seen.get(id).copied()
     }
 
     pub fn get(&self, id: &ResourceId) -> Option<ResourceSnapshot> {

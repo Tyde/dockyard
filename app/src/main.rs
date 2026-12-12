@@ -5,7 +5,7 @@ use dockyard_core::{
     Backend, BackendId, Command, CommandEnvelope, CommandId, EventSink, FakeBackend, FakeOptions,
     LogOpts, ResourceKind, Store, StoreChange, pump,
 };
-use std::collections::HashSet;
+use std::collections::HashMap;
 use tokio::sync::{broadcast, mpsc};
 use tracing_subscriber::EnvFilter;
 
@@ -144,12 +144,15 @@ async fn follow_containers(
     commands: mpsc::Sender<CommandEnvelope>,
 ) {
     let mut changes = store.subscribe();
-    let mut following = HashSet::new();
+    let mut following = HashMap::new();
     let mut next = 0;
     let mut pending = store.by_kind(&backend, ResourceKind::Container);
     loop {
         for id in pending.drain(..) {
-            if following.insert(id.clone()) {
+            let Some(version) = store.first_seen_version(&id) else {
+                continue;
+            };
+            if following.insert(id.clone(), version) != Some(version) {
                 next += 1;
                 let opts = LogOpts {
                     tail: Some(200),
@@ -173,12 +176,14 @@ async fn follow_containers(
                 pending.push(id)
             }
             Ok(StoreChange::Removed(id)) => {
-                following.remove(&id);
+                if store.first_seen_version(&id).is_none() {
+                    following.remove(&id);
+                }
             }
             Ok(_) => {}
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 pending = store.by_kind(&backend, ResourceKind::Container);
-                following.retain(|id| store.get(id).is_some());
+                following.retain(|id, version| store.first_seen_version(id) == Some(*version));
             }
             Err(broadcast::error::RecvError::Closed) => return,
         }
@@ -191,7 +196,11 @@ mod tests {
     use dockyard_core::{BackendEvent, ResourceId};
     #[tokio::test]
     async fn follows_existing_and_new_containers_once() {
-        let store = Store::new(Default::default());
+        // Force lag recovery when removal and re-addition happen in one batch.
+        let store = Store::new(dockyard_core::StoreConfig {
+            change_buffer: 1,
+            ..Default::default()
+        });
         let backend = FakeBackend::mockup(Default::default()).remove(0);
         let mut containers = backend
             .data()
@@ -213,8 +222,10 @@ mod tests {
             upsert(first);
             upsert(second);
             check(rx.recv().await.unwrap(), &second.id);
-            store.apply(BackendEvent::Removed(first.id.clone()));
-            upsert(first);
+            store.apply_batch([
+                BackendEvent::Removed(first.id.clone()),
+                BackendEvent::Upsert(first.clone()),
+            ]);
             check(rx.recv().await.unwrap(), &first.id);
         })
         .await

@@ -419,25 +419,32 @@ impl Shell {
             upper = upper.push(editor.view().map(Message::Editor));
         }
         upper = match &state {
-            Some(ConnState::Disconnected { reason }) => upper.push(
-                container(
-                    column![
-                        text("Docker disconnected")
-                            .size(T.fonts.ui_size + U)
-                            .color(color(T.text.error)),
-                        text(reason.clone())
-                            .size(T.fonts.ui_size)
-                            .color(color(T.text.secondary)),
-                        text("Check the Docker engine and DOCKER_HOST, then reopen Dockyard.")
-                            .size(T.fonts.ui_size)
-                            .color(color(T.text.muted)),
-                    ]
-                    .spacing(U * 3.)
-                    .max_width(T.sizes.tree_width * 1.5),
+            Some(ConnState::Disconnected { reason }) => {
+                let guidance = if self.backend.0 == "docker:unavailable" {
+                    "Check the Docker context or DOCKER_HOST, then relaunch Dockyard."
+                } else {
+                    "Retrying automatically. Dockyard will reconnect when this endpoint is available."
+                };
+                upper.push(
+                    container(
+                        column![
+                            text("Docker disconnected")
+                                .size(T.fonts.ui_size + U)
+                                .color(color(T.text.error)),
+                            text(reason.clone())
+                                .size(T.fonts.ui_size)
+                                .color(color(T.text.secondary)),
+                            text(guidance)
+                                .size(T.fonts.ui_size)
+                                .color(color(T.text.muted)),
+                        ]
+                        .spacing(U * 3.)
+                        .max_width(T.sizes.tree_width * 1.5),
+                    )
+                    .padding(U * 4.)
+                    .center(Fill),
                 )
-                .padding(U * 4.)
-                .center(Fill),
-            ),
+            }
             _ => upper.push(inspector::view(&self.store, self.selected.as_ref())),
         };
         let mut workspace = column![upper].spacing(U / 4.).width(Fill);

@@ -45,7 +45,10 @@ kinds only; exec terminals. Nobody edits another workstream's crate, only the co
       Tested with a stand-in CLI. Live lifecycle operations have not been exercised.
 - [x] Direct SSH Docker connections on Unix with `--host`, `DOCKER_HOST` or Docker context,
       strict host-key checking and a local SSH transport replay
-- [ ] Verify direct SSH with a live Docker host. The last attempt to reach rocky timed out.
+- [x] Verify direct SSH against Docker Engine 29.9.2 on rocky with the read-only integration suite.
+- [x] Automatically reconnect to the same Docker endpoint after startup or event stream failure.
+      Clear stale resources, reload inventory and resume stats and log tails. Exercise connection
+      loss and recovery with a local Engine API replay.
 
 ## Phase 3: features that cross workstreams
 Inline status, diagnostics with quick fixes, live-vs-file diff, jump to definition. Each is a
