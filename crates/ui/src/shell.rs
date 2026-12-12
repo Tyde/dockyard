@@ -15,16 +15,49 @@ pub fn run(store: Store, backend: BackendId) -> iced::Result {
 }
 
 pub fn run_demo(store: Store, backend: BackendId) -> iced::Result {
-    open(store, backend, Some(vec![]))
+    run_demo_with(store, backend, vec![])
 }
 
 pub fn run_demo_with(store: Store, backend: BackendId, providers: Providers) -> iced::Result {
-    open(store, backend, Some(providers))
+    open(store, backend, Some(Workspace::Examples(providers)))
 }
 
-fn open(store: Store, backend: BackendId, demo: Option<Providers>) -> iced::Result {
+#[derive(Clone)]
+enum Workspace {
+    Examples(Providers),
+    Compose {
+        name: String,
+        source: Arc<str>,
+        providers: Providers,
+        fake: bool,
+    },
+}
+
+/// Open a single in-memory file alongside either backend. Only embedded examples
+/// are automatically shared with an external language server.
+pub fn run_compose(
+    store: Store,
+    backend: BackendId,
+    name: String,
+    source: String,
+    providers: Providers,
+    fake: bool,
+) -> iced::Result {
+    open(
+        store,
+        backend,
+        Some(Workspace::Compose {
+            name,
+            source: source.into(),
+            providers,
+            fake,
+        }),
+    )
+}
+
+fn open(store: Store, backend: BackendId, workspace: Option<Workspace>) -> iced::Result {
     iced::application(
-        move || Shell::boot(store.clone(), backend.clone(), demo.clone()),
+        move || Shell::boot(store.clone(), backend.clone(), workspace.clone()),
         Shell::update,
         Shell::view,
     )
@@ -56,6 +89,7 @@ struct Shell {
     store: Store,
     backend: BackendId,
     editor: Option<editor::Editor>,
+    fake: bool,
     tree: tree::Tree,
     logs: logs::Logs,
     selected: Option<ResourceId>,
@@ -75,10 +109,14 @@ enum Message {
 }
 
 impl Shell {
-    fn boot(store: Store, backend: BackendId, demo: Option<Providers>) -> (Self, Task<Message>) {
+    fn boot(
+        store: Store,
+        backend: BackendId,
+        workspace: Option<Workspace>,
+    ) -> (Self, Task<Message>) {
         let rx = store.subscribe();
         // Wake on changes and coalesce bursts to one view update per frame.
-        let demo_enabled = demo.is_some();
+        let editor_enabled = workspace.is_some();
         let changes = iced::futures::stream::unfold(rx, move |mut rx| async move {
             let first = rx.recv().await;
             if matches!(first, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
@@ -90,7 +128,7 @@ impl Shell {
             let mut change = first.ok();
             loop {
                 match change {
-                    Some(StoreChange::Stats(_)) if demo_enabled => {
+                    Some(StoreChange::Stats(_)) if editor_enabled => {
                         resources = true;
                         break;
                     }
@@ -112,15 +150,30 @@ impl Shell {
             }
             Some((Message::Refresh { resources, logs }, rx))
         });
-        let mut editor = demo.map(editor::Editor::examples);
-        let yaml = editor
-            .as_mut()
-            .map_or_else(Task::none, editor::Editor::start_yaml);
+        let (editor, yaml, fake) = match workspace {
+            Some(Workspace::Examples(providers)) => {
+                let mut editor = editor::Editor::examples(providers);
+                let yaml = editor.start_yaml();
+                (Some(editor), yaml, true)
+            }
+            Some(Workspace::Compose {
+                name,
+                source,
+                providers,
+                fake,
+            }) => (
+                Some(editor::Editor::compose(&name, &source, providers)),
+                Task::none(),
+                fake,
+            ),
+            None => (None, Task::none(), false),
+        };
         (
             Self {
                 store,
                 backend,
                 editor,
+                fake,
                 tree: Default::default(),
                 logs: Default::default(),
                 selected: None,
@@ -240,8 +293,10 @@ impl Shell {
             text("/").color(color(T.text.muted)).size(T.fonts.ui_size),
             text(format!("Docker · {target}")).size(T.fonts.ui_size),
             Space::new().width(Fill),
-            text(if self.editor.is_some() {
+            text(if self.fake {
                 "Demo · edits in memory only"
+            } else if self.editor.is_some() {
+                "Docker read only · edits in memory only"
             } else {
                 "Read only"
             })
@@ -487,7 +542,11 @@ mod tests {
         for snapshot in &backend.data().resources {
             store.apply(BackendEvent::Upsert(snapshot.clone()));
         }
-        let (mut shell, _) = Shell::boot(store.clone(), backend.id(), Some(vec![]));
+        let (mut shell, _) = Shell::boot(
+            store.clone(),
+            backend.id(),
+            Some(Workspace::Examples(vec![])),
+        );
         let refresh = Message::Refresh {
             resources: true,
             logs: true,

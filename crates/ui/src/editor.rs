@@ -88,7 +88,7 @@ fn format_token(token: &Token, _: &iced::Theme) -> Format<Font> {
 }
 
 struct Tab {
-    name: &'static str,
+    name: String,
     content: text_editor::Content,
     history: History<text_editor::Cursor>,
     syntax: Syntax,
@@ -102,12 +102,12 @@ struct Tab {
 }
 
 impl Tab {
-    fn new((name, language, source): (&'static str, Language, &str)) -> Self {
+    fn new((name, language, source): (&str, Language, &str)) -> Self {
         let content = text_editor::Content::with_text(source);
         let source = content.text();
         let mut syntax = Syntax::new(language);
         Self {
-            name,
+            name: name.into(),
             content,
             history: History::new(&source),
             spans: Highlights(Arc::new(syntax.highlight(&source))),
@@ -199,7 +199,7 @@ impl Tab {
 }
 
 pub struct Editor {
-    tabs: [Tab; EXAMPLES.len()],
+    tabs: Vec<Tab>,
     active: usize,
     providers: Vec<Arc<dyn Provider>>,
     yaml: yaml::Yaml,
@@ -262,7 +262,16 @@ fn binding(
 impl Editor {
     pub fn examples(providers: Vec<Arc<dyn Provider>>) -> Self {
         Self {
-            tabs: EXAMPLES.map(Tab::new),
+            tabs: EXAMPLES.map(Tab::new).into(),
+            active: 0,
+            providers,
+            yaml: Default::default(),
+        }
+    }
+
+    pub fn compose(name: &str, source: &str, providers: Vec<Arc<dyn Provider>>) -> Self {
+        Self {
+            tabs: vec![Tab::new((name, Language::Yaml, source))],
             active: 0,
             providers,
             yaml: Default::default(),
@@ -421,7 +430,7 @@ impl Editor {
         let tab = &self.tabs[self.active];
         let diagnostics = &tab.decorations.diagnostics;
         tabs = tabs.push(Space::new().width(Fill));
-        let yaml = self.active == 0;
+        let yaml = self.active == 0 && self.yaml.started();
         let completing = yaml && self.yaml.active();
         if yaml {
             tabs = tabs.push(self.yaml.control());
@@ -501,7 +510,7 @@ impl Editor {
         let pos = tab.content.cursor().position;
         let path = tab.syntax.breadcrumb(&tab.source, pos.line, pos.column);
         let path = if path.is_empty() {
-            tab.name.into()
+            tab.name.clone()
         } else {
             path.join("  ›  ")
         };
@@ -579,6 +588,36 @@ impl Editor {
 mod tests {
     use super::*;
     use text_editor::{Action, Edit};
+
+    #[test]
+    fn local_file_tracks_only_the_selected_project_and_loses_removed_links() {
+        use dockyard_core::{Backend, BackendEvent, FakeBackend};
+        let fake = FakeBackend::mockup(Default::default()).remove(0);
+        let store = Store::new(Default::default());
+        let backend = fake.id();
+        let source = "name: different\nservices:\n  api: {}\n  absent: {}\n";
+        let services = dockyard_compose::Services::new(Some("dev-stack".into()), None);
+        let mut editor = Editor::compose("local.yaml", source, vec![Arc::new(services)]);
+        editor.refresh(&store, &backend);
+        assert!(editor.tabs[0].decorations.gutters.is_empty());
+        for resource in &fake.data().resources {
+            store.apply(BackendEvent::Upsert(resource.clone()));
+        }
+        editor.refresh(&store, &backend);
+        assert_eq!(editor.tabs.len(), 1);
+        assert_eq!(editor.tabs[0].name, "local.yaml");
+        assert!(!editor.yaml.started());
+        let decorations = &editor.tabs[0].decorations;
+        assert_eq!(decorations.gutters.len(), 2);
+        assert_eq!(decorations.inlays.len(), 1);
+        let api = &decorations.gutters[1];
+        assert_eq!(api.line, 2);
+        assert_eq!(store.get(&api.target).unwrap().name, "api");
+        store.apply(BackendEvent::Removed(api.target.clone()));
+        editor.refresh(&store, &backend);
+        assert_eq!(editor.tabs[0].decorations.gutters.len(), 1);
+        assert!(editor.tabs[0].decorations.inlays.is_empty());
+    }
 
     #[test]
     fn demo_warning_tracks_edits_fixes_and_undo() {

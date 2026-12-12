@@ -1,4 +1,5 @@
 //! Own the backend runtime for the lifetime of the native window.
+mod options;
 use anyhow::{Context, Result};
 use dockyard_core::{
     Backend, BackendId, Command, CommandEnvelope, CommandId, EventSink, FakeBackend, FakeOptions,
@@ -14,23 +15,44 @@ fn main() -> Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
         )
         .init();
-    if std::env::args().any(|a| a == "--fake") {
+    let options = options::parse(std::env::args_os().skip(1))?;
+    if options.fake {
         let backend = FakeBackend::mockup(FakeOptions::default())
             .into_iter()
             .find(|b| b.id().0.starts_with("docker:"))
             .context("missing Docker fixture")?;
-        run(backend, Mode::Demo)
+        run(backend, options)
     } else {
-        run(dockyard_docker::DockerBackend::default(), Mode::Live)
+        run(dockyard_docker::DockerBackend::default(), options)
     }
 }
 
-enum Mode {
-    Demo,
-    Live,
-}
-
-fn run(backend: impl Backend + 'static, mode: Mode) -> Result<()> {
+fn run(backend: impl Backend + 'static, options: options::Options) -> Result<()> {
+    let file = options
+        .compose
+        .map(|path| -> Result<_> {
+            let source = std::fs::read_to_string(&path)
+                .with_context(|| format!("opening Compose file {}", path.display()))?;
+            let name = path
+                .file_name()
+                .context("missing file name")?
+                .to_string_lossy()
+                .into_owned();
+            let directory = path
+                .canonicalize()
+                .with_context(|| format!("resolving {}", path.display()))?;
+            let fallback = directory
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .map(str::to_owned);
+            Ok((
+                name,
+                source,
+                dockyard_compose::Services::new(options.project_name, fallback),
+            ))
+        })
+        .transpose()?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -39,7 +61,7 @@ fn run(backend: impl Backend + 'static, mode: Mode) -> Result<()> {
     let (commands, crx) = mpsc::channel(64);
     let id = backend.id();
     // Fixture logs are already supplied by FakeBackend.
-    if matches!(mode, Mode::Live) {
+    if !options.fake {
         rt.spawn(follow_containers(
             store.clone(),
             id.clone(),
@@ -48,9 +70,17 @@ fn run(backend: impl Backend + 'static, mode: Mode) -> Result<()> {
     }
     rt.spawn(pump(store.clone(), rx));
     rt.spawn(async move { backend.run(sink, crx).await });
-    match mode {
-        Mode::Live => dockyard_ui::run(store, id),
-        Mode::Demo => dockyard_ui::run_demo_with(
+    match file {
+        Some((name, source, services)) => dockyard_ui::run_compose(
+            store,
+            id,
+            name,
+            source,
+            vec![std::sync::Arc::new(services)],
+            options.fake,
+        ),
+        None if !options.fake => dockyard_ui::run(store, id),
+        None => dockyard_ui::run_demo_with(
             store,
             id,
             vec![std::sync::Arc::new(dockyard_compose::DemoServices)],

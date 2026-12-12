@@ -135,6 +135,21 @@ UTF-8 byte ranges. Providers run synchronously on edits and store refreshes, so 
 and free of blocking I/O. The demo binds the example to the fixture project `dev-stack`.
 Gutter arrows select resources, and fixes use the tab’s undo history. Neither sends commands.
 
+### Local Compose files
+
+`cargo run -p app -- --compose path/to/compose.yaml` reads one UTF-8 file at startup.
+Add `--fake` to use the fixture inventory. Only the embedded demo starts a language server.
+Editing a local file affects the in-memory tab until the window closes. Dockyard neither
+writes the file nor runs Compose commands.
+
+`dockyard_compose::Services` matches `--project-name` first, then a literal top-level
+`name`, then the exact parent directory name when the key is absent. Use the override for
+projects named through environment variables, interpolation or other Compose settings.
+This is a source navigation feature. It does not evaluate includes, merge files or resolve
+environment variables. Docker already groups resources by project and service labels.
+The provider uses that hierarchy on each refresh, omits ambiguous service links and
+removes links when the corresponding resources disappear.
+
 ### Optional YAML language server
 
 The demo opens the Compose buffer over stdio with `yaml-language-server --stdio`. The client

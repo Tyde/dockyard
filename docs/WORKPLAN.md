@@ -34,6 +34,9 @@ kinds only; exec terminals. Nobody edits another workstream's crate, only the co
       on the FakeBackend Compose example with read-only service selection and an in-memory fix
 - [x] Optional external YAML language server for validation and completion in the Compose
       example. Verified against an installed server and with an in-memory protocol peer.
+- [x] Open a local Compose file in memory on FakeBackend or live Docker. Match project and
+      service keys to the label-derived tree for status, inspector navigation and log filtering.
+- [ ] Compose CLI runner and routing for lifecycle commands (decision still open)
 
 ## Phase 3: features that cross workstreams
 Inline status, diagnostics with quick fixes, live-vs-file diff, jump to definition. Each is a

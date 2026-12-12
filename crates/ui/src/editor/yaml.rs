@@ -33,6 +33,10 @@ enum Status {
 }
 
 impl Yaml {
+    pub fn started(&self) -> bool {
+        self.client.is_some() || self.status != Status::Starting
+    }
+
     pub fn start(&mut self, source: String) -> Task<Message> {
         let (client, rx, worker) = Client::start(source);
         self.client = Some(client);

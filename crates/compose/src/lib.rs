@@ -1,24 +1,40 @@
-//! Compose aware decorations for the embedded editor demo.
-
+//! Link Compose source positions to label-derived Docker resources.
+mod model;
 use dockyard_core::{Health, ResourceId, ResourceKind, Store};
 use dockyard_editor::{Decorations, Diagnostic, Document, Gutter, Inlay, Provider, QuickFix};
+use model::Project;
 
-/// Adds live resource state to the `dev-stack` example Compose document.
+/// Embedded examples only bind to the project named in the document.
 pub struct DemoServices;
 
 impl Provider for DemoServices {
     fn provide(&self, doc: &Document<'_>, output: &mut Decorations) {
-        // An edited project name must never keep pointing at the old stack.
-        let Some(name) = doc
-            .mappings
-            .iter()
-            .find(|m| m.path.as_slice() == ["name"])
-            .and_then(|m| m.value.clone())
-            .and_then(|range| doc.source.get(range))
-        else {
+        Services::default().provide(doc, output);
+    }
+}
+
+#[derive(Default)]
+pub struct Services {
+    project_override: Option<String>,
+    directory: Option<String>,
+}
+
+impl Services {
+    pub fn new(project_override: Option<String>, directory: Option<String>) -> Self {
+        Self {
+            project_override,
+            directory,
+        }
+    }
+}
+
+impl Provider for Services {
+    fn provide(&self, doc: &Document<'_>, output: &mut Decorations) {
+        let model = Project::parse(doc, self.directory.as_deref());
+        let project_name = self.project_override.as_deref().or(model.name.as_deref());
+        let Some(project_name) = project_name else {
             return;
         };
-        let project_name = name.trim_matches(['\'', '"']);
         let project = doc
             .store
             .by_kind(doc.backend, ResourceKind::ComposeProject)
@@ -30,53 +46,50 @@ impl Provider for DemoServices {
             });
         let Some(project) = project else { return };
 
-        if let Some(mapping) = doc
-            .mappings
-            .iter()
-            .find(|mapping| mapping.path.as_slice() == ["services"])
-        {
+        if let Some(line) = model.services_line {
             output.gutters.push(Gutter {
-                line: mapping.line,
+                line,
                 target: project.clone(),
             });
         }
-
-        for service_id in doc.store.children(&project) {
-            if service_id.kind != ResourceKind::ComposeService {
+        let services: std::collections::HashMap<_, _> = doc
+            .store
+            .children(&project)
+            .into_iter()
+            .filter(|id| id.kind == ResourceKind::ComposeService)
+            .filter_map(|id| {
+                doc.store
+                    .get(&id)
+                    .map(|service| (service.name.clone(), (id, service.health.clone())))
+            })
+            .collect();
+        // The gutter supports one navigation target per line. Flow-style
+        // mappings can put several services on a single line.
+        let mut lines = std::collections::HashSet::new();
+        let mut ambiguous = std::collections::HashSet::new();
+        for entry in &model.services {
+            if !lines.insert(entry.line) || Some(entry.line) == model.services_line {
+                ambiguous.insert(entry.line);
+            }
+        }
+        for entry in model.services {
+            if ambiguous.contains(&entry.line) {
                 continue;
             }
-            let Some(service) = doc.store.get(&service_id) else {
-                continue;
-            };
-            let name = service.name.as_str();
-            let path = ["services", name];
-            let Some(mapping) = doc
-                .mappings
-                .iter()
-                .find(|mapping| mapping.path.iter().map(String::as_str).eq(path))
-            else {
+            let name = entry.name;
+            let Some((service_id, health)) = services.get(&name) else {
                 continue;
             };
             output.gutters.push(Gutter {
-                line: mapping.line,
+                line: entry.line,
                 target: service_id.clone(),
             });
             output.inlays.push(Inlay {
-                line: mapping.line,
-                text: service_label(doc.store, &service_id, &service.health),
-                health: service.health.class(),
+                line: entry.line,
+                text: service_label(doc.store, service_id, health),
+                health: health.class(),
             });
-
-            let limit_mapping = doc.mappings.iter().find(|candidate| {
-                candidate.path.len() == 3
-                    && candidate.path[0] == "services"
-                    && candidate.path[1] == name
-                    && candidate.path[2] == "mem_limit"
-            });
-            let Some(limit_mapping) = limit_mapping else {
-                continue;
-            };
-            let Some(value_range) = limit_mapping.value.clone() else {
+            let Some(value_range) = entry.memory_limit else {
                 continue;
             };
             let Some(value) = doc.source.get(value_range.clone()) else {
@@ -84,7 +97,7 @@ impl Provider for DemoServices {
             };
             let peak = doc
                 .store
-                .children(&service_id)
+                .children(service_id)
                 .into_iter()
                 .filter_map(|child| doc.store.stats_peak_mem(&child))
                 .max();
