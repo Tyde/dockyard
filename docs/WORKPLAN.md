@@ -22,7 +22,7 @@ Proves the threading model, the store and the framework under real load.
 - [x] Read-only Docker backend, event stream, stats, log commands and tests
 - [x] Default Docker wiring and disconnected window (`--fake` selects the fixture)
 
-Phase 1 implementation is complete. The local API replay passed. Verification against a live Docker daemon remains pending because the daemon was unreachable.
+Phase 1 implementation is complete. The local API replay passed. The live integration test also passed against Docker Engine 29.9.2 through a temporary SSH-forwarded Unix socket.
 
 ## Phase 2: workstreams in parallel
 Compose on top of Docker + editor hooks; Kubernetes plugs into existing tree/inspector with new

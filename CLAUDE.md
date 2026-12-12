@@ -11,7 +11,7 @@ workflow of a JetBrains IDE (New UI, dark theme). Working name: **Dockyard**.
 - `design/mockup.html`: the reference screen (open it in a browser). Match it.
 
 ## Current phase
-**Phase 1: Docker read-only, end to end** (`docker` → store → tree → inspector → logs). Implementation complete, including default Docker wiring (step 4). The API replay passed. Live verification is pending because the Docker daemon was unreachable.
+**Phase 1: Docker read-only, end to end** (`docker` → store → tree → inspector → logs). Implementation complete, including default Docker wiring (step 4). The local API replay passed. The live integration test also passed against Docker Engine 29.9.2 through a temporary SSH-forwarded Unix socket.
 Update this line when the phase changes.
 
 ## Ground rules
