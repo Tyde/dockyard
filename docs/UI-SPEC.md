@@ -17,9 +17,14 @@ The sections below this summary describe the target design. Use the Phase 2 chec
 - A running or healthy container can show its first published host port. Clean exits have
   a neutral ring, failures a red ring and warnings amber text. Status counts cycle through
   matching containers and open their logs. All logs returns to the combined stream.
-- On SSH, select a stack or one of its descendants to request read-only YAML. Reload YAML
-  fetches it again. An explicit local `--compose` file replaces the preview. Narrow windows
-  have a toolbar switch between the editor and inspector.
+- On SSH, select a stack or one of its descendants to request read-only YAML in a preview
+  tab. Selecting images, standalone containers or hosts leaves the tabs alone. The next stack
+  replaces the preview tab unless it was kept open (double-click the tab or Keep open). At most
+  10 tabs stay open, the least recently used kept one is closed first. Selecting an open stack
+  only activates its tab, and Reload YAML is the only way to fetch again. When a stack
+  disappears, the host disconnects or the stack changes, the tab stays with a warning line.
+  An explicit local `--compose` file replaces the preview. Narrow windows have a toolbar
+  switch between the editor and inspector.
 - Gutter arrows navigate. Compose Up and Down are separate confirmed controls for the demo
   and eligible local files. Edits and quick fixes stay in memory. Only the embedded demo
   Compose tab can use the optional YAML language server.

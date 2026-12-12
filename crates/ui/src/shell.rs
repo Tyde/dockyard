@@ -201,7 +201,7 @@ enum Message {
         stats: bool,
     },
     Editor(editor::Message),
-    Remote(dockyard_core::CommandId, editor::Message),
+    Remote(remote::Message),
     /// Show the editor diagnostic whose message starts with this prefix.
     ShowFix(String),
     Compose(compose::Message),
@@ -505,9 +505,6 @@ impl Shell {
                         .is_some_and(|id| self.store.get(id).is_none())
                     {
                         self.selected = None;
-                        if let Some(remote) = &mut self.remote {
-                            remote.clear(&self.store);
-                        }
                         self.logs.select(&self.store, None);
                     }
                     if self.selected.is_none() {
@@ -522,13 +519,13 @@ impl Shell {
                     self.logs.refresh(&self.store, &self.backend)
                 }
             }
-            Message::Remote(request, msg) => {
+            Message::Remote(msg) => {
                 if let Some(remote) = &mut self.remote {
-                    let (target, task) = remote.update(request, msg, &self.store);
+                    let (target, task) = remote.update(msg, &self.store);
                     if let Some(id) = target {
                         return self.update(Message::Editor(editor::Message::Inspect(id)));
                     }
-                    return task.map(move |msg| Message::Remote(request, msg));
+                    return task.map(Message::Remote);
                 }
             }
             Message::Editor(editor::Message::Inspect(id)) => {
@@ -694,7 +691,7 @@ impl Shell {
                 .as_ref()
                 .filter(|remote| remote.visible())
                 .map(|remote| button(text("Reload YAML").size(T.fonts.ui_size))
-                    .on_press_maybe(remote.can_reload().then_some(Message::Reload))
+                    .on_press_maybe(remote.can_reload(&self.store).then_some(Message::Reload))
                     .style(tool_style(false))),
             compact.then(|| button(
                 text(if show_inspector {
@@ -754,9 +751,12 @@ impl Shell {
             upper = upper.push(editor.view().map(Message::Editor));
         }
         if show_editor
-            && let Some((request, preview)) = self.remote.as_ref().and_then(remote::Preview::view)
+            && let Some(preview) = self
+                .remote
+                .as_ref()
+                .and_then(|remote| remote.view(&self.store))
         {
-            upper = upper.push(preview.map(move |msg| Message::Remote(request, msg)));
+            upper = upper.push(preview.map(Message::Remote));
         }
         upper = match &state {
             Some(ConnState::Disconnected { reason }) => {

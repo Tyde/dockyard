@@ -1,4 +1,5 @@
-//! An SSH stack preview is separate from the editable local Compose workspace.
+//! SSH stack previews are separate from the editable local Compose workspace.
+//! They behave like preview tabs: one replaceable tab, any number of pinned ones.
 use crate::{T, color, editor, shell::DockerActions};
 use dockyard_core::{
     Command, CommandEnvelope, CommandId, ConnState, ResourceId, ResourceKind, Store,
@@ -6,22 +7,44 @@ use dockyard_core::{
 use dockyard_editor::Provider;
 use iced::{
     Element, Fill, Length, Task,
-    widget::{column, container, scrollable, text},
+    widget::{Space, button, column, container, mouse_area, row, scrollable, text, tooltip},
 };
 use std::sync::Arc;
 
 pub(crate) type ProviderFor = fn(String) -> Arc<dyn Provider>;
 
+const MAX_TABS: usize = 10;
+const GONE: &str = "This stack is no longer running on the host. Showing the last loaded files.";
+const OFFLINE: &str = "Disconnected. Showing the last loaded files.";
+const CHANGED: &str = "The stack changed. Choose Reload YAML to refresh.";
+const U: f32 = T.sizes.unit;
+
+#[derive(Clone, Debug)]
+pub(crate) enum Message {
+    Editor(CommandId, editor::Message),
+    Activate(usize),
+    Close(usize),
+    Pin(usize),
+}
+
 pub(crate) struct Preview {
     docker: DockerActions,
     provider: ProviderFor,
-    current: Option<Project>,
+    tabs: Vec<Project>,
+    active: Option<usize>,
+    clock: u64,
 }
 struct Project {
     id: ResourceId,
     version: u64,
     request: CommandId,
     pending: bool,
+    /// The request never left the process, so selecting the tab asks again.
+    unsent: bool,
+    pinned: bool,
+    stale: Option<String>,
+    /// Recency for evicting pinned tabs.
+    activated: u64,
     errors: Vec<String>,
     editor: Option<editor::Editor>,
 }
@@ -38,185 +61,377 @@ fn project(store: &Store, selected: &ResourceId) -> Option<ResourceId> {
     None
 }
 
+fn connected(store: &Store, id: &ResourceId) -> bool {
+    matches!(
+        store.connection(&id.backend),
+        Some(ConnState::Connected { .. })
+    )
+}
+
 impl Preview {
     pub fn new(docker: DockerActions, provider: ProviderFor) -> Self {
         Self {
             docker,
             provider,
-            current: None,
+            tabs: vec![],
+            active: None,
+            clock: 0,
         }
     }
     pub fn visible(&self) -> bool {
-        self.current.is_some()
+        self.active.is_some()
     }
-    pub fn can_reload(&self) -> bool {
-        self.current.as_ref().is_some_and(|p| !p.pending)
+    fn current(&self) -> Option<&Project> {
+        self.tabs.get(self.active?)
+    }
+    pub fn can_reload(&self, store: &Store) -> bool {
+        self.current().is_some_and(|p| {
+            !p.pending && connected(store, &p.id) && store.first_seen_version(&p.id).is_some()
+        })
     }
 
     pub fn reload(&mut self, store: &Store) {
-        if self.can_reload()
-            && let Some(id) = self.current.as_ref().map(|p| p.id.clone())
+        if self.can_reload(store)
+            && let Some(index) = self.active
         {
-            self.select(store, &id);
+            self.fetch(store, index);
         }
     }
 
-    pub fn clear(&mut self, store: &Store) {
-        if let Some(old) = self.current.take() {
-            store.take_compose(old.request);
+    /// Releases every inbox and closes all tabs. The shell no longer needs it.
+    fn activate(&mut self, index: usize) {
+        if let Some(p) = self.tabs.get_mut(index) {
+            self.clock += 1;
+            p.activated = self.clock;
+            self.active = Some(index);
+        }
+    }
+
+    fn close(&mut self, store: &Store, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        store.take_compose(self.tabs.remove(index).request);
+        match self.active {
+            Some(a) if a == index => {
+                self.active = None;
+                if index < self.tabs.len() {
+                    self.activate(index);
+                } else if index > 0 {
+                    self.activate(index - 1);
+                }
+            }
+            Some(a) if a > index => self.active = Some(a - 1),
+            _ => {}
+        }
+    }
+
+    /// Sends a fresh ReadCompose for one tab. The store keeps a single inbox, so any other
+    /// tab still waiting loses its answer and must be reloaded by the user.
+    fn fetch(&mut self, store: &Store, index: usize) {
+        for (i, other) in self.tabs.iter_mut().enumerate() {
+            if i != index && other.pending {
+                other.pending = false;
+                other.errors.push("Interrupted by another request.".into());
+            }
+        }
+        let p = &mut self.tabs[index];
+        store.take_compose(p.request);
+        let Some(version) = store.first_seen_version(&p.id) else {
+            return;
+        };
+        p.version = version;
+        p.stale = None;
+        p.errors.clear();
+        p.request = crate::next_command_id();
+        store.watch_compose(p.request);
+        p.unsent = false;
+        p.pending = true;
+        if let Err(e) = self.docker.commands.try_send(CommandEnvelope {
+            id: p.request,
+            cmd: Command::ReadCompose(p.id.clone()),
+        }) {
+            store.take_compose(p.request);
+            p.pending = false;
+            p.unsent = true;
+            p.errors
+                .push(format!("Could not request Compose files · {e}"));
         }
     }
 
     pub fn select(&mut self, store: &Store, selected: &ResourceId) {
         let Some(id) = project(store, selected) else {
-            self.clear(store);
             return;
         };
-        if selected != &id
-            && self
-                .current
-                .as_ref()
-                .is_some_and(|p| p.id == id && store.first_seen_version(&id) == Some(p.version))
-        {
+        if let Some(index) = self.tabs.iter().position(|p| p.id == id) {
+            self.activate(index);
+            let p = &self.tabs[index];
+            if p.unsent && p.editor.is_none() && !p.pending && connected(store, &id) {
+                self.fetch(store, index);
+            }
             return;
         }
-        self.clear(store);
-        let Some(version) = store.first_seen_version(&id) else {
-            return;
-        };
-        if !matches!(
-            store.connection(&id.backend),
-            Some(ConnState::Connected { .. })
-        ) {
+        if store.first_seen_version(&id).is_none() || !connected(store, &id) {
             return;
         }
-        let request = crate::next_command_id();
-        store.watch_compose(request);
-        let mut errors = vec![];
-        if let Err(e) = self.docker.commands.try_send(CommandEnvelope {
-            id: request,
-            cmd: Command::ReadCompose(id.clone()),
-        }) {
-            store.take_compose(request);
-            errors.push(format!("Could not request Compose files · {e}"));
-        }
-        self.current = Some(Project {
+        let tab = Project {
             id,
-            version,
-            request,
-            pending: errors.is_empty(),
-            errors,
+            version: 0,
+            request: crate::next_command_id(),
+            pending: false,
+            unsent: false,
+            pinned: false,
+            stale: None,
+            activated: 0,
+            errors: vec![],
             editor: None,
-        });
+        };
+        let index = if let Some(i) = self.tabs.iter().position(|p| !p.pinned) {
+            store.take_compose(self.tabs[i].request);
+            self.tabs[i] = tab;
+            i
+        } else {
+            let i = self.active.map_or(self.tabs.len(), |a| a + 1);
+            self.tabs.insert(i, tab);
+            i
+        };
+        self.activate(index);
+        self.fetch(store, index);
+        while self.tabs.len() > MAX_TABS {
+            let active = self.active;
+            let Some(oldest) = (0..self.tabs.len())
+                .filter(|i| Some(*i) != active)
+                .min_by_key(|i| self.tabs[*i].activated)
+            else {
+                break;
+            };
+            self.close(store, oldest);
+        }
     }
 
     pub fn refresh(&mut self, store: &Store, resources: bool) {
-        let Some(p) = &mut self.current else { return };
-        if store.first_seen_version(&p.id) != Some(p.version)
-            || !matches!(
-                store.connection(&p.id.backend),
-                Some(ConnState::Connected { .. })
-            )
-        {
-            self.clear(store);
-            return;
-        }
-        if p.pending
-            && let Some(result) = store.command_result(p.request)
-        {
-            p.pending = false;
-            let files = store.take_compose(p.request);
-            if let Err(error) = result {
-                p.errors.push(error.to_string());
-                return;
-            }
-            let mut sources = vec![];
-            for file in files {
-                match file.source {
-                    Ok(source) => sources.push((file.path, source)),
-                    Err(error) => p.errors.push(format!("{} · {error}", file.path)),
+        for p in &mut self.tabs {
+            let present = store.first_seen_version(&p.id);
+            let online = connected(store, &p.id);
+            if present.is_none() || !online {
+                p.stale = Some(if present.is_none() { GONE } else { OFFLINE }.into());
+                if p.pending {
+                    p.pending = false;
+                    p.errors.push("The files could not be loaded.".into());
+                    store.take_compose(p.request);
                 }
+                continue;
             }
-            if !sources.is_empty() {
-                let mut editor =
-                    editor::Editor::remote(sources, vec![(self.provider)(p.id.key.clone())]);
+            if present != Some(p.version) || p.stale.as_deref().is_some_and(|s| s != CHANGED) {
+                p.stale = Some(CHANGED.into());
+            }
+            if p.pending
+                && let Some(result) = store.command_result(p.request)
+            {
+                p.pending = false;
+                let files = store.take_compose(p.request);
+                if let Err(error) = result {
+                    p.errors.push(error.to_string());
+                    continue;
+                }
+                let mut sources = vec![];
+                for file in files {
+                    match file.source {
+                        Ok(source) => sources.push((file.path, source)),
+                        Err(error) => p.errors.push(format!("{} · {error}", file.path)),
+                    }
+                }
+                if !sources.is_empty() {
+                    let mut editor =
+                        editor::Editor::remote(sources, vec![(self.provider)(p.id.key.clone())]);
+                    editor.refresh(store, &p.id.backend);
+                    p.editor = Some(editor);
+                } else if p.errors.is_empty() {
+                    p.errors.push("No Compose files returned".into());
+                }
+            } else if resources && let Some(editor) = &mut p.editor {
                 editor.refresh(store, &p.id.backend);
-                p.editor = Some(editor);
-            } else if p.errors.is_empty() {
-                p.errors.push("No Compose files returned".into());
             }
-        } else if resources && let Some(editor) = &mut p.editor {
-            editor.refresh(store, &p.id.backend);
         }
     }
 
-    pub fn update(
-        &mut self,
-        id: CommandId,
-        msg: editor::Message,
-        store: &Store,
-    ) -> (Option<ResourceId>, Task<editor::Message>) {
-        if let Some(p) = &mut self.current
-            && p.request == id
-            && let Some(editor) = &mut p.editor
-        {
-            if let editor::Message::Inspect(target) = msg {
-                return (Some(target), Task::none());
+    pub fn update(&mut self, msg: Message, store: &Store) -> (Option<ResourceId>, Task<Message>) {
+        match msg {
+            Message::Activate(i) => self.activate(i),
+            Message::Close(i) => self.close(store, i),
+            Message::Pin(i) => {
+                if let Some(p) = self.tabs.get_mut(i) {
+                    p.pinned = true;
+                }
             }
-            return (None, editor.update(msg, store, &p.id.backend));
+            Message::Editor(id, msg) => {
+                if let Some(p) = self.tabs.iter_mut().find(|p| p.request == id)
+                    && let Some(editor) = &mut p.editor
+                {
+                    if let editor::Message::Inspect(target) = msg {
+                        return (Some(target), Task::none());
+                    }
+                    return (
+                        None,
+                        editor
+                            .update(msg, store, &p.id.backend)
+                            .map(move |m| Message::Editor(id, m)),
+                    );
+                }
+            }
         }
         (None, Task::none())
     }
 
-    pub fn view(&self) -> Option<(CommandId, Element<'_, editor::Message>)> {
-        let p = self.current.as_ref()?;
-        let mut panel = column![].width(Length::FillPortion(2)).height(Fill);
-        let mut header = column![
+    fn strip(&self) -> Element<'_, Message> {
+        let mut tabs = row![].align_y(iced::Alignment::Center);
+        for (index, p) in self.tabs.iter().enumerate() {
+            let active = self.active == Some(index);
+            let label = column![
+                container(
+                    text(&p.id.key)
+                        .size(T.fonts.ui_size)
+                        .color(color(if p.pinned {
+                            T.text.primary
+                        } else {
+                            T.text.secondary
+                        }))
+                )
+                .padding([0., U * 2.])
+                .center_y(T.sizes.panel_header - U / 2.),
+                container(Space::new())
+                    .width(Fill)
+                    .height(U / 2.)
+                    .style(
+                        move |_| container::Style::default().background(color(if active {
+                            T.border.accent
+                        } else {
+                            T.bg.panel
+                        }))
+                    )
+            ]
+            .width(Length::Shrink);
+            let label = mouse_area(label)
+                .on_press(Message::Activate(index))
+                .on_double_click(Message::Pin(index));
+            let label: Element<'_, Message> = if p.pinned {
+                label.into()
+            } else {
+                tooltip(
+                    label,
+                    container(
+                        text("Preview · replaced by the next stack you select. Double-click to keep open.")
+                            .size(T.fonts.log_size),
+                    )
+                    .padding(U * 2.)
+                    .style(|_| container::Style::default().background(color(T.bg.hover))),
+                    tooltip::Position::Bottom,
+                )
+                .into()
+            };
+            let close = button(text("×").size(T.fonts.ui_size))
+                .padding([0., U])
+                .style(button::text)
+                .on_press(Message::Close(index));
+            tabs = tabs.push(
+                container(row![label, close].align_y(iced::Alignment::Center)).style(move |_| {
+                    container::Style::default().background(color(if active {
+                        T.bg.editor
+                    } else {
+                        T.bg.panel
+                    }))
+                }),
+            );
+        }
+        scrollable(tabs)
+            .direction(scrollable::Direction::Horizontal(Default::default()))
+            .width(Fill)
+            .into()
+    }
+
+    pub fn view(&self, store: &Store) -> Option<Element<'_, Message>> {
+        let index = self.active?;
+        let p = self.current()?;
+        let mut panel = column![self.strip()]
+            .width(Length::FillPortion(2))
+            .height(Fill);
+        let mut title = row![
             text(format!("{}  ·  Remote Compose  ·  Read only", p.id.key))
                 .size(T.fonts.ui_size)
                 .color(color(T.text.primary))
         ]
-        .spacing(T.sizes.unit);
+        .spacing(U * 2.)
+        .align_y(iced::Alignment::Center);
+        if !p.pinned {
+            title = title.push(
+                button(text("Keep open").size(T.fonts.log_size))
+                    .style(button::text)
+                    .on_press(Message::Pin(index)),
+            );
+        }
+        let mut header = column![title].spacing(U);
+        if let Some(stale) = &p.stale {
+            header = header.push(
+                text(stale)
+                    .size(T.fonts.log_size)
+                    .color(color(T.status.warn)),
+            );
+        }
         if p.pending {
             header = header.push(text("Loading Compose files…").size(T.fonts.log_size));
         }
         if !p.errors.is_empty() {
-            header = header
-                .push(
-                    text(p.errors.join("\n"))
-                        .size(T.fonts.log_size)
-                        .color(color(T.text.error)),
-                )
-                .push(text("Choose Reload YAML to retry.").size(T.fonts.log_size));
+            header = header.push(
+                text(p.errors.join("\n"))
+                    .size(T.fonts.log_size)
+                    .color(color(T.text.error)),
+            );
+            if self.can_reload(store) {
+                header = header.push(text("Choose Reload YAML to retry.").size(T.fonts.log_size));
+            }
         }
         panel = panel.push(
             container(scrollable(header))
                 .max_height(T.sizes.logs_height / 2.)
-                .padding(T.sizes.unit * 2.)
+                .padding(U * 2.)
                 .width(Fill)
                 .style(|_| container::Style::default().background(color(T.bg.panel))),
         );
         if let Some(editor) = &p.editor {
-            panel = panel.push(editor.view());
+            let request = p.request;
+            panel = panel.push(editor.view().map(move |m| Message::Editor(request, m)));
         }
-        Some((p.request, panel.into()))
+        Some(panel.into())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dockyard_core::{Backend, BackendEvent, ComposeFile, FakeBackend};
+    use dockyard_core::{
+        Backend, BackendEvent, ComposeFile, FakeBackend, Health, ResourceSnapshot,
+    };
     use tokio::sync::mpsc;
 
-    #[test]
-    fn child_selection_keeps_tabs_and_late_files_cannot_replace_the_latest_request() {
+    struct Fixture {
+        store: Store,
+        backend: dockyard_core::BackendId,
+        connection: ConnState,
+        preview: Preview,
+        rx: mpsc::Receiver<CommandEnvelope>,
+        project: ResourceId,
+        service: ResourceId,
+        container: ResourceId,
+    }
+
+    fn fixture() -> Fixture {
         let fake = FakeBackend::mockup(Default::default()).remove(0);
         let store = Store::new(Default::default());
         let backend = fake.id();
+        let connection = fake.data().connection.clone();
         store.apply(BackendEvent::Connection(
             backend.clone(),
-            fake.data().connection.clone(),
+            connection.clone(),
         ));
         for s in &fake.data().resources {
             store.apply(BackendEvent::Upsert(s.clone()));
@@ -226,8 +441,8 @@ mod tests {
             .remove(0);
         let service = store.children(&project).remove(0);
         let container = store.children(&service).remove(0);
-        let (commands, mut rx) = mpsc::channel(4);
-        let mut preview = Preview::new(
+        let (commands, rx) = mpsc::channel(32);
+        let preview = Preview::new(
             DockerActions {
                 commands,
                 endpoint: "ssh://fixture".into(),
@@ -235,12 +450,63 @@ mod tests {
             },
             |name| Arc::new(dockyard_compose::Services::new(Some(name), None)),
         );
-        preview.select(&store, &container);
-        let first = rx.try_recv().unwrap();
-        assert_eq!(first.cmd, Command::ReadCompose(project.clone()));
-        preview.select(&store, &project);
-        let second = rx.try_recv().unwrap();
-        store.apply(BackendEvent::ComposeFiles(
+        Fixture {
+            store,
+            backend,
+            connection,
+            preview,
+            rx,
+            project,
+            service,
+            container,
+        }
+    }
+
+    impl Fixture {
+        fn send(&mut self, msg: Message) {
+            let _ = self.preview.update(msg, &self.store);
+        }
+        fn add_project(&self, key: &str) -> ResourceId {
+            let id = ResourceId {
+                backend: self.backend.clone(),
+                kind: ResourceKind::ComposeProject,
+                key: key.into(),
+            };
+            self.store.apply(BackendEvent::Upsert(ResourceSnapshot {
+                id: id.clone(),
+                parent: None,
+                name: key.into(),
+                health: Health::Running,
+                labels: Default::default(),
+                detail: Default::default(),
+            }));
+            id
+        }
+        fn answer(&mut self, request: CommandId) {
+            self.store.apply(BackendEvent::ComposeFiles(
+                request,
+                vec![ComposeFile {
+                    path: "/app/compose.yml".into(),
+                    source: Ok("services:\n  api: {}\n".into()),
+                }],
+            ));
+            self.store.apply(BackendEvent::CommandDone(request, Ok(())));
+            self.preview.refresh(&self.store, false);
+        }
+    }
+
+    #[test]
+    fn child_selection_keeps_tabs_and_late_files_cannot_replace_the_latest_request() {
+        let mut f = fixture();
+        f.preview.select(&f.store, &f.container.clone());
+        let first = f.rx.try_recv().unwrap();
+        assert_eq!(first.cmd, Command::ReadCompose(f.project.clone()));
+        // The pending request cannot be reloaded while it is in flight.
+        assert!(!f.preview.can_reload(&f.store));
+        f.preview.reload(&f.store);
+        assert!(f.rx.try_recv().is_err());
+        let second = first.clone();
+        f.store.apply(BackendEvent::ComposeFiles(
             second.id,
             vec![
                 ComposeFile {
@@ -253,26 +519,145 @@ mod tests {
                 },
             ],
         ));
-        store.apply(BackendEvent::ComposeFiles(first.id, vec![]));
-        store.apply(BackendEvent::CommandDone(second.id, Ok(())));
-        preview.refresh(&store, false);
-        preview.select(&store, &service);
-        assert!(rx.try_recv().is_err());
-        let current = preview.current.as_ref().unwrap();
+        // A stale answer for an unknown request is ignored.
+        f.store
+            .apply(BackendEvent::ComposeFiles(CommandId(u64::MAX), vec![]));
+        f.store.apply(BackendEvent::CommandDone(second.id, Ok(())));
+        f.preview.refresh(&f.store, false);
+        f.preview.select(&f.store, &f.service.clone());
+        assert!(f.rx.try_recv().is_err());
+        let current = f.preview.current().unwrap();
         assert!(current.editor.is_some());
         assert_eq!(current.errors, ["/app/other.yml · Missing"]);
-        assert!(preview.view().is_some());
-        assert!(preview.can_reload());
-        preview.reload(&store);
-        assert_eq!(
-            rx.try_recv().unwrap().cmd,
-            Command::ReadCompose(project.clone())
-        );
-        assert!(!preview.can_reload());
-        preview.reload(&store);
-        assert!(rx.try_recv().is_err());
-        store.apply(BackendEvent::Removed(project));
-        preview.refresh(&store, true);
-        assert!(!preview.visible());
+        assert!(f.preview.view(&f.store).is_some());
+        assert!(f.preview.can_reload(&f.store));
+    }
+
+    #[test]
+    fn unrelated_selection_keeps_the_tabs() {
+        let mut f = fixture();
+        f.preview.select(&f.store, &f.project.clone());
+        f.rx.try_recv().unwrap();
+        for kind in [ResourceKind::Image, ResourceKind::Container] {
+            for id in f.store.by_kind(&f.backend, kind) {
+                if project(&f.store, &id).is_none() {
+                    f.preview.select(&f.store, &id);
+                }
+            }
+        }
+        assert_eq!(f.preview.tabs.len(), 1);
+        assert_eq!(f.preview.active, Some(0));
+        assert!(f.rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn preview_is_replaced_until_pinned_and_reselecting_does_not_fetch() {
+        let mut f = fixture();
+        let other = f.add_project("other");
+        let third = f.add_project("third");
+        f.preview.select(&f.store, &f.project.clone());
+        f.preview.select(&f.store, &other);
+        assert_eq!(f.preview.tabs.len(), 1);
+        assert_eq!(f.preview.tabs[0].id, other);
+        f.send(Message::Pin(0));
+        f.preview.select(&f.store, &third);
+        assert_eq!(f.preview.tabs.len(), 2);
+        assert_eq!(f.preview.active, Some(1));
+        while f.rx.try_recv().is_ok() {}
+        // Activating an open tab by project row or by child sends nothing.
+        f.preview.select(&f.store, &other);
+        assert_eq!(f.preview.active, Some(0));
+        f.preview.select(&f.store, &third);
+        assert_eq!(f.preview.active, Some(1));
+        assert!(f.rx.try_recv().is_err());
+        // A resource of a closed project opens a new preview next to the active tab.
+        f.preview.select(&f.store, &f.container.clone());
+        assert_eq!(f.preview.tabs.len(), 2);
+        assert_eq!(f.preview.tabs[1].id, f.project);
+        f.preview.select(&f.store, &f.service.clone());
+        assert!(f.rx.try_recv().is_ok());
+        assert!(f.rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn closing_activates_a_neighbour_and_releases_the_inbox() {
+        let mut f = fixture();
+        let a = f.add_project("a");
+        let b = f.add_project("b");
+        f.preview.select(&f.store, &a);
+        f.send(Message::Pin(0));
+        f.preview.select(&f.store, &b);
+        f.send(Message::Pin(1));
+        f.preview.select(&f.store, &f.project.clone());
+        assert_eq!(f.preview.tabs.len(), 3);
+        let request = f.preview.tabs[2].request;
+        f.send(Message::Activate(1));
+        f.send(Message::Close(1));
+        assert_eq!(f.preview.active, Some(1));
+        assert_eq!(f.preview.current().unwrap().id, f.project);
+        // The last tab is pending; closing it falls back to the left neighbour.
+        f.send(Message::Close(1));
+        assert_eq!(f.preview.active, Some(0));
+        f.store.apply(BackendEvent::ComposeFiles(
+            request,
+            vec![ComposeFile {
+                path: "late".into(),
+                source: Ok(String::new()),
+            }],
+        ));
+        assert!(f.store.take_compose(request).is_empty());
+        f.send(Message::Close(0));
+        assert!(!f.preview.visible());
+    }
+
+    #[test]
+    fn removal_and_disconnect_mark_the_tab_stale_and_reload_clears_it() {
+        let mut f = fixture();
+        f.preview.select(&f.store, &f.project.clone());
+        let request = f.rx.try_recv().unwrap().id;
+        f.answer(request);
+        assert!(f.preview.current().unwrap().editor.is_some());
+        f.store.apply(BackendEvent::Connection(
+            f.backend.clone(),
+            ConnState::Disconnected {
+                reason: "gone".into(),
+            },
+        ));
+        f.preview.refresh(&f.store, true);
+        assert_eq!(f.preview.current().unwrap().stale.as_deref(), Some(OFFLINE));
+        assert!(!f.preview.can_reload(&f.store));
+        f.store.apply(BackendEvent::Connection(
+            f.backend.clone(),
+            f.connection.clone(),
+        ));
+        f.preview.refresh(&f.store, true);
+        assert_eq!(f.preview.current().unwrap().stale.as_deref(), Some(CHANGED));
+        f.preview.reload(&f.store);
+        let again = f.rx.try_recv().unwrap();
+        assert_eq!(again.cmd, Command::ReadCompose(f.project.clone()));
+        assert!(f.preview.current().unwrap().stale.is_none());
+        assert!(f.preview.current().unwrap().editor.is_some());
+        f.store.apply(BackendEvent::Removed(f.project.clone()));
+        f.preview.refresh(&f.store, true);
+        let tab = f.preview.current().unwrap();
+        assert_eq!(tab.stale.as_deref(), Some(GONE));
+        assert!(!tab.pending);
+        assert!(tab.editor.is_some());
+        assert!(f.preview.visible());
+        assert!(!f.preview.can_reload(&f.store));
+    }
+
+    #[test]
+    fn at_most_ten_tabs_evicting_the_least_recently_used_pinned_one() {
+        let mut f = fixture();
+        let ids: Vec<_> = (0..11).map(|i| f.add_project(&format!("p{i}"))).collect();
+        for id in &ids {
+            f.preview.select(&f.store, id);
+            let last = f.preview.active.unwrap();
+            f.send(Message::Pin(last));
+        }
+        assert_eq!(f.preview.tabs.len(), MAX_TABS);
+        assert!(f.preview.tabs.iter().all(|p| p.id != ids[0]));
+        assert_eq!(f.preview.current().unwrap().id, ids[10]);
     }
 }

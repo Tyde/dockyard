@@ -22,6 +22,10 @@ and `git log -5 --oneline` for newer work. The workflow file exists but there is
   Problems lists container findings (errors first) and the open local Compose tab's issues
   with file and line. Rows select the container or jump to the issue. The Problems header does
   not list shell tabs; use Logs or the Terminal strip icon to return to a shell.
+- **SSH YAML tabs** follow the JetBrains preview-tab model: one preview tab, pinned tabs up to
+  ten, staleness banners instead of closing. The store has a single Compose inbox, so starting
+  a fetch interrupts another tab's pending fetch, which then asks for Reload YAML. A per-command
+  inbox in `core` would remove that limit.
 - **Suggested next step, pending user direction**: the deferred Docker event contract for
   `oom`, `die` and `restart` with timestamps, so restart loops and child-process OOM kills are
   detected without waiting for repeated snapshots.
@@ -92,6 +96,8 @@ The other workstreams below remain longer-term goals.
       FakeBackend at 1440×900 and 900×720. The read-only Rocky suite checks the new fields.
 - [x] Problems tab in the bottom panel with a strip icon, counts, container findings and
       Compose issues. Verified on FakeBackend at 1440×900 and 900×720.
+- [x] SSH Compose previews keep tabs open: a replaceable preview tab, Keep open or double-click
+      to pin, close buttons and stale banners. Verified read-only against Rocky.
 
 ## Phase 3: features that cross workstreams
 Inline status, diagnostics with quick fixes, live-vs-file diff, jump to definition. Each is a
