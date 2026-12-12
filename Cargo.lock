@@ -705,6 +705,7 @@ version = "0.1.0"
 dependencies = [
  "dockyard-compose",
  "dockyard-core",
+ "dockyard-diagnostics",
  "dockyard-editor",
  "dockyard-terminal",
  "iced",

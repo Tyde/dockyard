@@ -1,4 +1,6 @@
-use crate::{T, color, compose, editor, inspector, lifecycle, logs, remote, terminal, tree};
+use crate::{
+    T, color, compose, diagnostics, editor, inspector, lifecycle, logs, remote, terminal, tree,
+};
 use dockyard_core::{BackendId, ConnState, Health, ResourceId, ResourceKind, Store, StoreChange};
 use iced::widget::{Space, button, canvas, column, container, row, text, tooltip};
 use iced::{Center, Element, Fill, Font, Point, Size, Task};
@@ -179,6 +181,7 @@ struct Shell {
     endpoint: Option<String>,
     focus_project: Option<String>,
     tree: tree::Tree,
+    diagnostics: diagnostics::Diagnostics,
     logs: logs::Logs,
     selected: Option<ResourceId>,
     counts: [Vec<ResourceId>; 5],
@@ -190,7 +193,11 @@ struct Shell {
 
 #[derive(Clone, Debug)]
 enum Message {
-    Refresh { resources: bool, logs: bool },
+    Refresh {
+        resources: bool,
+        logs: bool,
+        stats: bool,
+    },
     Editor(editor::Message),
     Remote(dockyard_core::CommandId, editor::Message),
     Compose(compose::Message),
@@ -231,6 +238,7 @@ impl Shell {
             tokio::time::sleep(std::time::Duration::from_millis(16)).await;
             let mut resources = false;
             let mut logs = false;
+            let mut stats = false;
             let mut change = first.ok();
             loop {
                 match change {
@@ -238,9 +246,8 @@ impl Shell {
                         resources = true;
                         break;
                     }
-                    Some(
-                        StoreChange::Stats(_) | StoreChange::Exec(_) | StoreChange::CommandDone(_),
-                    ) => {}
+                    Some(StoreChange::Stats(_)) => stats = true,
+                    Some(StoreChange::Exec(_) | StoreChange::CommandDone(_)) => {}
                     Some(StoreChange::Logs(_)) => logs = true,
                     _ => {
                         resources = true;
@@ -256,7 +263,14 @@ impl Shell {
             if resources {
                 rx = rx.resubscribe();
             }
-            Some((Message::Refresh { resources, logs }, rx))
+            Some((
+                Message::Refresh {
+                    resources,
+                    logs,
+                    stats,
+                },
+                rx,
+            ))
         });
         let (editor, yaml, fake, actions) = match workspace {
             Some(Workspace::Examples(providers, actions)) => {
@@ -294,6 +308,7 @@ impl Shell {
                 controls: actions.map(|a| compose::Controls::new(a.project, a.commands, fake)),
                 focus_project: None,
                 tree: Default::default(),
+                diagnostics: Default::default(),
                 logs: Default::default(),
                 selected: None,
                 counts: Default::default(),
@@ -306,6 +321,7 @@ impl Shell {
                 Task::done(Message::Refresh {
                     resources: true,
                     logs: true,
+                    stats: false,
                 }),
                 Task::run(changes, |m| m),
                 yaml.map(Message::Editor),
@@ -409,7 +425,11 @@ impl Shell {
                     controls.update(msg, enabled);
                 }
             }
-            Message::Refresh { resources, logs } => {
+            Message::Refresh {
+                resources,
+                logs,
+                stats,
+            } => {
                 if let Some(remote) = &mut self.remote {
                     remote.refresh(&self.store, resources);
                 }
@@ -421,8 +441,16 @@ impl Shell {
                 {
                     self.focus_project = Some(name);
                 }
-                if resources {
-                    self.tree.refresh(&self.store, &self.backend);
+                // Memory pressure depends on stats, so stats-only changes recompute findings and
+                // rebuild the tree only when a finding changed. With the editor enabled, stats
+                // arrive as `resources` instead.
+                let changed = (resources || stats)
+                    && self
+                        .diagnostics
+                        .refresh(&self.store, &self.backend, jiff::Timestamp::now());
+                if resources || changed {
+                    self.tree
+                        .refresh(&self.store, &self.backend, &self.diagnostics);
                 }
                 if let Some(name) = &self.focus_project
                     && let Some(id) = self
@@ -693,6 +721,7 @@ impl Shell {
             _ if !show_inspector => upper,
             _ => upper.push(inspector::view(
                 &self.store,
+                &self.diagnostics,
                 self.selected.as_ref(),
                 (!show_editor
                     || (self.editor.is_none()
@@ -991,6 +1020,7 @@ mod tests {
         let _ = shell.update(Message::Refresh {
             resources: false,
             logs: false,
+            stats: false,
         });
         assert!(shell.selected.is_none());
         let project = backend
@@ -1003,6 +1033,7 @@ mod tests {
         let _ = shell.update(Message::Refresh {
             resources: true,
             logs: false,
+            stats: false,
         });
         assert_eq!(shell.selected.as_ref(), Some(&project.id));
         assert!(shell.show_logs);
@@ -1024,6 +1055,7 @@ mod tests {
         let refresh = Message::Refresh {
             resources: true,
             logs: true,
+            stats: false,
         };
         let _ = shell.update(refresh.clone());
         assert_eq!(shell.counts.each_ref().map(Vec::len), [3, 1, 1, 0, 0]);

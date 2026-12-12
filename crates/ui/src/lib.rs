@@ -1,5 +1,6 @@
 //! Native Dockyard window. iced stays behind this boundary.
 mod compose;
+mod diagnostics;
 mod editor;
 mod inspector;
 mod lifecycle;

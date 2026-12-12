@@ -1,10 +1,11 @@
 //! Resource-aware details for the selected item in the services tree.
 
-use crate::{T, color};
+use crate::{T, color, diagnostics::Diagnostics};
 use dockyard_core::{
     ids::{ResourceId, ResourceKind},
     store::Store,
 };
+use dockyard_diagnostics::{Finding, Severity};
 use iced::{
     Alignment, Element, Length,
     widget::{button, column, container, progress_bar, row, scrollable, text},
@@ -15,6 +16,7 @@ use serde_json::Value;
 /// so the returned element does not borrow from the store.
 pub(crate) fn view<'a, M: Clone + 'a>(
     store: &Store,
+    diagnostics: &Diagnostics,
     selected: Option<&ResourceId>,
     wide: bool,
     navigate: impl Fn(ResourceId) -> M + 'a,
@@ -66,6 +68,9 @@ pub(crate) fn view<'a, M: Clone + 'a>(
         separator(),
     ]
     .spacing(unit(3.0));
+    for card in finding_cards(store, diagnostics, &snapshot.id, &navigate) {
+        body = body.push(card);
+    }
 
     match snapshot.id.kind {
         ResourceKind::Container => {
@@ -261,6 +266,111 @@ pub(crate) fn view<'a, M: Clone + 'a>(
         .height(Length::Fill)
         .style(|_| container::Style {
             background: Some(color(T.bg.panel).into()),
+            ..Default::default()
+        })
+        .into()
+}
+
+fn descendants(store: &Store, id: &ResourceId, out: &mut Vec<ResourceId>) {
+    for child in store.children(id) {
+        if child.kind == ResourceKind::Container {
+            out.push(child.clone());
+        }
+        descendants(store, &child, out);
+    }
+}
+
+/// Diagnostic cards: own findings for a container, otherwise the worst finding in the
+/// descendants or elsewhere on the host, with a link to that container.
+fn finding_cards<'a, M: Clone + 'a>(
+    store: &Store,
+    diagnostics: &Diagnostics,
+    id: &ResourceId,
+    navigate: &impl Fn(ResourceId) -> M,
+) -> Vec<Element<'a, M>> {
+    if id.kind == ResourceKind::Container {
+        let own: Vec<_> = diagnostics
+            .for_resource(id)
+            .iter()
+            .filter(|f| f.severity >= Severity::Warning)
+            .take(3)
+            .map(|f| card(f, None, None))
+            .collect();
+        if !own.is_empty() {
+            return own;
+        }
+    }
+    let mut candidates = Vec::new();
+    if id.kind != ResourceKind::Container {
+        descendants(store, id, &mut candidates);
+    }
+    let found = diagnostics
+        .worst_of(store, candidates.iter())
+        .or_else(|| diagnostics.worst_elsewhere(store, Some(id)));
+    let Some((other, finding)) = found else {
+        return Vec::new();
+    };
+    let name = store.get(&other).map(|s| s.name).unwrap_or_default();
+    vec![card(
+        finding,
+        Some(&name),
+        Some((format!("Show {name}"), navigate(other))),
+    )]
+}
+
+fn card<'a, M: Clone + 'a>(
+    finding: &Finding,
+    name: Option<&str>,
+    link: Option<(String, M)>,
+) -> Element<'a, M> {
+    let error = finding.severity == Severity::Error;
+    let (background, title, detail) = if error {
+        (T.bg.error, T.text.error, T.text.primary)
+    } else {
+        (T.bg.warn, T.text.warn_card_title, T.text.warn_card_text)
+    };
+    let title_text = match name {
+        Some(name) => format!("{name}: {}", finding.title),
+        None => finding.title.clone(),
+    };
+    let wrapped = |s: String, tint| {
+        text(s)
+            .size(T.fonts.ui_size)
+            .color(color(tint))
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .width(Length::Fill)
+    };
+    let mut lines = column![wrapped(title_text, title).font(iced::Font {
+        weight: iced::font::Weight::Semibold,
+        ..iced::Font::with_name(T.fonts.ui_family)
+    })]
+    .spacing(unit(1.0));
+    for line in &finding.evidence {
+        lines = lines.push(wrapped(line.clone(), detail));
+    }
+    if let Some(suggestion) = &finding.suggestion {
+        lines = lines.push(wrapped(suggestion.clone(), detail));
+    }
+    if let Some((label, message)) = link {
+        lines = lines.push(
+            button(text(label).size(T.fonts.ui_size))
+                .padding([unit(1.0), 0.0])
+                .style(|_, _| button::Style {
+                    text_color: color(T.text.link_on_panel),
+                    background: None,
+                    border: iced::Border::default().rounded(unit(0.5)),
+                    snap: false,
+                    shadow: Default::default(),
+                })
+                .on_press(message),
+        );
+    }
+    container(lines)
+        .padding(unit(3.0))
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(color(background).into()),
+            border: iced::Border::default().rounded(unit(1.0)),
             ..Default::default()
         })
         .into()

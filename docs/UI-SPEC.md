@@ -25,6 +25,10 @@ The sections below this summary describe the target design. Use the Phase 2 chec
   Compose tab can use the optional YAML language server.
 - Container Start, Stop and Restart require confirmation. Exec shell attaches an interactive
   `/bin/sh`. Logs support service chips, text filtering and pause or resume of automatic following.
+- Container diagnostics replace the tree status with a short label (`OOM killed`,
+  `restarting ×6`, `unhealthy`, `memory 94%`) and are searchable. The inspector shows up to
+  three cards for the selected container. Otherwise it shows the worst problem among the
+  selection's containers or elsewhere, with a link to that container.
 - Project and branch menus, host switching inside the window, context menus, Files, a Problems
   tab, image builds and Kubernetes controls remain design goals.
 

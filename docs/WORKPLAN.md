@@ -20,7 +20,8 @@ and `git log -5 --oneline` for newer work. The workflow file exists but there is
   `mem_bytes` is the working set as in `docker stats`. Step 2 is done:
   `dockyard_diagnostics::container_findings` and `RestartHistory` cover OOM kills, SIGKILL
   without OOM, error exits, restart loops, exhausted retries, memory pressure against the
-  configured limit and failing health checks. Next is step 3 (UI).
+  configured limit and failing health checks. Step 3 is done: tree labels and inspector cards,
+  recomputed on inventory and stats changes. Next is step 4 (link findings to the Compose fix).
 - **Current limits** — no file saving, remote Compose writes from the preview, container file
   browser, image build or push, or Kubernetes backend. A local `--compose` file can still target
   a remote Engine. Exec opens a real shell immediately on a live container.

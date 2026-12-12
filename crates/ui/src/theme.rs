@@ -402,6 +402,9 @@ impl Theme {
                 bg.selection,
             ),
             ("warn.card_text on warn bg", t.warn_card_text, bg.warn),
+            ("primary on error bg (card)", t.primary, bg.error),
+            ("link.on_panel on warn bg", t.link_on_panel, bg.warn),
+            ("link.on_panel on error bg", t.link_on_panel, bg.error),
             ("on_accent on accent.button", t.on_accent, bg.accent_button),
             ("on_accent on brand", t.on_accent, bg.brand),
         ];

@@ -1,10 +1,11 @@
 //! Virtualized Docker services tree.
 use std::{cell::Cell, collections::HashSet, rc::Rc};
 
-use crate::{T, color};
+use crate::{T, color, diagnostics::Diagnostics};
 use dockyard_core::{
     BackendId, ConnState, Health, HealthClass, ResourceId, ResourceKind, ResourceSnapshot, Store,
 };
+use dockyard_diagnostics::Severity;
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, renderer, text, widget};
 use iced::widget::canvas;
 use iced::{Element, Event, Length, Pixels, Point, Rectangle, Size, alignment};
@@ -94,7 +95,12 @@ impl Default for Tree {
     }
 }
 impl Tree {
-    pub(crate) fn refresh(&mut self, store: &Store, backend: &BackendId) {
+    pub(crate) fn refresh(
+        &mut self,
+        store: &Store,
+        backend: &BackendId,
+        diagnostics: &Diagnostics,
+    ) {
         let state = store.connection(backend);
         let (status, health) = match state {
             Some(ConnState::Connected { version, .. }) => (version, HealthClass::Ok),
@@ -105,7 +111,7 @@ impl Tree {
         let roots = store.roots(backend);
         for id in &roots {
             if id.kind == ResourceKind::ComposeProject
-                && let Some(row) = resource(store, id, 1, &mut HashSet::new())
+                && let Some(row) = resource(store, diagnostics, id, 1, &mut HashSet::new())
             {
                 children.push(row);
             }
@@ -119,7 +125,7 @@ impl Tree {
             let ids: Vec<_> = roots.iter().filter(|id| id.kind == kind).collect();
             let rows = ids
                 .into_iter()
-                .filter_map(|id| resource(store, id, 2, &mut HashSet::new()))
+                .filter_map(|id| resource(store, diagnostics, id, 2, &mut HashSet::new()))
                 .collect::<Vec<_>>();
             if kind == ResourceKind::Container && rows.is_empty() {
                 continue;
@@ -362,6 +368,7 @@ impl Tree {
 }
 fn resource(
     store: &Store,
+    diagnostics: &Diagnostics,
     id: &ResourceId,
     depth: usize,
     seen: &mut HashSet<ResourceId>,
@@ -379,7 +386,7 @@ fn resource(
                 ResourceKind::ComposeService | ResourceKind::Container
             )
         })
-        .filter_map(|id| resource(store, id, depth + 1, seen))
+        .filter_map(|id| resource(store, diagnostics, id, depth + 1, seen))
         .collect();
     if id.kind == ResourceKind::ComposeService && children.len() == 1 {
         let mut single = children.remove(0);
@@ -391,7 +398,7 @@ fn resource(
         return Some(single);
     }
     let raw = status(&snap);
-    let status = match id.kind {
+    let mut status = match id.kind {
         ResourceKind::ComposeProject => match snap.health {
             Health::Degraded { .. } => format!("{raw} ready"),
             _ => format!("compose · {}", children.len()),
@@ -408,22 +415,35 @@ fn resource(
             .unwrap_or_else(|| raw.clone()),
         _ => raw.clone(),
     };
-    let health = match snap.health {
+    let mut health = match snap.health {
         Health::Exited {
             code: 0,
             oom: false,
         } => HealthClass::Neutral,
         _ => snap.health.class(),
     };
+    let mut search = if id.kind == ResourceKind::Container {
+        raw.to_lowercase()
+    } else {
+        String::new()
+    };
+    if id.kind == ResourceKind::Container
+        && let Some(finding) = dockyard_diagnostics::worst(diagnostics.for_resource(id))
+            .filter(|f| f.severity >= Severity::Warning)
+    {
+        status = finding.short.clone();
+        health = match (finding.severity, health) {
+            (Severity::Error, _) | (_, HealthClass::Error) => HealthClass::Error,
+            _ => HealthClass::Warn,
+        };
+        search.push(' ');
+        search.push_str(&finding.short.to_lowercase());
+    }
     Some(Row {
         key: Key::Resource(id.clone()),
         label: snap.name,
         service: None,
-        search: if id.kind == ResourceKind::Container {
-            raw.to_lowercase()
-        } else {
-            String::new()
-        },
+        search,
         status,
         health: Some(health),
         depth,
@@ -777,7 +797,7 @@ mod tests {
             },
         ));
         let mut tree = Tree::default();
-        tree.refresh(&store, &backend);
+        tree.refresh(&store, &backend, &Diagnostics::default());
         assert_eq!(tree.rows[0].status, "Disconnected");
         let service_index = tree
             .rows
@@ -792,7 +812,7 @@ mod tests {
             .position(|r| r.key == Key::Resource(project.clone()))
             .unwrap();
         tree.update(Message::Toggle(i));
-        tree.refresh(&store, &backend);
+        tree.refresh(&store, &backend, &Diagnostics::default());
         assert!(!tree.rows.iter().any(|r| r.label == "api"));
         tree.focus_kind(ResourceKind::Image);
         assert!(
@@ -824,7 +844,7 @@ mod tests {
             }));
         }
         let mut tree = Tree::default();
-        tree.refresh(&store, &backend);
+        tree.refresh(&store, &backend, &Diagnostics::default());
         let project_row = tree
             .rows
             .iter()
@@ -877,14 +897,14 @@ mod tests {
         };
         store.apply(BackendEvent::Upsert(snapshot.clone()));
         let mut tree = Tree::default();
-        tree.refresh(&store, &backend);
+        tree.refresh(&store, &backend, &Diagnostics::default());
         tree.update(Message::Filter("healthy".into()));
         let web = tree.rows.iter().find(|row| row.represents(&id)).unwrap();
         assert_eq!(web.status, ":8080");
         for (code, expected) in [(0, HealthClass::Neutral), (137, HealthClass::Error)] {
             snapshot.health = Health::Exited { code, oom: false };
             store.apply(BackendEvent::Upsert(snapshot.clone()));
-            tree.refresh(&store, &backend);
+            tree.refresh(&store, &backend, &Diagnostics::default());
             tree.update(Message::Filter("exited".into()));
             let web = tree.rows.iter().find(|row| row.represents(&id)).unwrap();
             assert_eq!(web.status, format!("exited {code}"));
@@ -916,7 +936,7 @@ mod tests {
             }));
         }
         let mut tree = Tree::default();
-        tree.refresh(&store, &backend);
+        tree.refresh(&store, &backend, &Diagnostics::default());
         let service_row = tree
             .rows
             .iter()
@@ -926,5 +946,54 @@ mod tests {
         assert_eq!(service_row.children.len(), 2);
         assert_eq!(service_row.children[0].key, Key::Resource(first));
         assert_eq!(service_row.children[1].key, Key::Resource(second));
+    }
+
+    #[test]
+    fn findings_replace_status_and_stay_searchable() {
+        use dockyard_core::{Backend, FakeBackend};
+        let store = Store::new(StoreConfig::default());
+        let fake = FakeBackend::mockup(Default::default()).remove(0);
+        for snapshot in &fake.data().resources {
+            store.apply(BackendEvent::Upsert(snapshot.clone()));
+        }
+        let backend = fake.id();
+        let mut diagnostics = Diagnostics::default();
+        diagnostics.refresh(&store, &backend, jiff::Timestamp::now());
+        let mut tree = Tree::default();
+        tree.refresh(&store, &backend, &diagnostics);
+        let container = |name: &str| {
+            store
+                .by_kind(&backend, ResourceKind::Container)
+                .into_iter()
+                .find(|id| store.get(id).is_some_and(|s| s.name.ends_with(name)))
+                .unwrap()
+        };
+        let status = |tree: &Tree, name: &str| {
+            let id = container(name);
+            tree.rows
+                .iter()
+                .find(|row| row.represents(&id))
+                .map(|row| (row.status.clone(), row.health))
+                .unwrap()
+        };
+        assert_eq!(
+            status(&tree, "redis-1"),
+            ("OOM killed".to_string(), Some(HealthClass::Error))
+        );
+        let (worker, health) = status(&tree, "worker-1");
+        assert!(worker.starts_with("restarting ×"), "{worker}");
+        assert_eq!(health, Some(HealthClass::Error));
+        tree.update(Message::Filter("oom".into()));
+        assert!(
+            tree.rows
+                .iter()
+                .any(|row| row.represents(&container("redis-1")))
+        );
+        tree.update(Message::Filter("restarting".into()));
+        assert!(
+            tree.rows
+                .iter()
+                .any(|row| row.represents(&container("worker-1")))
+        );
     }
 }

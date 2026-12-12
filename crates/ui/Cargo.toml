@@ -15,6 +15,7 @@ serde_json.workspace = true
 jiff.workspace = true
 iced = { version = "=0.14.0", default-features = false, features = ["wgpu", "tiny-skia", "crisp", "web-colors", "tokio", "advanced", "canvas", "x11", "wayland"] }
 dockyard-editor.workspace = true
+dockyard-diagnostics.workspace = true
 dockyard-terminal.workspace = true
 
 [dev-dependencies]
