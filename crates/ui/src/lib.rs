@@ -12,4 +12,4 @@ fn color(c: Rgba) -> iced::Color {
     let [r, g, b, a] = c.to_f32();
     iced::Color::from_rgba(r, g, b, a)
 }
-pub use shell::{run, run_demo};
+pub use shell::{run, run_demo, run_demo_with};

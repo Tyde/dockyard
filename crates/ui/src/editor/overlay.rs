@@ -1,0 +1,237 @@
+use super::{CELL, GUTTER, Message, PAD, ROW};
+use crate::{T, color};
+use dockyard_editor::Decorations;
+use iced::advanced::text::{Alignment, LineHeight, Shaping};
+use iced::mouse;
+use iced::widget::canvas::{self, Event};
+use iced::{Font, Pixels, Point, Rectangle, alignment};
+
+pub(super) struct Overlay<'a> {
+    pub(super) source: &'a str,
+    pub(super) decorations: &'a Decorations,
+    pub(super) current: usize,
+}
+
+impl Overlay<'_> {
+    fn line_at(&self, y: f32) -> Option<usize> {
+        (y >= PAD)
+            .then_some(((y - PAD) / ROW).floor() as usize)
+            .filter(|line| *line < self.source.split('\n').count())
+    }
+}
+
+impl canvas::Program<Message> for Overlay<'_> {
+    type State = ();
+
+    fn update(
+        &self,
+        _: &mut Self::State,
+        event: &Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event
+            && let Some(position) = cursor.position_in(bounds)
+            && position.x < GUTTER
+            && let Some(line) = self.line_at(position.y)
+            && let Some(gutter) = self.decorations.gutters.iter().find(|g| g.line == line)
+        {
+            return Some(
+                canvas::Action::publish(Message::Inspect(gutter.target.clone())).and_capture(),
+            );
+        }
+        None
+    }
+
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &iced::Renderer,
+        _: &iced::Theme,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let lines: Vec<&str> = self.source.split('\n').collect();
+        let hovered = cursor
+            .position_in(bounds)
+            .and_then(|p| (p.x < GUTTER).then(|| self.line_at(p.y)).flatten());
+
+        for (line, content) in lines.iter().enumerate() {
+            let y = PAD + line as f32 * ROW;
+            let baseline = y + ROW / 2.0;
+            let number_color = color(if line == self.current {
+                T.text.secondary
+            } else {
+                T.text.line_number
+            });
+            frame.fill_text(canvas::Text {
+                content: (line + 1).to_string(),
+                position: Point::new(GUTTER - CELL, baseline),
+                max_width: GUTTER - CELL * 2.0,
+                color: number_color,
+                size: Pixels(T.fonts.code_size),
+                line_height: LineHeight::Absolute(Pixels(ROW)),
+                font: Font::with_name(T.fonts.code_family),
+                align_x: Alignment::Right,
+                align_y: alignment::Vertical::Center,
+                shaping: Shaping::Advanced,
+            });
+
+            if self.decorations.gutters.iter().any(|g| g.line == line) {
+                let active = hovered == Some(line);
+                let x = CELL * 1.8;
+                let half = CELL * 0.5;
+                let tri = canvas::Path::new(|path| {
+                    path.move_to(Point::new(x - half, baseline - half));
+                    path.line_to(Point::new(x + half, baseline));
+                    path.line_to(Point::new(x - half, baseline + half));
+                    path.close();
+                });
+                frame.fill(
+                    &tri,
+                    color(if active {
+                        T.text.primary
+                    } else {
+                        T.text.secondary
+                    }),
+                );
+            }
+
+            if let Some(inlay) = self.decorations.inlays.iter().find(|d| d.line == line) {
+                let char_count = content.chars().count() as f32;
+                let x = GUTTER + char_count * CELL + CELL * 2.;
+                let dot_radius = CELL * 0.4;
+                let dot = canvas::Path::circle(Point::new(x + dot_radius, baseline), dot_radius);
+                let tint = color(match inlay.health {
+                    dockyard_core::HealthClass::Ok => T.status.ok,
+                    dockyard_core::HealthClass::Warn => T.status.warn,
+                    dockyard_core::HealthClass::Error => T.text.error,
+                    dockyard_core::HealthClass::Neutral => T.text.muted,
+                });
+                frame.fill(&dot, tint);
+                frame.fill_text(canvas::Text {
+                    content: inlay.text.clone(),
+                    position: Point::new(x + dot_radius * 2.0 + CELL * 0.5, baseline),
+                    max_width: (bounds.width - x).max(0.0),
+                    color: tint,
+                    size: Pixels(T.fonts.code_size),
+                    line_height: LineHeight::Absolute(Pixels(ROW)),
+                    font: Font::with_name(T.fonts.code_family),
+                    align_x: Alignment::Left,
+                    align_y: alignment::Vertical::Center,
+                    shaping: Shaping::Advanced,
+                });
+            }
+        }
+
+        for diagnostic in &self.decorations.diagnostics {
+            if diagnostic.range.start > diagnostic.range.end
+                || self.source.get(diagnostic.range.clone()).is_none()
+            {
+                continue;
+            }
+            let color = color(T.status.warn);
+            let start = diagnostic.range.start;
+            let end = diagnostic.range.end;
+            let mut line_start = 0;
+            for (line, text) in lines.iter().enumerate() {
+                let line_end = line_start + text.len();
+                let from = start.max(line_start);
+                let to = end.min(line_end);
+                if from < to {
+                    let start_col = self.source[line_start..from].chars().count() as f32;
+                    let end_col = self.source[line_start..to].chars().count() as f32;
+                    let x1 = GUTTER + start_col * CELL;
+                    let x2 = GUTTER + end_col * CELL;
+                    let y = PAD + line as f32 * ROW + ROW - 2.0;
+                    let path = canvas::Path::new(|path| {
+                        let step = (CELL / 2.0).max(1.0);
+                        let mut x = x1;
+                        let mut up = true;
+                        path.move_to(Point::new(x, y));
+                        while x < x2 {
+                            x = (x + step).min(x2);
+                            path.line_to(Point::new(x, y + if up { -1.5 } else { 1.5 }));
+                            up = !up;
+                        }
+                    });
+                    frame.stroke(
+                        &path,
+                        canvas::Stroke::default().with_width(1.0).with_color(color),
+                    );
+                }
+                line_start = line_end + 1;
+            }
+        }
+
+        vec![frame.into_geometry()]
+    }
+
+    fn mouse_interaction(
+        &self,
+        _: &(),
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if cursor.position_in(bounds).is_some_and(|p| {
+            p.x < GUTTER
+                && self
+                    .line_at(p.y)
+                    .is_some_and(|line| self.decorations.gutters.iter().any(|g| g.line == line))
+        }) {
+            mouse::Interaction::Pointer
+        } else {
+            mouse::Interaction::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dockyard_core::{BackendId, ResourceId, ResourceKind};
+    use dockyard_editor::Gutter;
+    use iced::widget::canvas::Program;
+
+    #[test]
+    fn only_decorated_gutter_clicks_select_a_resource_after_scrolling() {
+        let target = ResourceId::new(
+            &BackendId("demo".into()),
+            ResourceKind::ComposeService,
+            "demo/api",
+        );
+        let decorations = Decorations {
+            gutters: vec![Gutter {
+                line: 2,
+                target: target.clone(),
+            }],
+            ..Default::default()
+        };
+        let overlay = Overlay {
+            source: "\nservices:\n  api:\n",
+            decorations: &decorations,
+            current: 0,
+        };
+        let bounds = Rectangle {
+            x: 100.,
+            y: -ROW,
+            width: 600.,
+            height: 5. * ROW,
+        };
+        let click = |x, y| {
+            overlay.update(
+                &mut (),
+                &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                bounds,
+                mouse::Cursor::Available(Point::new(bounds.x + x, bounds.y + y)),
+            )
+        };
+        let y = PAD + 2.5 * ROW;
+        assert!(click(GUTTER + CELL, y).is_none());
+        assert!(click(CELL, y - ROW).is_none());
+        let (msg, _, status) = click(CELL, y).unwrap().into_inner();
+        assert_eq!(status, iced::event::Status::Captured);
+        assert!(matches!(msg,Some(Message::Inspect(id)) if id == target));
+    }
+}

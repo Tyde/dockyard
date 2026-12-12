@@ -1,9 +1,11 @@
 //! Document history and syntax analysis, independent of the window toolkit.
+mod extensions;
 mod history;
 mod syntax;
 
+pub use extensions::*;
 pub use history::History;
-pub use syntax::{Language, Syntax, Token};
+pub use syntax::{Language, Mapping, Syntax, Token};
 
 /// Embedded examples for the demo workspace. No file or daemon access.
 pub const EXAMPLES: [(&str, Language, &str); 2] = [

@@ -128,6 +128,13 @@ Extension hooks other crates register with:
 - diagnostics + quick fixes (from `diagnostics`)
 - breadcrumb provider (YAML path)
 
+The demo registers `dockyard_compose::DemoServices` through `dockyard_ui::run_demo_with`.
+Each `dockyard_editor::Provider` receives the current source, YAML mappings, store and backend.
+Gutter and inlay lines are zero-based. Diagnostics and their optional replacements use absolute
+UTF-8 byte ranges. Providers run synchronously on edits and store refreshes, so keep them local
+and free of blocking I/O. The demo binds the example to the fixture project `dev-stack`.
+Gutter arrows select resources, and fixes use the tab’s undo history. Neither sends commands.
+
 ## Threading and performance
 
 - tokio multi-thread runtime for backends; UI thread owns view state.

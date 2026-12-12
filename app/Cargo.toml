@@ -20,3 +20,4 @@ tracing-subscriber.workspace = true
 tokio.workspace = true
 dockyard-ui.workspace = true
 dockyard-docker.workspace = true
+dockyard-compose.workspace = true

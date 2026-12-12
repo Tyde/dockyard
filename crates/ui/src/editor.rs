@@ -1,15 +1,28 @@
 //! The native editor owns shaping, selection, clipboard and viewport state per tab.
+mod overlay;
 use crate::{T, color};
+use dockyard_core::{BackendId, ResourceId, Store};
+use dockyard_editor::{Decorations, Document, Mapping, Provider};
 use dockyard_editor::{EXAMPLES, History, Language, Syntax, Token};
+use iced::widget::{canvas, operation, responsive, scrollable, stack};
 use iced::{
     Center, Element, Fill, Font, Length,
     advanced::text::{Highlighter, highlighter::Format},
     keyboard::{Key, key::Named},
     widget::{Space, button, column, container, row, text, text_editor},
 };
+use iced::{Size, Task};
+use std::cell::Cell;
 use std::{ops::Range, sync::Arc};
 
 const U: f32 = T.sizes.unit;
+const GUTTER: f32 = U * 15.;
+const PAD: f32 = U * 3.;
+const ROW: f32 = T.sizes.log_row;
+// JetBrains Mono advances 600 units per em.
+const CELL: f32 = T.fonts.code_size * 0.6;
+const INPUT_ID: &str = "editor-input";
+const SCROLL_ID: &str = "editor-scroll";
 
 type Span = (Range<usize>, Token);
 
@@ -79,6 +92,11 @@ struct Tab {
     syntax: Syntax,
     source: String,
     spans: Highlights,
+    mappings: Vec<Mapping>,
+    decorations: Decorations,
+    scroll: operation::AbsoluteOffset,
+    viewport: Cell<Size>,
+    problem: usize,
 }
 
 impl Tab {
@@ -91,6 +109,11 @@ impl Tab {
             content,
             history: History::new(&source),
             spans: Highlights(Arc::new(syntax.highlight(&source))),
+            mappings: syntax.mappings(&source),
+            decorations: Decorations::default(),
+            scroll: operation::AbsoluteOffset::default(),
+            viewport: Cell::new(Size::ZERO),
+            problem: 0,
             syntax,
             source,
         }
@@ -110,7 +133,38 @@ impl Tab {
 
     fn reparse(&mut self, source: String) {
         self.spans = Highlights(Arc::new(self.syntax.highlight(&source)));
+        self.mappings = self.syntax.mappings(&source);
         self.source = source;
+        self.problem = 0;
+    }
+
+    fn jump(&mut self, byte: usize) {
+        let prefix = &self.source[..byte];
+        let line = prefix.bytes().filter(|b| *b == b'\n').count();
+        let column = prefix.rsplit('\n').next().unwrap_or_default().len();
+        self.content.move_to(text_editor::Cursor {
+            position: text_editor::Position { line, column },
+            selection: None,
+        });
+    }
+
+    fn reveal(&mut self) -> Task<Message> {
+        let pos = self.content.cursor().position;
+        let size = self.viewport.get();
+        let column = self
+            .content
+            .line(pos.line)
+            .and_then(|line| line.text.get(..pos.column).map(|s| s.chars().count()))
+            .unwrap_or(0);
+        let x = GUTTER + column as f32 * CELL;
+        let y = PAD + pos.line as f32 * ROW;
+        self.scroll.x = self.scroll.x.min(x - GUTTER).max(x + PAD * 2. - size.width);
+        self.scroll.y = self
+            .scroll
+            .y
+            .min(y - PAD)
+            .max(y + ROW + PAD * 2. - size.height);
+        operation::scroll_to(SCROLL_ID, self.scroll)
     }
 
     fn restore(&mut self, redo: bool) {
@@ -131,11 +185,16 @@ impl Tab {
 pub struct Editor {
     tabs: [Tab; EXAMPLES.len()],
     active: usize,
+    providers: Vec<Arc<dyn Provider>>,
 }
 
 #[derive(Clone, Debug)]
 pub enum Message {
     Select(usize),
+    Inspect(ResourceId),
+    Scrolled(operation::AbsoluteOffset),
+    Problem(usize),
+    Apply(usize),
     Action(text_editor::Action),
     Undo,
     Redo,
@@ -161,19 +220,87 @@ fn binding(key: text_editor::KeyPress) -> Option<text_editor::Binding<Message>> 
 }
 
 impl Editor {
-    pub fn examples() -> Self {
+    pub fn examples(providers: Vec<Arc<dyn Provider>>) -> Self {
         Self {
             tabs: EXAMPLES.map(Tab::new),
             active: 0,
+            providers,
         }
     }
 
-    pub fn update(&mut self, message: Message) {
+    pub fn refresh(&mut self, store: &Store, backend: &BackendId) {
+        let tab = &mut self.tabs[self.active];
+        let doc = Document {
+            source: &tab.source,
+            mappings: &tab.mappings,
+            store,
+            backend,
+        };
+        tab.decorations = Decorations::collect(&doc, self.providers.iter().map(Arc::as_ref));
+        tab.problem = tab
+            .problem
+            .min(tab.decorations.diagnostics.len().saturating_sub(1));
+    }
+
+    pub fn update(
+        &mut self,
+        message: Message,
+        store: &Store,
+        backend: &BackendId,
+    ) -> Task<Message> {
+        let tab = &mut self.tabs[self.active];
+        let applying = matches!(message, Message::Apply(_));
+        let old = tab.spans.clone();
+        let cursor = tab.content.cursor();
         match message {
-            Message::Select(index) => self.active = index,
-            Message::Action(action) => self.tabs[self.active].perform(action),
-            Message::Undo => self.tabs[self.active].restore(false),
-            Message::Redo => self.tabs[self.active].restore(true),
+            Message::Inspect(_) => return Task::none(), // handled by the shell
+            Message::Scrolled(offset) => {
+                tab.scroll = offset;
+                return Task::none();
+            }
+            Message::Select(index) => {
+                self.active = index;
+                self.refresh(store, backend);
+                return operation::scroll_to(SCROLL_ID, self.tabs[index].scroll);
+            }
+            Message::Problem(index) => {
+                if let Some(d) = tab.decorations.diagnostics.get(index) {
+                    tab.problem = index;
+                    tab.jump(d.range.start);
+                    return Task::batch([tab.reveal(), operation::focus(INPUT_ID)]);
+                }
+            }
+            Message::Apply(index) => {
+                if let Some(d) = tab.decorations.diagnostics.get(index)
+                    && let Some(fix) = &d.fix
+                {
+                    let mut source = tab.source.clone();
+                    source.replace_range(d.range.clone(), &fix.replacement);
+                    let end = d.range.start + fix.replacement.len();
+                    if tab.history.record(&source, cursor) {
+                        tab.content = text_editor::Content::with_text(&source);
+                        tab.reparse(source);
+                        tab.jump(end);
+                    }
+                }
+            }
+            Message::Action(action) => tab.perform(action),
+            Message::Undo => tab.restore(false),
+            Message::Redo => tab.restore(true),
+        }
+        let changed = old != tab.spans;
+        let task = if changed || cursor != tab.content.cursor() {
+            tab.reveal()
+        } else {
+            Task::none()
+        };
+        if changed {
+            self.refresh(store, backend);
+        }
+        if applying && changed {
+            Task::batch([task, operation::focus(INPUT_ID)])
+        } else {
+            task
         }
     }
 
@@ -211,24 +338,79 @@ impl Editor {
             );
         }
         let tab = &self.tabs[self.active];
-        let editor = text_editor(&tab.content)
-            .height(Fill)
-            .padding(U * 3.)
-            .font(Font::with_name(T.fonts.code_family))
-            .size(T.fonts.code_size)
-            .line_height(iced::widget::text::LineHeight::Absolute(
-                T.sizes.log_row.into(),
-            ))
-            .highlight_with::<Lines>(tab.spans.clone(), format_token)
-            .style(|_, _| text_editor::Style {
-                background: color(T.bg.editor).into(),
-                border: Default::default(),
-                placeholder: color(T.text.muted),
-                value: color(T.text.editor),
-                selection: color(T.bg.selection),
+        let diagnostics = &tab.decorations.diagnostics;
+        if !diagnostics.is_empty() {
+            tabs = tabs.push(Space::new().width(Fill)).push(
+                button(
+                    text(format!(
+                        "{} warning{}",
+                        diagnostics.len(),
+                        if diagnostics.len() == 1 { "" } else { "s" }
+                    ))
+                    .size(T.fonts.log_size)
+                    .color(color(T.status.warn)),
+                )
+                .style(button::text)
+                .on_press(Message::Problem(tab.problem)),
+            );
+        }
+        let editor = responsive(move |size| {
+            tab.viewport.set(size);
+            let columns = tab
+                .source
+                .lines()
+                .enumerate()
+                .map(|(index, line)| {
+                    let hint = tab
+                        .decorations
+                        .inlays
+                        .iter()
+                        .find(|hint| hint.line == index);
+                    line.chars().count() + hint.map_or(0, |h| h.text.chars().count() + 4)
+                })
+                .max()
+                .unwrap_or_default();
+            let width = size.width.max(GUTTER + PAD * 2. + CELL * columns as f32);
+            // The scrollable owns both axes. Paint annotations over the unwrapped
+            // document so that text, hit testing and warnings scroll together.
+            let input = text_editor(&tab.content)
+                .id(INPUT_ID)
+                .width(width)
+                .wrapping(text::Wrapping::None)
+                .padding(iced::Padding::new(PAD).left(GUTTER))
+                .font(Font::with_name(T.fonts.code_family))
+                .size(T.fonts.code_size)
+                .line_height(iced::widget::text::LineHeight::Absolute(
+                    T.sizes.log_row.into(),
+                ))
+                .highlight_with::<Lines>(tab.spans.clone(), format_token)
+                .style(|_, _| text_editor::Style {
+                    background: color(T.bg.editor).into(),
+                    border: Default::default(),
+                    placeholder: color(T.text.muted),
+                    value: color(T.text.editor),
+                    selection: color(T.bg.selection),
+                })
+                .key_binding(binding)
+                .on_action(Message::Action);
+            let layer = canvas(overlay::Overlay {
+                source: &tab.source,
+                decorations: &tab.decorations,
+                current: tab.content.cursor().position.line,
             })
-            .key_binding(binding)
-            .on_action(Message::Action);
+            .width(Fill)
+            .height(Fill);
+            scrollable(stack![input, layer].width(width))
+                .direction(scrollable::Direction::Both {
+                    horizontal: Default::default(),
+                    vertical: Default::default(),
+                })
+                .id(SCROLL_ID)
+                .width(Fill)
+                .height(Fill)
+                .on_scroll(|v| Message::Scrolled(v.absolute_offset()))
+                .into()
+        });
         let pos = tab.content.cursor().position;
         let path = tab.syntax.breadcrumb(&tab.source, pos.line, pos.column);
         let path = if path.is_empty() {
@@ -255,7 +437,48 @@ impl Editor {
         .padding([0., U * 3.])
         .height(T.sizes.status_bar)
         .align_y(Center);
-        container(column![tabs, editor, footer].height(Fill))
+        let mut body = column![
+            tabs,
+            container(editor)
+                .height(Fill)
+                .width(Fill)
+                .style(|_| container::Style::default().background(color(T.bg.editor)))
+        ];
+        if let Some(d) = diagnostics.get(tab.problem) {
+            let mut warning = row![
+                button(
+                    text(&d.message)
+                        .size(T.fonts.log_size)
+                        .color(color(T.text.primary))
+                )
+                .style(button::text)
+                .on_press(Message::Problem(tab.problem)),
+                Space::new().width(Fill),
+            ]
+            .align_y(Center)
+            .spacing(U)
+            .padding(U);
+            if diagnostics.len() > 1 {
+                warning = warning.push(
+                    button(text("Next").size(T.fonts.log_size))
+                        .style(button::text)
+                        .on_press(Message::Problem((tab.problem + 1) % diagnostics.len())),
+                );
+            }
+            if let Some(fix) = &d.fix {
+                warning = warning.push(
+                    button(
+                        text(&fix.title)
+                            .size(T.fonts.ui_size)
+                            .color(color(T.text.link_on_panel)),
+                    )
+                    .style(button::text)
+                    .on_press(Message::Apply(tab.problem)),
+                );
+            }
+            body = body.push(warning);
+        }
+        container(body.push(footer).height(Fill))
             .width(Length::FillPortion(2))
             .height(Fill)
             .style(|_| container::Style::default().background(color(T.bg.panel)))
@@ -269,26 +492,84 @@ mod tests {
     use text_editor::{Action, Edit};
 
     #[test]
+    fn demo_warning_tracks_edits_fixes_and_undo() {
+        use dockyard_core::{Backend, BackendEvent, FakeBackend};
+        let fake = FakeBackend::mockup(Default::default()).remove(0);
+        let store = Store::new(Default::default());
+        let backend = fake.id();
+        let mut editor = Editor::examples(vec![Arc::new(dockyard_compose::DemoServices)]);
+        for resource in &fake.data().resources {
+            store.apply(BackendEvent::Upsert(resource.clone()));
+        }
+        editor.refresh(&store, &backend);
+        assert!(editor.tabs[0].decorations.diagnostics.is_empty());
+        for stats in &fake.data().stats {
+            for sample in &stats.samples {
+                store.apply(BackendEvent::Stats(stats.resource.clone(), sample.clone()));
+            }
+        }
+        editor.refresh(&store, &backend);
+        let original = editor.tabs[0].source.clone();
+        let send = |editor: &mut Editor, message| {
+            let _ = editor.update(message, &store, &backend);
+        };
+        send(
+            &mut editor,
+            Message::Action(Action::Edit(Edit::Paste(Arc::new("# café\n".into())))),
+        );
+        send(&mut editor, Message::Problem(0));
+        let pos = editor.tabs[0].content.cursor().position;
+        assert_eq!(
+            pos.line,
+            original
+                .lines()
+                .position(|line| line.contains("mem_limit"))
+                .unwrap()
+                + 1
+        );
+        send(&mut editor, Message::Apply(0));
+        let expected = format!("# café\n{original}");
+        assert_eq!(editor.tabs[0].source, expected.replace("64m", "256m"));
+        assert!(editor.tabs[0].decorations.diagnostics.is_empty());
+        send(&mut editor, Message::Undo);
+        assert_eq!(editor.tabs[0].source, expected);
+        assert_eq!(editor.tabs[0].decorations.diagnostics.len(), 1);
+        send(&mut editor, Message::Select(1));
+        assert!(editor.tabs[1].decorations.gutters.is_empty());
+        assert!(editor.tabs[1].decorations.diagnostics.is_empty());
+        send(&mut editor, Message::Select(0));
+        send(&mut editor, Message::Redo);
+        assert!(editor.tabs[0].decorations.diagnostics.is_empty());
+    }
+
+    #[test]
     fn tabs_preserve_edits_selection_and_history() {
-        let mut editor = Editor::examples();
+        let mut editor = Editor::examples(vec![]);
+        let store = Store::new(Default::default());
+        let backend = BackendId("demo".into());
+        macro_rules! send {
+            ($msg:expr) => {
+                let _ = editor.update($msg, &store, &backend);
+            };
+        }
         let yaml = editor.tabs[0].source.clone();
-        editor.update(Message::Action(Action::SelectAll));
-        editor.update(Message::Action(Action::Edit(Edit::Paste(Arc::new(
+        send!(Message::Action(Action::SelectAll));
+        send!(Message::Action(Action::Edit(Edit::Paste(Arc::new(
             "app: café".into(),
         )))));
         assert_eq!(editor.tabs[0].source, "app: café");
         assert!(editor.tabs[0].history.is_dirty());
         let cursor = editor.tabs[0].content.cursor();
-        editor.update(Message::Select(1));
+        send!(Message::Select(1));
         assert!(editor.tabs[1].source.starts_with("FROM"));
-        editor.update(Message::Undo);
+        send!(Message::Undo);
         assert!(!editor.tabs[1].history.is_dirty());
-        editor.update(Message::Select(0));
+        send!(Message::Select(0));
         assert_eq!(editor.tabs[0].content.cursor(), cursor);
-        editor.update(Message::Undo);
+        send!(Message::Undo);
         assert_eq!(editor.tabs[0].source, yaml);
         assert!(!editor.tabs[0].history.is_dirty());
-        editor.update(Message::Redo);
+        send!(Message::Redo);
         assert_eq!(editor.tabs[0].content.text(), "app: café");
         assert_eq!(editor.tabs[0].content.cursor(), cursor);
     }

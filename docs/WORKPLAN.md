@@ -30,7 +30,8 @@ kinds only; exec terminals. Nobody edits another workstream's crate, only the co
 
 - [x] Editor foundation on FakeBackend with in-memory YAML and Dockerfile tabs, tree-sitter
       highlighting, Ropey history and YAML breadcrumbs
-- [ ] Editor extension hooks for gutter icons, inlays, diagnostics and quick fixes
+- [x] Editor extension hooks for gutter icons, inlays, diagnostics and quick fixes, exercised
+      on the FakeBackend Compose example with read-only service selection and an in-memory fix
 - [ ] YAML language server integration for validation and completion
 
 ## Phase 3: features that cross workstreams

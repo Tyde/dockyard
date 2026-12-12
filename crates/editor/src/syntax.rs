@@ -16,6 +16,13 @@ pub enum Token {
     Comment,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mapping {
+    pub path: Vec<String>,
+    pub line: usize,
+    pub value: Option<Range<usize>>,
+}
+
 pub struct Syntax {
     language: Language,
     parser: Parser,
@@ -136,6 +143,140 @@ impl Syntax {
         keys.reverse();
         keys
     }
+
+    /// Return YAML mapping entries with their nested key paths and scalar value spans.
+    pub fn mappings(&self, source: &str) -> Vec<Mapping> {
+        if self.language == Language::Dockerfile {
+            return Vec::new();
+        }
+        let Some(tree) = self.tree.as_ref() else {
+            return Vec::new();
+        };
+        let mut mappings = Vec::new();
+        collect_mappings(tree.root_node(), source, &mut Vec::new(), &mut mappings);
+        mappings
+    }
+}
+
+fn collect_mappings(
+    node: tree_sitter::Node<'_>,
+    source: &str,
+    ancestors: &mut Vec<String>,
+    output: &mut Vec<Mapping>,
+) {
+    if matches!(node.kind(), "block_mapping_pair" | "flow_pair")
+        && let Some(key) = node.child_by_field_name("key")
+    {
+        let key_text = source.get(key.byte_range()).unwrap_or_default();
+        let decoded = decode_key(key_text);
+        ancestors.push(decoded);
+        let value = node
+            .child_by_field_name("value")
+            .and_then(single_line_scalar)
+            .map(|scalar| scalar.byte_range());
+        output.push(Mapping {
+            path: ancestors.clone(),
+            line: key.start_position().row,
+            value,
+        });
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            collect_mappings(child, source, ancestors, output);
+        }
+        ancestors.pop();
+        return;
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_mappings(child, source, ancestors, output);
+    }
+}
+
+fn single_line_scalar<'tree>(
+    mut node: tree_sitter::Node<'tree>,
+) -> Option<tree_sitter::Node<'tree>> {
+    loop {
+        match node.kind() {
+            "string_scalar"
+            | "integer_scalar"
+            | "float_scalar"
+            | "boolean_scalar"
+            | "null_scalar"
+            | "double_quote_scalar"
+            | "single_quote_scalar" => {
+                return (node.start_position().row == node.end_position().row).then_some(node);
+            }
+            "block_scalar" | "block_mapping" | "block_sequence" | "flow_mapping"
+            | "flow_sequence" | "comment" => return None,
+            _ => {}
+        }
+        let mut cursor = node.walk();
+        let named: Vec<_> = node.named_children(&mut cursor).collect();
+        if named.len() != 1 {
+            return None;
+        }
+        node = named[0];
+    }
+}
+
+fn decode_key(text: &str) -> String {
+    if let Some(inner) = text.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return inner.replace("''", "'");
+    }
+    if let Some(inner) = text.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut decoded = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch != '\\' {
+                decoded.push(ch);
+                continue;
+            }
+            match chars.next() {
+                Some('0') => decoded.push('\0'),
+                Some('a') => decoded.push('\u{0007}'),
+                Some('b') => decoded.push('\u{0008}'),
+                Some('n') => decoded.push('\n'),
+                Some('r') => decoded.push('\r'),
+                Some('t') => decoded.push('\t'),
+                Some('v') => decoded.push('\u{000b}'),
+                Some('f') => decoded.push('\u{000c}'),
+                Some('e') => decoded.push('\u{001b}'),
+                Some('"') => decoded.push('"'),
+                Some('/') => decoded.push('/'),
+                Some('\\') => decoded.push('\\'),
+                Some('N') => decoded.push('\u{0085}'),
+                Some('_') => decoded.push('\u{00a0}'),
+                Some('L') => decoded.push('\u{2028}'),
+                Some('P') => decoded.push('\u{2029}'),
+                Some(code @ ('x' | 'u' | 'U')) => {
+                    let digits = match code {
+                        'x' => 2,
+                        'u' => 4,
+                        _ => 8,
+                    };
+                    let hex: String = chars.by_ref().take(digits).collect();
+                    if hex.len() == digits
+                        && let Ok(value) = u32::from_str_radix(&hex, 16)
+                        && let Some(ch) = char::from_u32(value)
+                    {
+                        decoded.push(ch);
+                    } else {
+                        decoded.push('\\');
+                        decoded.push(code);
+                        decoded.push_str(&hex);
+                    }
+                }
+                Some(escaped) => {
+                    decoded.push('\\');
+                    decoded.push(escaped);
+                }
+                None => decoded.push('\\'),
+            }
+        }
+        return decoded;
+    }
+    text.to_owned()
 }
 
 fn line_starts(source: &str) -> Vec<usize> {
@@ -210,5 +351,68 @@ mod tests {
             ["services", "api", "image"]
         );
         assert_eq!(syntax.breadcrumb(source, 0, 0), ["services"]);
+    }
+
+    #[test]
+    fn mappings_include_nested_and_flow_pairs_with_scalar_spans() {
+        let source = "services:\n  \"api\\u0022v1\":\n    image: shop/api:1.14.2\n    ports: [\"8080:8080\"]\n  inline: {enabled: true, retries: 3}\n";
+        let mut syntax = Syntax::new(Language::Yaml);
+        syntax.highlight(source);
+        let mappings = syntax.mappings(source);
+        let image = mappings
+            .iter()
+            .find(|mapping| mapping.path.last().is_some_and(|key| key == "image"))
+            .unwrap();
+        assert_eq!(image.path, ["services", "api\"v1", "image"]);
+        assert_eq!(image.line, 2);
+        assert_eq!(
+            image.value.as_ref().map(|range| &source[range.clone()]),
+            Some("shop/api:1.14.2")
+        );
+        let enabled = mappings
+            .iter()
+            .find(|mapping| mapping.path.last().is_some_and(|key| key == "enabled"))
+            .unwrap();
+        assert_eq!(enabled.path, ["services", "inline", "enabled"]);
+        assert_eq!(
+            enabled.value.as_ref().map(|range| &source[range.clone()]),
+            Some("true")
+        );
+        let retries = mappings
+            .iter()
+            .find(|mapping| mapping.path.last().is_some_and(|key| key == "retries"))
+            .unwrap();
+        assert_eq!(
+            retries.value.as_ref().map(|range| &source[range.clone()]),
+            Some("3")
+        );
+        let ports = mappings
+            .iter()
+            .find(|mapping| mapping.path.last().is_some_and(|key| key == "ports"))
+            .unwrap();
+        assert_eq!(ports.value, None);
+    }
+
+    #[test]
+    fn mappings_ignore_comments_and_multiline_values_and_dockerfiles() {
+        let source = "# fake: key\nnotes: |\n  text: still content\nreal: value # ignored: too\n";
+        let mut syntax = Syntax::new(Language::Yaml);
+        syntax.highlight(source);
+        let mappings = syntax.mappings(source);
+        assert_eq!(mappings.len(), 2);
+        assert_eq!(mappings[0].path, ["notes"]);
+        assert_eq!(mappings[0].value, None);
+        assert_eq!(mappings[1].path, ["real"]);
+        assert_eq!(
+            mappings[1]
+                .value
+                .as_ref()
+                .map(|range| &source[range.clone()]),
+            Some("value")
+        );
+
+        let mut dockerfile = Syntax::new(Language::Dockerfile);
+        dockerfile.highlight("FROM alpine\n");
+        assert!(dockerfile.mappings("FROM alpine\n").is_empty());
     }
 }

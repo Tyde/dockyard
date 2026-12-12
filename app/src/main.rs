@@ -50,7 +50,11 @@ fn run(backend: impl Backend + 'static, mode: Mode) -> Result<()> {
     rt.spawn(async move { backend.run(sink, crx).await });
     match mode {
         Mode::Live => dockyard_ui::run(store, id),
-        Mode::Demo => dockyard_ui::run_demo(store, id),
+        Mode::Demo => dockyard_ui::run_demo_with(
+            store,
+            id,
+            vec![std::sync::Arc::new(dockyard_compose::DemoServices)],
+        ),
     }
     .context("opening Dockyard")
 }

@@ -86,6 +86,7 @@ name = "app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "dockyard-compose",
  "dockyard-core",
  "dockyard-docker",
  "dockyard-ui",
@@ -594,6 +595,11 @@ dependencies = [
 [[package]]
 name = "dockyard-compose"
 version = "0.1.0"
+dependencies = [
+ "dockyard-core",
+ "dockyard-diagnostics",
+ "dockyard-editor",
+]
 
 [[package]]
 name = "dockyard-core"
@@ -632,6 +638,7 @@ dependencies = [
 name = "dockyard-editor"
 version = "0.1.0"
 dependencies = [
+ "dockyard-core",
  "ropey",
  "tree-sitter",
  "tree-sitter-containerfile",
@@ -650,6 +657,7 @@ version = "0.1.0"
 name = "dockyard-ui"
 version = "0.1.0"
 dependencies = [
+ "dockyard-compose",
  "dockyard-core",
  "dockyard-editor",
  "iced",

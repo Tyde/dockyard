@@ -4,19 +4,27 @@ use iced::widget::{Space, button, canvas, column, container, row, text, tooltip}
 use iced::{Center, Element, Fill, Font, Point, Size, Task};
 use tokio::sync::broadcast::error::TryRecvError;
 
+use dockyard_editor::Provider;
+use std::sync::Arc;
+type Providers = Vec<Arc<dyn Provider>>;
+
 const U: f32 = T.sizes.unit;
 
 pub fn run(store: Store, backend: BackendId) -> iced::Result {
-    open(store, backend, false)
+    open(store, backend, None)
 }
 
 pub fn run_demo(store: Store, backend: BackendId) -> iced::Result {
-    open(store, backend, true)
+    open(store, backend, Some(vec![]))
 }
 
-fn open(store: Store, backend: BackendId, demo: bool) -> iced::Result {
+pub fn run_demo_with(store: Store, backend: BackendId, providers: Providers) -> iced::Result {
+    open(store, backend, Some(providers))
+}
+
+fn open(store: Store, backend: BackendId, demo: Option<Providers>) -> iced::Result {
     iced::application(
-        move || Shell::boot(store.clone(), backend.clone(), demo),
+        move || Shell::boot(store.clone(), backend.clone(), demo.clone()),
         Shell::update,
         Shell::view,
     )
@@ -67,10 +75,11 @@ enum Message {
 }
 
 impl Shell {
-    fn boot(store: Store, backend: BackendId, demo: bool) -> (Self, Task<Message>) {
+    fn boot(store: Store, backend: BackendId, demo: Option<Providers>) -> (Self, Task<Message>) {
         let rx = store.subscribe();
         // Wake on changes and coalesce bursts to one view update per frame.
-        let changes = iced::futures::stream::unfold(rx, |mut rx| async move {
+        let demo_enabled = demo.is_some();
+        let changes = iced::futures::stream::unfold(rx, move |mut rx| async move {
             let first = rx.recv().await;
             if matches!(first, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
                 return None;
@@ -81,6 +90,10 @@ impl Shell {
             let mut change = first.ok();
             loop {
                 match change {
+                    Some(StoreChange::Stats(_)) if demo_enabled => {
+                        resources = true;
+                        break;
+                    }
                     Some(StoreChange::Stats(_) | StoreChange::CommandDone(_)) => {}
                     Some(StoreChange::Logs(_)) => logs = true,
                     _ => {
@@ -103,7 +116,7 @@ impl Shell {
             Self {
                 store,
                 backend,
-                editor: demo.then(editor::Editor::examples),
+                editor: demo.map(editor::Editor::examples),
                 tree: Default::default(),
                 logs: Default::default(),
                 selected: None,
@@ -120,9 +133,14 @@ impl Shell {
             ]),
         )
     }
-    fn update(&mut self, msg: Message) {
+    fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
             Message::Refresh { resources, logs } => {
+                if let Some(editor) = &mut self.editor
+                    && resources
+                {
+                    editor.refresh(&self.store, &self.backend);
+                }
                 if resources {
                     self.tree.refresh(&self.store, &self.backend);
                     self.counts = counts(&self.store, &self.backend);
@@ -146,9 +164,17 @@ impl Shell {
                     self.logs.refresh(&self.store, &self.backend)
                 }
             }
+            Message::Editor(editor::Message::Inspect(id)) => {
+                if self.store.get(&id).is_some() {
+                    self.logs.select(&self.store, Some(&id));
+                    self.selected = Some(id);
+                }
+            }
             Message::Editor(msg) => {
                 if let Some(editor) = &mut self.editor {
-                    editor.update(msg);
+                    return editor
+                        .update(msg, &self.store, &self.backend)
+                        .map(Message::Editor);
                 }
             }
             Message::Tree(msg) => {
@@ -169,6 +195,7 @@ impl Shell {
                 self.tree.focus_kind(kind);
             }
         }
+        Task::none()
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -455,16 +482,16 @@ mod tests {
         for snapshot in &backend.data().resources {
             store.apply(BackendEvent::Upsert(snapshot.clone()));
         }
-        let (mut shell, _) = Shell::boot(store.clone(), backend.id(), true);
+        let (mut shell, _) = Shell::boot(store.clone(), backend.id(), Some(vec![]));
         let refresh = Message::Refresh {
             resources: true,
             logs: true,
         };
-        shell.update(refresh.clone());
+        let _ = shell.update(refresh.clone());
         assert_eq!(shell.counts, "3 running · 1 exited · 1 restarting");
         let selected = shell.selected.clone().unwrap();
         store.apply(BackendEvent::Removed(selected.clone()));
-        shell.update(refresh);
+        let _ = shell.update(refresh);
         assert_ne!(shell.selected, Some(selected));
     }
 }

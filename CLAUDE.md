@@ -11,7 +11,7 @@ workflow of a JetBrains IDE (New UI, dark theme). Working name: **Dockyard**.
 - `design/mockup.html`: the reference screen (open it in a browser). Match it.
 
 ## Current phase
-**Phase 2, editor workstream.** The FakeBackend workspace has editable YAML and Dockerfile examples with syntax highlighting, undo/redo and YAML breadcrumbs. Changes stay in memory. Live Docker remains read-only.
+**Phase 2, editor workstream.** The FakeBackend editor supports YAML and Dockerfile tabs, syntax highlighting, undo/redo and YAML breadcrumbs. The Compose example has service navigation, inline status and an undoable memory-limit fix. Changes stay in memory. Live Docker remains read-only.
 Update this line when the phase changes.
 
 ## Ground rules

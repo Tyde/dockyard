@@ -1,4 +1,4 @@
-name: shop-platform
+name: dev-stack
 
 services:
   api:
