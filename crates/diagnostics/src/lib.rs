@@ -2,7 +2,9 @@
 
 pub mod container;
 
-pub use container::{Finding, FindingKind, RestartHistory, Severity, container_findings, worst};
+pub use container::{
+    Finding, FindingKind, RestartHistory, Severity, container_findings, exit_phrase, worst,
+};
 
 const MIB: u64 = 1024 * 1024;
 

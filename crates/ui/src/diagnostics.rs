@@ -79,7 +79,15 @@ impl Diagnostics {
         store: &Store,
         except: Option<&ResourceId>,
     ) -> Option<(ResourceId, &Finding)> {
-        self.worst_of(store, self.findings.keys().filter(|id| Some(*id) != except))
+        let candidates = self
+            .findings
+            .iter()
+            .filter(|(id, found)| {
+                Some(*id) != except && found.iter().any(|f| f.severity >= Severity::Error)
+            })
+            .map(|(id, _)| id);
+        self.worst_of(store, candidates)
+            .filter(|(_, f)| f.severity >= Severity::Error)
     }
 }
 
@@ -107,10 +115,34 @@ mod tests {
     }
 
     #[test]
+    fn worst_elsewhere_ignores_warning_only_containers() {
+        let (store, backend) = fixture();
+        let mut diagnostics = Diagnostics::default();
+        diagnostics.refresh(&store, &backend, "2026-12-11T00:00:00Z".parse().unwrap());
+        let redis = container(&store, &backend, "redis-1");
+        let worker = container(&store, &backend, "worker-1");
+        let warn = Finding {
+            kind: FindingKind::ExitedWithError,
+            severity: Severity::Warning,
+            short: "exited 1".into(),
+            title: "old".into(),
+            evidence: Vec::new(),
+            suggestion: None,
+        };
+        diagnostics
+            .findings
+            .insert(redis.clone(), vec![warn.clone()]);
+        diagnostics.findings.insert(worker.clone(), vec![warn]);
+        assert!(diagnostics.worst_elsewhere(&store, None).is_none());
+        // descendants still see warnings
+        assert!(diagnostics.worst_of(&store, [&redis]).is_some());
+    }
+
+    #[test]
     fn fixture_findings_and_removal() {
         let (store, backend) = fixture();
         let mut diagnostics = Diagnostics::default();
-        diagnostics.refresh(&store, &backend, jiff::Timestamp::now());
+        diagnostics.refresh(&store, &backend, "2026-12-11T00:00:00Z".parse().unwrap());
         let redis = container(&store, &backend, "redis-1");
         let worker = container(&store, &backend, "worker-1");
         assert_eq!(
@@ -129,7 +161,7 @@ mod tests {
         let (other, _) = diagnostics.worst_elsewhere(&store, Some(&redis)).unwrap();
         assert_eq!(other, worker);
         store.apply(BackendEvent::Removed(redis.clone()));
-        diagnostics.refresh(&store, &backend, jiff::Timestamp::now());
+        diagnostics.refresh(&store, &backend, "2026-12-11T00:00:00Z".parse().unwrap());
         assert!(diagnostics.for_resource(&redis).is_empty());
         assert!(!diagnostics.for_resource(&worker).is_empty());
     }

@@ -11,6 +11,56 @@ const HISTORY_CAP: usize = 32;
 const HISTORY_SPAN: SignedDuration = SignedDuration::from_mins(30);
 const LOOP_WINDOW: SignedDuration = SignedDuration::from_mins(10);
 const PRESSURE_WINDOW: SignedDuration = SignedDuration::from_secs(30);
+/// Exits older than this are downgraded one severity step.
+const RECENT_EXIT: SignedDuration = SignedDuration::from_hours(24);
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+fn plural(n: i64, unit: &str) -> String {
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+}
+
+/// Readable phrase for when a container exited, relative to `now`.
+/// Returns `None` when `finished_at` is not a valid RFC 3339 timestamp.
+pub fn exit_phrase(finished_at: &str, now: Timestamp) -> Option<String> {
+    let at: Timestamp = finished_at.parse().ok()?;
+    let age = now.duration_since(at);
+    let secs = age.as_secs();
+    Some(if secs < 60 {
+        "Exited just now".to_string()
+    } else if secs < 3600 {
+        format!("Exited {}", plural(secs / 60, "minute"))
+    } else if secs < 86_400 {
+        format!("Exited {}", plural(secs / 3600, "hour"))
+    } else if secs < 30 * 86_400 {
+        format!("Exited {}", plural(secs / 86_400, "day"))
+    } else {
+        let date = jiff::tz::Offset::UTC.to_datetime(at).date();
+        format!(
+            "Exited on {} {} {}",
+            date.day(),
+            MONTHS[date.month() as usize - 1],
+            date.year()
+        )
+    })
+}
+
+/// True when the container exited more than 24 hours before `now`.
+fn exited_long_ago(finished_at: Option<&str>, now: Timestamp) -> bool {
+    finished_at
+        .and_then(|f| f.parse::<Timestamp>().ok())
+        .is_some_and(|at| now.duration_since(at) > RECENT_EXIT)
+}
+
+fn downgrade(severity: Severity, old: bool) -> Severity {
+    match (severity, old) {
+        (Severity::Error, true) => Severity::Warning,
+        (Severity::Warning, true) => Severity::Info,
+        (s, _) => s,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Severity {
@@ -127,6 +177,8 @@ pub fn container_findings(
     let limit = get_u64(d, "mem_limit_bytes").filter(|l| *l > 0);
     let restart_count = get_u64(d, "restart_count");
     let policy = get_str(d, "restart");
+    let finished_at = get_str(d, "finished_at");
+    let old_exit = exited.is_some() && exited_long_ago(finished_at, now);
     let mut out = Vec::new();
 
     // 1. OOM
@@ -146,7 +198,7 @@ pub fn container_findings(
         }
         out.push(Finding {
             kind: FindingKind::OomKilled,
-            severity: Severity::Error,
+            severity: downgrade(Severity::Error, old_exit),
             short: "OOM killed".into(),
             title: "The kernel OOM killer stopped this container.".into(),
             evidence: ev,
@@ -222,7 +274,7 @@ pub fn container_findings(
         if code == 137 {
             out.push(Finding {
                 kind: FindingKind::KilledBySignal,
-                severity: Severity::Warning,
+                severity: downgrade(Severity::Warning, old_exit),
                 short: "killed (137)".into(),
                 title: "The container received SIGKILL.".into(),
                 evidence: vec![
@@ -236,12 +288,12 @@ pub fn container_findings(
             if let Some(e) = get_str(d, "state_error") {
                 ev.push(format!("Docker reported: {e}"));
             }
-            if let Some(f) = get_str(d, "finished_at") {
-                ev.push(format!("Finished at {f}"));
+            if let Some(phrase) = finished_at.and_then(|f| exit_phrase(f, now)) {
+                ev.push(phrase);
             }
             out.push(Finding {
                 kind: FindingKind::ExitedWithError,
-                severity: Severity::Error,
+                severity: downgrade(Severity::Error, old_exit),
                 short: format!("exited {code}"),
                 title: format!("The main process exited with code {code}."),
                 evidence: ev,
@@ -458,6 +510,54 @@ mod tests {
         assert_eq!(f[0].short, "exited 2");
         assert_eq!(f[0].title, "The main process exited with code 2.");
         assert_eq!(f[0].evidence.len(), 2);
+    }
+
+    fn exited_at(code: i64, oom: bool, finished: &str) -> ResourceSnapshot {
+        snap(
+            Health::Exited { code, oom },
+            json!({"finished_at": finished}),
+        )
+    }
+
+    #[test]
+    fn old_exits_are_downgraded_after_24_hours() {
+        let at = |secs: i64| t(secs).to_string();
+        let h = 3600;
+        let err = run(&exited_at(1, false, &at(-23 * h)), &[]);
+        assert_eq!(err[0].severity, Severity::Error);
+        let err = run(&exited_at(1, false, &at(-25 * h)), &[]);
+        assert_eq!(err[0].severity, Severity::Warning);
+        let oom = run(&exited_at(137, true, &at(-25 * h)), &[]);
+        assert_eq!(oom[0].severity, Severity::Warning);
+        let oom = run(&exited_at(137, true, &at(-23 * h)), &[]);
+        assert_eq!(oom[0].severity, Severity::Error);
+        let sig = run(&exited_at(137, false, &at(-25 * h)), &[]);
+        assert_eq!(sig[0].severity, Severity::Info);
+        let sig = run(&exited_at(137, false, &at(-23 * h)), &[]);
+        assert_eq!(sig[0].severity, Severity::Warning);
+        // unknown or unparseable time: no downgrade
+        let unknown = run(&exited_at(1, false, "garbage"), &[]);
+        assert_eq!(unknown[0].severity, Severity::Error);
+        assert_eq!(unknown[0].evidence.len(), 0);
+    }
+
+    #[test]
+    fn exit_phrase_buckets() {
+        let p = |secs: i64| exit_phrase(&t(-secs).to_string(), t(0)).unwrap();
+        assert_eq!(p(30), "Exited just now");
+        assert_eq!(p(60), "Exited 1 minute ago");
+        assert_eq!(p(5 * 60), "Exited 5 minutes ago");
+        assert_eq!(p(3600), "Exited 1 hour ago");
+        assert_eq!(p(7 * 3600), "Exited 7 hours ago");
+        assert_eq!(p(86_400), "Exited 1 day ago");
+        assert_eq!(p(3 * 86_400), "Exited 3 days ago");
+        assert_eq!(p(29 * 86_400), "Exited 29 days ago");
+        let old = exit_phrase(
+            "2026-10-29T20:02:26.184919216Z",
+            Timestamp::from_second(1_800_000_000).unwrap(),
+        );
+        assert_eq!(old.as_deref(), Some("Exited on 29 Oct 2026"));
+        assert_eq!(exit_phrase("nope", t(0)), None);
     }
 
     #[test]
@@ -721,7 +821,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let history = RestartHistory::default();
-        let now = Timestamp::now();
+        let now = "2026-12-11T00:00:00Z".parse::<Timestamp>().unwrap();
         let mut seen = 0;
         for id in store.by_kind(&backend(), ResourceKind::Container) {
             let snap = store.get(&id).unwrap();

@@ -101,6 +101,32 @@ impl FakeBackend {
         &self.data
     }
 
+    /// Shifts container `started_at` and `finished_at` details so the latest one is `now`.
+    /// Keeps the simulated exits recent however long ago the fixture was written.
+    pub fn with_recent_times(mut self, now: jiff::Timestamp) -> Self {
+        const KEYS: [&str; 2] = ["started_at", "finished_at"];
+        let stamp = |v: &serde_json::Value| v.as_str()?.parse::<jiff::Timestamp>().ok();
+        let latest = self
+            .data
+            .resources
+            .iter()
+            .flat_map(|r| KEYS.iter().filter_map(|k| r.detail.get(*k).and_then(stamp)))
+            .max();
+        let Some(shift) = latest.and_then(|l| now.since(l).ok()) else {
+            return self;
+        };
+        for r in &mut self.data.resources {
+            for key in KEYS {
+                if let Some(at) = r.detail.get(key).and_then(stamp)
+                    && let Ok(moved) = at.checked_add(shift)
+                {
+                    r.detail[key] = serde_json::Value::String(moved.to_string());
+                }
+            }
+        }
+        self
+    }
+
     /// Applies a command to `state` and returns the events to publish before `CommandDone`.
     fn apply_command(
         &self,
@@ -682,6 +708,24 @@ async fn handle_shell_command(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recent_times_move_the_latest_fixture_time_to_now() {
+        let now: jiff::Timestamp = "2030-01-01T00:00:00Z".parse().unwrap();
+        let fake = FakeBackend::mockup(Default::default())
+            .remove(0)
+            .with_recent_times(now);
+        let times: Vec<jiff::Timestamp> = fake
+            .data()
+            .resources
+            .iter()
+            .flat_map(|r| ["started_at", "finished_at"].map(|k| r.detail.get(k).cloned()))
+            .flatten()
+            .filter_map(|v| v.as_str()?.parse().ok())
+            .collect();
+        assert_eq!(times.iter().max(), Some(&now));
+        assert!(times.iter().all(|t| *t <= now));
+    }
+
     use std::sync::Arc;
 
     use super::*;

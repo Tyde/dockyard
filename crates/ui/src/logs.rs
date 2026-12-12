@@ -440,6 +440,62 @@ fn source_label(name: &str) -> String {
     }
 }
 
+/// Hides a leading timestamp that repeats the row's own time column. Display only.
+fn without_leading_timestamp(text: &str) -> &str {
+    let b = text.as_bytes();
+    let digits =
+        |at: usize, n: usize| b.len() >= at + n && b[at..at + n].iter().all(u8::is_ascii_digit);
+    if !(digits(0, 4)
+        && digits(5, 2)
+        && digits(8, 2)
+        && digits(11, 2)
+        && digits(14, 2)
+        && digits(17, 2))
+    {
+        return text;
+    }
+    let sep = b[4];
+    if !matches!(sep, b'-' | b'/') || b[7] != sep || b[13] != b':' || b[16] != b':' {
+        return text;
+    }
+    if !(b[10] == b' ' || (b[10] == b'T' && sep == b'-')) {
+        return text;
+    }
+    let mut end = 19;
+    if b.get(end) == Some(&b'.') {
+        end += 1;
+        let start = end;
+        while b.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+        if end == start {
+            return text;
+        }
+    }
+    let rest = &text[end..];
+    let zone = if rest.starts_with(" UTC") {
+        4
+    } else if rest.starts_with(" Z") || rest.starts_with('Z') {
+        rest.find('Z').map_or(0, |i| i + 1)
+    } else if matches!(b.get(end), Some(b'+' | b'-')) && digits(end + 1, 2) {
+        if b.get(end + 3) == Some(&b':') && digits(end + 4, 2) {
+            6
+        } else if digits(end + 3, 2) {
+            5
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let rest = &text[end + zone..];
+    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        rest.trim_start()
+    } else {
+        text
+    }
+}
+
 struct LogRows<'a> {
     entries: &'a [Entry],
     hits: &'a [usize],
@@ -577,7 +633,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for LogRows<'_> {
                     ),
                     (level, level_x, 5.0 * cw, level_color),
                     (
-                        entry.line.text.clone(),
+                        without_leading_timestamp(&entry.line.text).to_owned(),
                         message_x,
                         (b.x + b.width - message_x).max(0.0),
                         T.text.primary,
@@ -613,6 +669,27 @@ mod tests {
     use dockyard_core::{
         BackendEvent, Health, LogStream, ResourceKind, ResourceSnapshot, StoreConfig,
     };
+
+    #[test]
+    fn leading_timestamps_are_hidden_for_display_only() {
+        for (input, shown) in [
+            ("2026-12-12 15:56:36.455 UTC [64] LOG:  x", "[64] LOG:  x"),
+            ("2026-12-12 15:56:36 started", "started"),
+            ("2026-12-12 15:56:36.1 Z hi", "hi"),
+            ("2026-12-12T15:56:36.455Z hello", "hello"),
+            ("2026-12-12T15:56:36+02:00 hello", "hello"),
+            ("2026-12-12T15:56:36-0500 hello", "hello"),
+            ("2026/12/12 10:00:00 [error] x", "[error] x"),
+            ("2026-12-12 15:56:36", ""),
+            ("2026-12-12 15:56:36x nope", "2026-12-12 15:56:36x nope"),
+            ("12:00:00 short", "12:00:00 short"),
+            ("2026-12-12 no time", "2026-12-12 no time"),
+            ("plain", "plain"),
+            ("é", "é"),
+        ] {
+            assert_eq!(without_leading_timestamp(input), shown, "{input}");
+        }
+    }
 
     #[test]
     fn source_labels_are_short_and_preserve_short_names() {

@@ -7,13 +7,16 @@ use dockyard_core::{
 use dockyard_editor::Provider;
 use iced::{
     Element, Fill, Length, Task,
-    widget::{Space, button, column, container, mouse_area, row, scrollable, text, tooltip},
+    widget::{button, column, container, row, scrollable, text, tooltip},
 };
 use std::sync::Arc;
 
 pub(crate) type ProviderFor = fn(String) -> Arc<dyn Provider>;
 
 const MAX_TABS: usize = 10;
+const MAX_FILE: usize = 28;
+const MAX_STACK: usize = 20;
+const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
 const GONE: &str = "This stack is no longer running on the host. Showing the last loaded files.";
 const OFFLINE: &str = "Disconnected. Showing the last loaded files.";
 const CHANGED: &str = "The stack changed. Choose Reload YAML to refresh.";
@@ -22,7 +25,10 @@ const U: f32 = T.sizes.unit;
 #[derive(Clone, Debug)]
 pub(crate) enum Message {
     Editor(CommandId, editor::Message),
+    /// Activates a stack that has no files yet.
     Activate(usize),
+    /// Activates a stack and selects one of its files.
+    Tab(usize, usize),
     Close(usize),
     Pin(usize),
 }
@@ -33,6 +39,7 @@ pub(crate) struct Preview {
     tabs: Vec<Project>,
     active: Option<usize>,
     clock: u64,
+    last_click: Option<(CommandId, std::time::Instant)>,
 }
 struct Project {
     id: ResourceId,
@@ -76,6 +83,7 @@ impl Preview {
             tabs: vec![],
             active: None,
             clock: 0,
+            last_click: None,
         }
     }
     pub fn visible(&self) -> bool {
@@ -104,6 +112,24 @@ impl Preview {
             self.clock += 1;
             p.activated = self.clock;
             self.active = Some(index);
+        }
+    }
+
+    /// Activates a stack; a second click on it in quick succession keeps it open.
+    fn click(&mut self, index: usize) {
+        self.activate(index);
+        let Some(p) = self.tabs.get_mut(index) else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if self
+            .last_click
+            .is_some_and(|(id, at)| id == p.request && now.duration_since(at) < DOUBLE_CLICK)
+        {
+            p.pinned = true;
+            self.last_click = None;
+        } else {
+            self.last_click = Some((p.request, now));
         }
     }
 
@@ -257,7 +283,21 @@ impl Preview {
 
     pub fn update(&mut self, msg: Message, store: &Store) -> (Option<ResourceId>, Task<Message>) {
         match msg {
-            Message::Activate(i) => self.activate(i),
+            Message::Activate(i) => self.click(i),
+            Message::Tab(i, file) => {
+                self.click(i);
+                if let Some(p) = self.tabs.get_mut(i)
+                    && let Some(editor) = &mut p.editor
+                {
+                    let id = p.request;
+                    return (
+                        None,
+                        editor
+                            .update(editor::Message::Select(file), store, &p.id.backend)
+                            .map(move |m| Message::Editor(id, m)),
+                    );
+                }
+            }
             Message::Close(i) => self.close(store, i),
             Message::Pin(i) => {
                 if let Some(p) = self.tabs.get_mut(i) {
@@ -283,94 +323,142 @@ impl Preview {
         (None, Task::none())
     }
 
+    /// One tab per file of every stack, in stack order. A stack without files yet gets a
+    /// single placeholder tab so it can still be activated and closed.
     fn strip(&self) -> Element<'_, Message> {
         let mut tabs = row![].align_y(iced::Alignment::Center);
         for (index, p) in self.tabs.iter().enumerate() {
-            let active = self.active == Some(index);
-            let label = column![
-                container(
-                    text(&p.id.key)
-                        .size(T.fonts.ui_size)
-                        .color(color(if p.pinned {
-                            T.text.primary
-                        } else {
-                            T.text.secondary
-                        }))
+            let stack_active = self.active == Some(index);
+            let names = p.editor.as_ref().map(editor::Editor::tab_names);
+            let names = names.unwrap_or_default();
+            let current = p.editor.as_ref().map_or(0, editor::Editor::active_tab);
+            let files = names.len().max(1);
+            for file in 0..files {
+                let active = stack_active && file == current;
+                let name = names.get(file).map(|n| {
+                    let base = n.rsplit('/').next().unwrap_or(n);
+                    let duplicate = names
+                        .iter()
+                        .enumerate()
+                        .any(|(i, o)| i != file && o.rsplit('/').next() == Some(base));
+                    shorten(if duplicate { n } else { base }, MAX_FILE)
+                });
+                let mut label = row![].align_y(iced::Alignment::Center);
+                let first = match &name {
+                    Some(name) => name.clone(),
+                    None => shorten(&p.id.key, MAX_FILE),
+                };
+                let mut file_text = text(first).size(T.fonts.ui_size);
+                if !p.pinned {
+                    file_text = file_text.color(color(T.text.secondary));
+                }
+                label = label.push(file_text);
+                if name.is_some() {
+                    label = label.push(
+                        text(format!(" · {}", shorten(&p.id.key, MAX_STACK)))
+                            .size(T.fonts.ui_size)
+                            .color(color(if active {
+                                T.text.secondary
+                            } else {
+                                T.text.muted
+                            })),
+                    );
+                }
+                let select = button(
+                    container(label)
+                        .padding([0., U * 3.])
+                        .center_y(T.sizes.panel_header - U / 2.),
                 )
-                .padding([0., U * 2.])
-                .center_y(T.sizes.panel_header - U / 2.),
-                container(Space::new())
-                    .width(Fill)
-                    .height(U / 2.)
-                    .style(
-                        move |_| container::Style::default().background(color(if active {
-                            T.border.accent
+                .padding(0)
+                .style(editor::tab_style(active))
+                .on_press(if name.is_some() {
+                    Message::Tab(index, file)
+                } else {
+                    Message::Activate(index)
+                });
+                let select: Element<'_, Message> = if p.pinned {
+                    select.into()
+                } else {
+                    tooltip(
+                        select,
+                        container(
+                            text("Preview · replaced by the next stack you select. Double-click to keep open.")
+                                .size(T.fonts.log_size),
+                        )
+                        .padding(U * 2.)
+                        .style(|_| container::Style::default().background(color(T.bg.hover))),
+                        tooltip::Position::Bottom,
+                    )
+                    .into()
+                };
+                let close: Element<'_, Message> = button(text("×").size(T.fonts.ui_size))
+                    .padding([0., U])
+                    .style(button::text)
+                    .on_press(Message::Close(index))
+                    .into();
+                let close = if files > 1 {
+                    tooltip(
+                        close,
+                        container(text(format!("Closes {}", p.id.key)).size(T.fonts.log_size))
+                            .padding(U * 2.)
+                            .style(|_| container::Style::default().background(color(T.bg.hover))),
+                        tooltip::Position::Bottom,
+                    )
+                    .into()
+                } else {
+                    close
+                };
+                tabs = tabs.push(
+                    container(column![
+                        row![select, close].align_y(iced::Alignment::Center),
+                        editor::tab_underline(active)
+                    ])
+                    .style(move |_| {
+                        container::Style::default().background(color(if active {
+                            T.bg.editor
                         } else {
                             T.bg.panel
                         }))
-                    )
-            ]
-            .width(Length::Shrink);
-            let label = mouse_area(label)
-                .on_press(Message::Activate(index))
-                .on_double_click(Message::Pin(index));
-            let label: Element<'_, Message> = if p.pinned {
-                label.into()
-            } else {
-                tooltip(
-                    label,
-                    container(
-                        text("Preview · replaced by the next stack you select. Double-click to keep open.")
-                            .size(T.fonts.log_size),
-                    )
-                    .padding(U * 2.)
-                    .style(|_| container::Style::default().background(color(T.bg.hover))),
-                    tooltip::Position::Bottom,
-                )
-                .into()
-            };
-            let close = button(text("×").size(T.fonts.ui_size))
-                .padding([0., U])
-                .style(button::text)
-                .on_press(Message::Close(index));
-            tabs = tabs.push(
-                container(row![label, close].align_y(iced::Alignment::Center)).style(move |_| {
-                    container::Style::default().background(color(if active {
-                        T.bg.editor
-                    } else {
-                        T.bg.panel
-                    }))
-                }),
-            );
+                    }),
+                );
+            }
         }
-        scrollable(tabs)
-            .direction(scrollable::Direction::Horizontal(Default::default()))
-            .width(Fill)
-            .into()
-    }
-
-    pub fn view(&self, store: &Store) -> Option<Element<'_, Message>> {
-        let index = self.active?;
-        let p = self.current()?;
-        let mut panel = column![self.strip()]
-            .width(Length::FillPortion(2))
-            .height(Fill);
-        let mut title = row![
-            text(format!("{}  ·  Remote Compose  ·  Read only", p.id.key))
-                .size(T.fonts.ui_size)
-                .color(color(T.text.primary))
+        let mut controls = row![
+            text("Read only")
+                .size(T.fonts.log_size)
+                .color(color(T.text.muted))
         ]
         .spacing(U * 2.)
         .align_y(iced::Alignment::Center);
-        if !p.pinned {
-            title = title.push(
+        if let (Some(index), Some(p)) = (self.active, self.current())
+            && !p.pinned
+        {
+            controls = controls.push(
                 button(text("Keep open").size(T.fonts.log_size))
                     .style(button::text)
                     .on_press(Message::Pin(index)),
             );
         }
-        let mut header = column![title].spacing(U);
+        row![
+            scrollable(tabs)
+                .direction(scrollable::Direction::Horizontal(Default::default()))
+                .width(Fill),
+            container(controls).padding([0., U * 2.])
+        ]
+        .height(T.sizes.panel_header)
+        .align_y(iced::Alignment::Center)
+        .into()
+    }
+
+    pub fn view(&self, store: &Store) -> Option<Element<'_, Message>> {
+        let p = self.current()?;
+        let mut panel = column![self.strip()]
+            .width(Length::FillPortion(2))
+            .height(Fill);
+        let mut header = column![].spacing(U);
+        let mut notes = false;
         if let Some(stale) = &p.stale {
+            notes = true;
             header = header.push(
                 text(stale)
                     .size(T.fonts.log_size)
@@ -378,9 +466,11 @@ impl Preview {
             );
         }
         if p.pending {
+            notes = true;
             header = header.push(text("Loading Compose files…").size(T.fonts.log_size));
         }
         if !p.errors.is_empty() {
+            notes = true;
             header = header.push(
                 text(p.errors.join("\n"))
                     .size(T.fonts.log_size)
@@ -390,18 +480,30 @@ impl Preview {
                 header = header.push(text("Choose Reload YAML to retry.").size(T.fonts.log_size));
             }
         }
-        panel = panel.push(
-            container(scrollable(header))
-                .max_height(T.sizes.logs_height / 2.)
-                .padding(U * 2.)
-                .width(Fill)
-                .style(|_| container::Style::default().background(color(T.bg.panel))),
-        );
+        if notes {
+            panel = panel.push(
+                container(scrollable(header))
+                    .max_height(T.sizes.logs_height / 2.)
+                    .padding(U * 2.)
+                    .width(Fill)
+                    .style(|_| container::Style::default().background(color(T.bg.panel))),
+            );
+        }
         if let Some(editor) = &p.editor {
             let request = p.request;
             panel = panel.push(editor.view().map(move |m| Message::Editor(request, m)));
         }
         Some(panel.into())
+    }
+}
+
+fn shorten(name: &str, max: usize) -> String {
+    let mut chars = name.chars();
+    let head: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
     }
 }
 
@@ -659,5 +761,57 @@ mod tests {
         assert_eq!(f.preview.tabs.len(), MAX_TABS);
         assert!(f.preview.tabs.iter().all(|p| p.id != ids[0]));
         assert_eq!(f.preview.current().unwrap().id, ids[10]);
+    }
+
+    #[test]
+    fn one_tab_per_file_selects_files_pins_by_double_click_and_closes_whole_stack() {
+        let mut f = fixture();
+        let other = f.add_project("other");
+        f.preview.select(&f.store, &f.project.clone());
+        let request = f.rx.try_recv().unwrap().id;
+        // A stack without files shows a single placeholder tab.
+        assert!(f.preview.current().unwrap().editor.is_none());
+        f.store.apply(BackendEvent::ComposeFiles(
+            request,
+            vec![
+                ComposeFile {
+                    path: "/app/compose.yml".into(),
+                    source: Ok("services:\n  api: {}\n".into()),
+                },
+                ComposeFile {
+                    path: "/app/override.yml".into(),
+                    source: Ok("services:\n  db: {}\n".into()),
+                },
+            ],
+        ));
+        f.store.apply(BackendEvent::CommandDone(request, Ok(())));
+        f.preview.refresh(&f.store, false);
+        let names = |f: &Fixture, i: usize| f.preview.tabs[i].editor.as_ref().unwrap().tab_names();
+        assert_eq!(names(&f, 0), ["/app/compose.yml", "/app/override.yml"]);
+        assert_eq!(
+            shorten("/app/compose.yml".rsplit('/').next().unwrap(), 28),
+            "compose.yml"
+        );
+        assert_eq!(shorten(&"x".repeat(30), 28).chars().count(), 29);
+        f.send(Message::Pin(0));
+        f.preview.select(&f.store, &other);
+        f.rx.try_recv().unwrap();
+        assert_eq!(f.preview.active, Some(1));
+        assert!(f.preview.view(&f.store).is_some());
+        // Clicking the second file's tab activates its stack and selects the file.
+        f.send(Message::Tab(0, 1));
+        assert_eq!(f.preview.active, Some(0));
+        assert_eq!(f.preview.tabs[0].editor.as_ref().unwrap().active_tab(), 1);
+        f.send(Message::Tab(0, 0));
+        assert_eq!(f.preview.tabs[0].editor.as_ref().unwrap().active_tab(), 0);
+        // Double-clicking any tab of a preview stack pins it.
+        assert!(!f.preview.tabs[1].pinned);
+        f.send(Message::Activate(1));
+        f.send(Message::Activate(1));
+        assert!(f.preview.tabs[1].pinned);
+        // Closing through any tab removes the whole stack.
+        f.send(Message::Close(0));
+        assert_eq!(f.preview.tabs.len(), 1);
+        assert_eq!(f.preview.tabs[0].id, other);
     }
 }

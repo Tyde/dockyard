@@ -114,6 +114,7 @@ dependencies = [
  "dockyard-core",
  "dockyard-docker",
  "dockyard-ui",
+ "jiff",
  "tokio",
  "tracing",
  "tracing-subscriber",

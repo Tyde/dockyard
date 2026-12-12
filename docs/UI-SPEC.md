@@ -23,6 +23,8 @@ The sections below this summary describe the target design. Use the Phase 2 chec
   10 tabs stay open, the least recently used kept one is closed first. Selecting an open stack
   only activates its tab, and Reload YAML is the only way to fetch again. When a stack
   disappears, the host disconnects or the stack changes, the tab stays with a warning line.
+  Remote files share one tab row in the editor tab style, one tab per file labelled
+  `compose.yaml · stack`. Read only and Keep open sit at the right end; × closes the stack.
   An explicit local `--compose` file replaces the preview. Narrow windows have a toolbar
   switch between the editor and inspector.
 - Gutter arrows navigate. Compose Up and Down are separate confirmed controls for the demo
@@ -30,10 +32,13 @@ The sections below this summary describe the target design. Use the Phase 2 chec
   Compose tab can use the optional YAML language server.
 - Container Start, Stop and Restart require confirmation. Exec shell attaches an interactive
   `/bin/sh`. Logs support service chips, text filtering and pause or resume of automatic following.
+  Docker log levels come from the line text (Postgres, logfmt, JSON, bracketed words), not from
+  the stream, so plain stderr is not an error. A leading timestamp that repeats the row time is hidden.
 - Container diagnostics replace the tree status with a short label (`OOM killed`,
   `restarting ×6`, `unhealthy`, `memory 94%`) and are searchable. The inspector shows up to
   three cards for the selected container. Otherwise it shows the worst problem among the
-  selection's containers or elsewhere, with a link to that container. OOM and memory
+  selection's containers, or the worst current error elsewhere, with a link to that container.
+  Exits older than 24 hours drop one severity step and show as "Exited 3 days ago". OOM and memory
   pressure cards link to the Compose `mem_limit` fix in the open editor tab.
 - The Problems panel (strip icon or the "Problems N" button in the Logs and terminal headers)
   replaces the bottom output. It lists container findings of Warning or worse, errors first, then

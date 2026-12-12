@@ -198,6 +198,44 @@ impl Tab {
     }
 }
 
+/// Tab strip styling shared with the remote stack tabs.
+pub(crate) fn tab_underline<'a, M: 'a>(active: bool) -> Element<'a, M> {
+    container(Space::new())
+        .width(Fill)
+        .height(U / 2.)
+        .style(move |_| {
+            container::Style::default().background(color(if active {
+                T.border.accent
+            } else {
+                T.bg.panel
+            }))
+        })
+        .into()
+}
+
+pub(crate) fn tab_style(
+    active: bool,
+) -> impl Fn(&iced::Theme, button::Status) -> button::Style + Copy {
+    move |_, status| button::Style {
+        background: Some(
+            color(if active {
+                T.bg.editor
+            } else if status == button::Status::Hovered {
+                T.bg.hover
+            } else {
+                T.bg.panel
+            })
+            .into(),
+        ),
+        text_color: color(if active {
+            T.text.primary
+        } else {
+            T.text.secondary
+        }),
+        ..Default::default()
+    }
+}
+
 pub struct Editor {
     tabs: Vec<Tab>,
     active: usize,
@@ -297,6 +335,15 @@ impl Editor {
             yaml: Default::default(),
             read_only: true,
         }
+    }
+
+    /// File names of every tab, in order.
+    pub(crate) fn tab_names(&self) -> Vec<String> {
+        self.tabs.iter().map(|t| t.name.clone()).collect()
+    }
+
+    pub(crate) fn active_tab(&self) -> usize {
+        self.active
     }
 
     pub fn dirty(&self) -> bool {
@@ -480,7 +527,7 @@ impl Editor {
 
     pub fn view(&self) -> Element<'_, Message> {
         let mut tabs = row![].height(T.sizes.panel_header).align_y(Center);
-        for (index, tab) in self.tabs.iter().enumerate() {
+        for (index, tab) in self.tabs.iter().enumerate().filter(|_| !self.read_only) {
             let active = index == self.active;
             let basename = tab.name.rsplit('/').next().unwrap_or(&tab.name);
             let duplicate =
@@ -496,38 +543,12 @@ impl Editor {
                 container(text(title).size(T.fonts.ui_size))
                     .padding([0., U * 3.])
                     .center_y(T.sizes.panel_header - U / 2.),
-                container(Space::new())
-                    .width(Fill)
-                    .height(U / 2.)
-                    .style(
-                        move |_| container::Style::default().background(color(if active {
-                            T.border.accent
-                        } else {
-                            T.bg.panel
-                        }))
-                    )
+                tab_underline(active)
             ]
             .width(Length::Shrink);
             let select = button(label)
                 .padding(0)
-                .style(move |_, status| button::Style {
-                    background: Some(
-                        color(if active {
-                            T.bg.editor
-                        } else if status == button::Status::Hovered {
-                            T.bg.hover
-                        } else {
-                            T.bg.panel
-                        })
-                        .into(),
-                    ),
-                    text_color: color(if active {
-                        T.text.primary
-                    } else {
-                        T.text.secondary
-                    }),
-                    ..Default::default()
-                })
+                .style(tab_style(active))
                 .on_press(Message::Select(index));
             tabs = if basename != tab.name && !duplicate {
                 tabs.push(tooltip(
@@ -567,10 +588,15 @@ impl Editor {
             );
         }
         let tabs: Element<'_, Message> = if self.read_only {
-            scrollable(tabs)
-                .direction(scrollable::Direction::Horizontal(Default::default()))
-                .width(Fill)
-                .into()
+            // Remote files are listed in the stack tab strip, so only issues show here.
+            if diagnostics.is_empty() {
+                Space::new().height(0).into()
+            } else {
+                scrollable(tabs)
+                    .direction(scrollable::Direction::Horizontal(Default::default()))
+                    .width(Fill)
+                    .into()
+            }
         } else {
             tabs.into()
         };

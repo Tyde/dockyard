@@ -20,7 +20,8 @@ fn main() -> Result<()> {
         let backend = FakeBackend::mockup(FakeOptions::default())
             .into_iter()
             .find(|b| b.id().0.starts_with("docker:"))
-            .context("missing Docker fixture")?;
+            .context("missing Docker fixture")?
+            .with_recent_times(jiff::Timestamp::now());
         run(backend, options, None)
     } else {
         use dockyard_docker::DockerBackend;

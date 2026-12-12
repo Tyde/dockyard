@@ -26,6 +26,10 @@ and `git log -5 --oneline` for newer work. The workflow file exists but there is
   ten, staleness banners instead of closing. The store has a single Compose inbox, so starting
   a fetch interrupts another tab's pending fetch, which then asks for Reload YAML. A per-command
   inbox in `core` would remove that limit.
+- **Polish after a real-host review (2026-12-12)**: log levels are detected from text, old
+  exits no longer fill the inspector, and remote YAML uses one tab row. Rocky was unreachable,
+  so the remote tab row and real log colours were checked by tests only. `--fake` shifts fixture
+  start and finish times to launch time so the demo exits stay recent.
 - **Suggested next step, pending user direction**: the deferred Docker event contract for
   `oom`, `die` and `restart` with timestamps, so restart loops and child-process OOM kills are
   detected without waiting for repeated snapshots.

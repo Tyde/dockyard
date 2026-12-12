@@ -182,17 +182,123 @@ fn parse_line(bytes: &[u8], stream: LogStream) -> LogLine {
         .split_once(' ')
         .and_then(|(stamp, text)| stamp.parse().ok().map(|at| (at, text)))
         .unwrap_or_else(|| (jiff::Timestamp::now(), line.as_ref()));
+    // Programs write ordinary output to stderr, so the stream says nothing about severity.
+    let (level, tag) = detect_level(text).unwrap_or((LogLevel::Info, None));
     LogLine {
         at,
         stream,
-        level: if stream == LogStream::Stderr {
-            LogLevel::Error
-        } else {
-            LogLevel::Info
-        },
-        tag: None,
+        level,
+        tag: tag.map(str::to_owned),
         text: text.to_owned(),
     }
+}
+
+/// Only the start of a line is inspected: levels come before the message.
+const LEVEL_WINDOW: usize = 160;
+
+/// Finds the severity a program wrote into its own output. Returns the level and an optional
+/// display label that replaces the level name. The first match in the line wins.
+fn detect_level(text: &str) -> Option<(LogLevel, Option<&'static str>)> {
+    let mut end = text.len().min(LEVEL_WINDOW);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let head = &text[..end];
+    let bytes = head.as_bytes();
+    let mut best: Option<(usize, LogLevel, Option<&'static str>)> = None;
+    let mut consider = |at: usize, level: LogLevel, tag: Option<&'static str>| {
+        if best.is_none_or(|(b, ..)| at < b) {
+            best = Some((at, level, tag));
+        }
+    };
+    let lower = head.to_ascii_lowercase();
+    // logfmt `level=warn` and JSON `"level":"warn"`.
+    for key in ["level", "lvl", "severity"] {
+        let mut from = 0;
+        while let Some(found) = lower[from..].find(key) {
+            let at = from + found;
+            from = at + key.len();
+            let after = &lower[from..];
+            let value = if key != "severity"
+                && at
+                    .checked_sub(1)
+                    .is_none_or(|i| !bytes[i].is_ascii_alphanumeric())
+                && let Some(v) = after.strip_prefix('=')
+            {
+                v
+            } else if at > 0
+                && bytes[at - 1] == b'"'
+                && let Some(v) = after.strip_prefix('"')
+                && let Some(v) = v.trim_start().strip_prefix(':')
+                && let Some(v) = v.trim_start().strip_prefix('"')
+            {
+                v
+            } else {
+                continue;
+            };
+            let word: String = value
+                .chars()
+                .take_while(char::is_ascii_alphabetic)
+                .collect();
+            if let Some(level) = word_level(&word) {
+                consider(at, level, None);
+                break;
+            }
+        }
+    }
+    // Standalone words such as `[INFO]`, `ERROR:` or Postgres `LOG:`.
+    let separator = |b: u8| matches!(b, b' ' | b'\t' | b'[' | b']' | b':' | b'|' | b'-');
+    let mut i = 0;
+    while i < bytes.len() {
+        if separator(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && !separator(bytes[i]) {
+            i += 1;
+        }
+        let word = &head[start..i];
+        let bracketed = start > 0 && bytes[start - 1] == b'[' && bytes.get(i) == Some(&b']');
+        let colon = bytes.get(i) == Some(&b':');
+        let upper = word
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+        let found = if colon && upper {
+            match word {
+                "LOG" => Some((LogLevel::Info, Some("LOG"))),
+                "DETAIL" | "HINT" | "STATEMENT" | "CONTEXT" => Some((LogLevel::Info, None)),
+                "DEBUG1" | "DEBUG2" | "DEBUG3" | "DEBUG4" | "DEBUG5" => {
+                    Some((LogLevel::Debug, None))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let found = found.or_else(|| {
+            (upper || bracketed)
+                .then(|| word_level(&word.to_ascii_lowercase()))
+                .flatten()
+                .map(|level| (level, None))
+        });
+        if let Some((level, tag)) = found {
+            consider(start, level, tag);
+            break;
+        }
+    }
+    best.map(|(_, level, tag)| (level, tag))
+}
+
+fn word_level(word: &str) -> Option<LogLevel> {
+    Some(match word {
+        "trace" => LogLevel::Trace,
+        "debug" => LogLevel::Debug,
+        "info" | "notice" => LogLevel::Info,
+        "warn" | "warning" => LogLevel::Warn,
+        "error" | "err" | "fatal" | "critical" | "crit" | "panic" => LogLevel::Error,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -252,6 +358,58 @@ mod tests {
             map_stats(&memory(1000, &[("inactive_file", 5000)])).mem_bytes,
             1000
         );
+    }
+
+    fn level(text: &str) -> (LogLevel, Option<&'static str>) {
+        detect_level(text).unwrap_or((LogLevel::Info, None))
+    }
+
+    #[test]
+    fn levels_are_detected_from_the_text() {
+        use LogLevel::*;
+        assert_eq!(
+            level("2026-12-12 15:56:36.455 UTC [64] LOG:  checkpoint complete: wrote 3 buffers"),
+            (Info, Some("LOG"))
+        );
+        assert_eq!(
+            level("2026-12-12 15:56:36.455 UTC [64] ERROR:  relation \"x\" does not exist"),
+            (Error, None)
+        );
+        assert_eq!(level("... [64] WARNING:  oops").0, Warn);
+        assert_eq!(level("... [64] FATAL:  bye").0, Error);
+        assert_eq!(level("... [64] DETAIL:  more").0, Info);
+        assert_eq!(level("... [64] DEBUG3:  more").0, Debug);
+        assert_eq!(level("level=warn msg=\"slow\"").0, Warn);
+        assert_eq!(level("ts=1 lvl=ERROR msg=x").0, Error);
+        assert_eq!(level("{\"level\":\"error\",\"msg\":\"x\"}").0, Error);
+        assert_eq!(level("{\"severity\": \"WARNING\"}").0, Warn);
+        assert_eq!(level("[INFO] started").0, Info);
+        assert_eq!(level("[debug] started").0, Debug);
+        assert_eq!(level("WARN something").0, Warn);
+        assert_eq!(
+            level("2026/12/12 10:00:00 [error] 12#12: *1 open() failed").0,
+            Error
+        );
+        assert_eq!(level("ERRORS_TOTAL=0"), (Info, None));
+        assert_eq!(level("terror in the night"), (Info, None));
+        assert_eq!(level("plain text"), (Info, None));
+        assert_eq!(level("[info] then ERROR later").0, Info);
+        assert_eq!(detect_level("plain text"), None);
+    }
+
+    #[test]
+    fn stderr_lines_keep_their_stream_but_not_an_error_level() {
+        let line = parse_line(
+            b"2026-01-01T00:00:00Z 2026-12-12 15:56:36.455 UTC [64] LOG:  ready",
+            LogStream::Stderr,
+        );
+        assert_eq!(line.stream, LogStream::Stderr);
+        assert_eq!(
+            (line.level, line.tag.as_deref()),
+            (LogLevel::Info, Some("LOG"))
+        );
+        let line = parse_line(b"2026-01-01T00:00:00Z boom", LogStream::Stderr);
+        assert_eq!(line.level, LogLevel::Info);
     }
 
     #[test]

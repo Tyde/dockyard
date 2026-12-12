@@ -958,7 +958,7 @@ mod tests {
         }
         let backend = fake.id();
         let mut diagnostics = Diagnostics::default();
-        diagnostics.refresh(&store, &backend, jiff::Timestamp::now());
+        diagnostics.refresh(&store, &backend, "2026-12-11T00:00:00Z".parse().unwrap());
         let mut tree = Tree::default();
         tree.refresh(&store, &backend, &diagnostics);
         let container = |name: &str| {

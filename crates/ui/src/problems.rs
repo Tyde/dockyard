@@ -250,7 +250,7 @@ mod tests {
             }
         }
         let mut diagnostics = Diagnostics::default();
-        diagnostics.refresh(&store, &backend, jiff::Timestamp::now());
+        diagnostics.refresh(&store, &backend, "2026-12-11T00:00:00Z".parse().unwrap());
         let mut editor = crate::editor::Editor::examples(vec![std::sync::Arc::new(
             dockyard_compose::DemoServices,
         )]);
