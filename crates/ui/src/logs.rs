@@ -281,7 +281,15 @@ impl Logs {
             );
         }
         let mut bar = row![
-            text("Logs").size(T.fonts.ui_size),
+            column![
+                container(text("Logs").size(T.fonts.ui_size))
+                    .center_x(T.sizes.unit * 14.)
+                    .center_y(T.sizes.panel_header - T.sizes.unit * 0.5),
+                container(iced::widget::Space::new())
+                    .width(T.sizes.unit * 14.)
+                    .height(T.sizes.unit * 0.5)
+                    .style(|_| container::Style::default().background(color(T.border.accent)))
+            ],
             scrollable(chips)
                 .direction(scrollable::Direction::Horizontal(
                     scrollable::Scrollbar::default()
@@ -333,7 +341,7 @@ impl Logs {
         );
         let panel = column![
             container(bar)
-                .padding(T.sizes.unit)
+                .padding([0., T.sizes.unit * 2.])
                 .height(T.sizes.panel_header),
             Element::new(LogRows {
                 entries: &self.entries,

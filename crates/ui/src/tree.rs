@@ -55,9 +55,7 @@ impl Tree {
             Some(ConnState::Connected { server, version }) => {
                 (format!("{server} {version}"), HealthClass::Ok)
             }
-            Some(ConnState::Disconnected { reason }) => {
-                (format!("Disconnected: {reason}"), HealthClass::Error)
-            }
+            Some(ConnState::Disconnected { .. }) => ("Disconnected".into(), HealthClass::Error),
             _ => ("Connecting".into(), HealthClass::Warn),
         };
         let mut children = Vec::new();
@@ -230,7 +228,21 @@ fn status(s: &ResourceSnapshot) -> String {
         Health::Degraded { ready, want } => format!("{ready}/{want}"),
         Health::CrashLoop { .. } => "crash loop".into(),
         Health::Completed => "completed".into(),
-        Health::Unknown => "unknown".into(),
+        Health::Unknown => match s.id.kind {
+            ResourceKind::Image => s
+                .detail
+                .get("size_bytes")
+                .and_then(serde_json::Value::as_u64)
+                .map(|bytes| format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0)))
+                .unwrap_or_default(),
+            ResourceKind::Volume | ResourceKind::Network => s
+                .detail
+                .get("driver")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            _ => "unknown".into(),
+        },
     }
 }
 struct TreeWidget<'a> {
@@ -381,7 +393,11 @@ impl Widget<Message, iced::Theme, iced::Renderer> for TreeWidget<'_> {
                         color(T.text.secondary),
                     );
                 }
-                let dot_x = x + T.sizes.unit * 4.0;
+                let dot_x = x + if row.children.is_empty() {
+                    T.sizes.unit * 2.0
+                } else {
+                    T.sizes.unit * 4.0
+                };
                 if let Some(h) = row.health {
                     let c = match h {
                         HealthClass::Ok => T.status.ok,
@@ -409,9 +425,9 @@ impl Widget<Message, iced::Theme, iced::Renderer> for TreeWidget<'_> {
                 }
                 let label_x = dot_x + T.sizes.unit * 4.0;
                 let status_w = if row.depth == 0 {
-                    b.width * 0.57
+                    b.width * 0.48
                 } else {
-                    b.width * 0.31
+                    b.width * 0.24
                 };
                 let status_x = b.x + b.width - status_w - T.sizes.unit * 2.0;
                 draw_text(
@@ -481,7 +497,7 @@ mod tests {
         ));
         let mut tree = Tree::default();
         tree.refresh(&store, &backend);
-        assert!(tree.rows[0].status.contains("Disconnected: offline"));
+        assert_eq!(tree.rows[0].status, "Disconnected");
         let i = tree
             .rows
             .iter()

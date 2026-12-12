@@ -87,6 +87,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "dockyard-core",
+ "dockyard-docker",
  "dockyard-ui",
  "tokio",
  "tracing",

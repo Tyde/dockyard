@@ -20,7 +20,9 @@ Proves the threading model, the store and the framework under real load.
 - [x] Native iced shell, Services tree, inspector, combined logs and status bar on FakeBackend
 - [x] Store indexes and incremental log reads
 - [x] Read-only Docker backend, event stream, stats, log commands and tests
-- [ ] Default Docker wiring and disconnected window
+- [x] Default Docker wiring and disconnected window (`--fake` selects the fixture)
+
+Phase 1 implementation is complete. The local API replay passed. Verification against a live Docker daemon remains pending because the daemon was unreachable.
 
 ## Phase 2: workstreams in parallel
 Compose on top of Docker + editor hooks; Kubernetes plugs into existing tree/inspector with new

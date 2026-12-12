@@ -161,7 +161,8 @@ impl Shell {
             .0
             .strip_prefix("docker:")
             .unwrap_or(&self.backend.0);
-        let (connection, dot) = match self.store.connection(&self.backend) {
+        let state = self.store.connection(&self.backend);
+        let (connection, dot) = match &state {
             Some(ConnState::Connected { server, version }) => {
                 (format!("{server} {version} · {target}"), T.status.ok)
             }
@@ -217,7 +218,28 @@ impl Shell {
         if self.show_tree {
             upper = upper.push(self.tree.view(self.selected.as_ref()).map(Message::Tree));
         }
-        upper = upper.push(inspector::view(&self.store, self.selected.as_ref()));
+        upper = match &state {
+            Some(ConnState::Disconnected { reason }) => upper.push(
+                container(
+                    column![
+                        text("Docker disconnected")
+                            .size(T.fonts.ui_size + U)
+                            .color(color(T.text.error)),
+                        text(reason.clone())
+                            .size(T.fonts.ui_size)
+                            .color(color(T.text.secondary)),
+                        text("Check the Docker engine and DOCKER_HOST, then reopen Dockyard.")
+                            .size(T.fonts.ui_size)
+                            .color(color(T.text.muted)),
+                    ]
+                    .spacing(U * 3.)
+                    .max_width(T.sizes.tree_width * 1.5),
+                )
+                .padding(U * 4.)
+                .center(Fill),
+            ),
+            _ => upper.push(inspector::view(&self.store, self.selected.as_ref())),
+        };
         let mut workspace = column![upper].spacing(U / 4.).width(Fill);
         if self.show_logs {
             workspace = workspace.push(self.logs.view().map(Message::Logs));
@@ -231,9 +253,13 @@ impl Shell {
                     .border(iced::border::rounded(U))),
             text(connection).size(T.fonts.log_size),
             Space::new().width(Fill),
-            text(&self.counts)
-                .size(T.fonts.log_size)
-                .color(color(T.text.secondary))
+            text(if matches!(state, Some(ConnState::Connected { .. })) {
+                self.counts.as_str()
+            } else {
+                ""
+            })
+            .size(T.fonts.log_size)
+            .color(color(T.text.secondary))
         ]
         .align_y(Center)
         .spacing(U * 2.)
@@ -257,6 +283,7 @@ fn counts(store: &Store, backend: &BackendId) -> String {
         if let Some(s) = store.get(&id) {
             totals[match s.health {
                 Health::Running | Health::Healthy => 0,
+                Health::Degraded { .. } if s.detail["running"] == true => 0,
                 Health::Exited { .. } | Health::Completed => 1,
                 Health::Restarting => 2,
                 Health::Starting => 3,
@@ -390,5 +417,31 @@ impl canvas::Program<Message> for Tool {
                 .with_color(color(T.text.primary)),
         );
         vec![frame.into_geometry()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dockyard_core::{Backend, BackendEvent, FakeBackend};
+
+    #[test]
+    fn fixture_counts_only_containers_and_removes_stale_selection() {
+        let store = Store::new(Default::default());
+        let backend = FakeBackend::mockup(Default::default()).remove(0);
+        for snapshot in &backend.data().resources {
+            store.apply(BackendEvent::Upsert(snapshot.clone()));
+        }
+        let (mut shell, _) = Shell::boot(store.clone(), backend.id());
+        let refresh = Message::Refresh {
+            resources: true,
+            logs: true,
+        };
+        shell.update(refresh.clone());
+        assert_eq!(shell.counts, "3 running · 1 exited · 1 restarting");
+        let selected = shell.selected.clone().unwrap();
+        store.apply(BackendEvent::Removed(selected.clone()));
+        shell.update(refresh);
+        assert_ne!(shell.selected, Some(selected));
     }
 }

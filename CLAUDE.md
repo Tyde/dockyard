@@ -11,7 +11,7 @@ workflow of a JetBrains IDE (New UI, dark theme). Working name: **Dockyard**.
 - `design/mockup.html`: the reference screen (open it in a browser). Match it.
 
 ## Current phase
-**Phase 1: Docker read-only, end to end** (`docker` → store → tree → inspector → logs). Steps 1–3 complete. The read-only Bollard backend is ready for app wiring.
+**Phase 1: Docker read-only, end to end** (`docker` → store → tree → inspector → logs). Implementation complete, including default Docker wiring (step 4). The API replay passed. Live verification is pending because the Docker daemon was unreachable.
 Update this line when the phase changes.
 
 ## Ground rules
@@ -33,7 +33,8 @@ Update this line when the phase changes.
 ## Commands
 - `cargo build` / `cargo test --workspace`
 - `cargo clippy --workspace -- -D warnings` and `cargo fmt --all` before every commit
-- `cargo run -p app -- --fake` opens the Docker fixture in the native window
+- `cargo run -p app` starts with the Docker backend. `cargo run -p app -- --fake` opens the fixture
+- `cargo test -p dockyard-docker --features integration` includes the live Docker suite. Add `--test replay` for the local API replay alone.
 - No git remote yet: work and verify locally, CI is not running.
 
 ## Style

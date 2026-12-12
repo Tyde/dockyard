@@ -1,7 +1,11 @@
 //! Own the backend runtime for the lifetime of the native window.
 use anyhow::{Context, Result};
-use dockyard_core::{Backend, EventSink, FakeBackend, FakeOptions, Store, pump};
-use tokio::sync::mpsc;
+use dockyard_core::{
+    Backend, BackendId, Command, CommandEnvelope, CommandId, EventSink, FakeBackend, FakeOptions,
+    LogOpts, ResourceKind, Store, StoreChange, pump,
+};
+use std::collections::HashSet;
+use tokio::sync::{broadcast, mpsc};
 use tracing_subscriber::EnvFilter;
 
 fn main() -> Result<()> {
@@ -10,25 +14,121 @@ fn main() -> Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
         )
         .init();
-    if !std::env::args().any(|a| a == "--fake") {
-        anyhow::bail!("Pass --fake to open the fixture workspace");
+    if std::env::args().any(|a| a == "--fake") {
+        let backend = FakeBackend::mockup(FakeOptions::default())
+            .into_iter()
+            .find(|b| b.id().0.starts_with("docker:"))
+            .context("missing Docker fixture")?;
+        run(backend, false)
+    } else {
+        run(dockyard_docker::DockerBackend::default(), true)
     }
-    let backend = FakeBackend::mockup(FakeOptions::default())
-        .into_iter()
-        .find(|b| b.id().0.starts_with("docker:"))
-        .context("missing Docker fixture")?;
-    run(backend)
 }
 
-fn run(backend: impl Backend + 'static) -> Result<()> {
+fn run(backend: impl Backend + 'static, stream_logs: bool) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     let store = Store::new(Default::default());
     let (sink, rx) = EventSink::channel(4096);
-    let (_commands, crx) = mpsc::channel(64);
+    let (commands, crx) = mpsc::channel(64);
     let id = backend.id();
+    // Fixture logs are already supplied by FakeBackend.
+    if stream_logs {
+        rt.spawn(follow_containers(
+            store.clone(),
+            id.clone(),
+            commands.clone(),
+        ));
+    }
     rt.spawn(pump(store.clone(), rx));
     rt.spawn(async move { backend.run(sink, crx).await });
     dockyard_ui::run(store, id).context("opening Dockyard")
+}
+
+/// Keep a combined stream available while the user changes local filters.
+/// Docker cancels its workers on removal or session shutdown.
+async fn follow_containers(
+    store: Store,
+    backend: BackendId,
+    commands: mpsc::Sender<CommandEnvelope>,
+) {
+    let mut changes = store.subscribe();
+    let mut following = HashSet::new();
+    let mut next = 0;
+    let mut pending = store.by_kind(&backend, ResourceKind::Container);
+    loop {
+        for id in pending.drain(..) {
+            if following.insert(id.clone()) {
+                next += 1;
+                let opts = LogOpts {
+                    tail: Some(200),
+                    since: None,
+                    previous: false,
+                    timestamps: true,
+                };
+                let envelope = CommandEnvelope {
+                    id: CommandId(next),
+                    cmd: Command::FollowLogs(id, opts),
+                };
+                if commands.send(envelope).await.is_err() {
+                    return;
+                }
+            }
+        }
+        match changes.recv().await {
+            Ok(StoreChange::Upserted(id))
+                if id.backend == backend && id.kind == ResourceKind::Container =>
+            {
+                pending.push(id)
+            }
+            Ok(StoreChange::Removed(id)) => {
+                following.remove(&id);
+            }
+            Ok(_) => {}
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                pending = store.by_kind(&backend, ResourceKind::Container);
+                following.retain(|id| store.get(id).is_some());
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dockyard_core::{BackendEvent, ResourceId};
+    #[tokio::test]
+    async fn follows_existing_and_new_containers_once() {
+        let store = Store::new(Default::default());
+        let backend = FakeBackend::mockup(Default::default()).remove(0);
+        let mut containers = backend
+            .data()
+            .resources
+            .iter()
+            .filter(|s| s.id.kind == ResourceKind::Container);
+        let first = containers.next().unwrap();
+        let second = containers.next().unwrap();
+        let upsert =
+            |s: &dockyard_core::ResourceSnapshot| store.apply(BackendEvent::Upsert(s.clone()));
+        upsert(first);
+        let (tx, mut rx) = mpsc::channel(10);
+        let task = tokio::spawn(follow_containers(store.clone(), backend.id(), tx));
+        let check = |msg: CommandEnvelope, id: &ResourceId| {
+            assert!(matches!(msg.cmd, Command::FollowLogs(ref actual, _) if actual == id))
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            check(rx.recv().await.unwrap(), &first.id);
+            upsert(first);
+            upsert(second);
+            check(rx.recv().await.unwrap(), &second.id);
+            store.apply(BackendEvent::Removed(first.id.clone()));
+            upsert(first);
+            check(rx.recv().await.unwrap(), &first.id);
+        })
+        .await
+        .unwrap();
+        task.abort();
+    }
 }

@@ -341,6 +341,11 @@ impl Theme {
         let (bg, t) = (&self.bg, &self.text);
         let mut p: Vec<(&'static str, Rgba, Rgba)> = vec![
             ("text on editor", t.primary, bg.editor),
+            ("text on warn", t.primary, bg.warn),
+            ("text on error", t.primary, bg.error),
+            ("text on active", t.primary, bg.active),
+            ("warn.card_title on hover", t.warn_card_title, bg.hover),
+            ("on_accent on hover", t.on_accent, bg.hover),
             ("text on panel", t.primary, bg.panel),
             ("text on hover", t.primary, bg.hover),
             ("text on selection", t.primary, bg.selection),
