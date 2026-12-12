@@ -60,6 +60,8 @@ kinds only; exec terminals. Nobody edits another workstream's crate, only the co
       Docker archive endpoint. Explicit local Compose files keep their own workspace.
 - [x] Docker usability pass with Services filtering, clickable status counts and inspector
       navigation, compact editor and inspector switching, remote YAML reload and log controls.
+- [x] Compact the Docker tree to one row per single-container service, retain replica navigation,
+      distinguish hosts and projects, and show published ports and failure states.
 
 ## Phase 3: features that cross workstreams
 Inline status, diagnostics with quick fixes, live-vs-file diff, jump to definition. Each is a

@@ -6,7 +6,17 @@ use dockyard_core::{
     BackendId, ConnState, Health, HealthClass, ResourceId, ResourceKind, ResourceSnapshot, Store,
 };
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, renderer, text, widget};
+use iced::widget::canvas;
 use iced::{Element, Event, Length, Pixels, Point, Rectangle, Size, alignment};
+
+const U: f32 = T.sizes.unit;
+
+fn heading() -> iced::Font {
+    iced::Font {
+        weight: iced::font::Weight::Semibold,
+        ..iced::Font::with_name(T.fonts.ui_family)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
@@ -21,15 +31,38 @@ pub(crate) enum Message {
     Scroll(f32),
     Filter(String),
     ClearFilter,
+    CollapseProjects(bool),
 }
 #[derive(Clone)]
 struct Row {
     key: Key,
     label: String,
+    // A single replica uses its service name but opens the actual container.
+    service: Option<ResourceId>,
+    search: String,
     status: String,
     health: Option<HealthClass>,
     depth: usize,
     children: Vec<Row>,
+}
+
+impl Row {
+    fn represents(&self, id: &ResourceId) -> bool {
+        matches!(&self.key, Key::Resource(key) if key == id) || self.service.as_ref() == Some(id)
+    }
+
+    fn project(&self) -> bool {
+        matches!(&self.key, Key::Resource(id) if id.kind == ResourceKind::ComposeProject)
+    }
+
+    fn branch(&self) -> bool {
+        matches!(&self.key, Key::Host | Key::Folder(_))
+            || matches!(&self.key, Key::Resource(id) if matches!(id.kind, ResourceKind::ComposeProject | ResourceKind::ComposeService))
+    }
+
+    fn indent(&self) -> f32 {
+        U * (2. + self.depth as f32 * 4. + if self.depth >= 2 { 2. } else { 0. })
+    }
 }
 
 pub(crate) struct Tree {
@@ -46,7 +79,13 @@ impl Default for Tree {
         Self {
             root: None,
             rows: Vec::new(),
-            collapsed: HashSet::new(),
+            collapsed: [
+                ResourceKind::Image,
+                ResourceKind::Volume,
+                ResourceKind::Network,
+            ]
+            .map(Key::Folder)
+            .into(),
             filter_collapsed: HashSet::new(),
             offset: 0.0,
             viewport: Rc::new(Cell::new(T.sizes.tree_row * 10.0)),
@@ -58,9 +97,7 @@ impl Tree {
     pub(crate) fn refresh(&mut self, store: &Store, backend: &BackendId) {
         let state = store.connection(backend);
         let (status, health) = match state {
-            Some(ConnState::Connected { server, version }) => {
-                (format!("{server} {version}"), HealthClass::Ok)
-            }
+            Some(ConnState::Connected { version, .. }) => (version, HealthClass::Ok),
             Some(ConnState::Disconnected { .. }) => ("Disconnected".into(), HealthClass::Error),
             _ => ("Connecting".into(), HealthClass::Warn),
         };
@@ -84,7 +121,12 @@ impl Tree {
                 .into_iter()
                 .filter_map(|id| resource(store, id, 2, &mut HashSet::new()))
                 .collect::<Vec<_>>();
+            if kind == ResourceKind::Container && rows.is_empty() {
+                continue;
+            }
             children.push(Row {
+                service: None,
+                search: String::new(),
                 key: Key::Folder(kind),
                 label: label.into(),
                 status: rows.len().to_string(),
@@ -95,11 +137,12 @@ impl Tree {
         }
         self.root = Some(Row {
             key: Key::Host,
-            label: backend
-                .0
-                .strip_prefix("docker:")
-                .unwrap_or(&backend.0)
-                .to_string(),
+            label: format!(
+                "Docker  ·  {}",
+                backend.0.strip_prefix("docker:").unwrap_or(&backend.0)
+            ),
+            service: None,
+            search: String::new(),
             status,
             health: Some(health),
             depth: 0,
@@ -118,7 +161,8 @@ impl Tree {
         }
         fn filtered(row: &Row, query: &str) -> Option<Row> {
             let matches = row.label.to_lowercase().contains(query)
-                || row.status.to_lowercase().contains(query);
+                || row.status.to_lowercase().contains(query)
+                || row.search.contains(query);
             if matches {
                 return Some(row.clone());
             }
@@ -150,6 +194,20 @@ impl Tree {
     }
     pub(crate) fn update(&mut self, msg: Message) -> Option<ResourceId> {
         match msg {
+            Message::CollapseProjects(collapse) => {
+                if let Some(root) = &self.root {
+                    self.collapsed.remove(&Key::Host);
+                    for row in root.children.iter().filter(|row| row.project()) {
+                        if collapse {
+                            self.collapsed.insert(row.key.clone());
+                        } else {
+                            self.collapsed.remove(&row.key);
+                        }
+                    }
+                    self.offset = 0.;
+                    self.rebuild();
+                }
+            }
             Message::Toggle(i) => {
                 if let Some(row) = self.rows.get(i)
                     && !row.children.is_empty()
@@ -213,7 +271,7 @@ impl Tree {
     pub(crate) fn reveal(&mut self, id: &ResourceId) {
         fn path(row: &Row, id: &ResourceId, found: &mut Vec<Key>) -> bool {
             found.push(row.key.clone());
-            if row.key == Key::Resource(id.clone()) {
+            if row.represents(id) {
                 return true;
             }
             for child in &row.children {
@@ -235,11 +293,7 @@ impl Tree {
             }
         }
         self.rebuild();
-        if let Some(index) = self
-            .rows
-            .iter()
-            .position(|row| row.key == Key::Resource(id.clone()))
-        {
+        if let Some(index) = self.rows.iter().position(|row| row.represents(id)) {
             let top = index as f32 * T.sizes.tree_row;
             let bottom = top + T.sizes.tree_row;
             let visible_bottom = self.offset + self.viewport.get();
@@ -250,9 +304,10 @@ impl Tree {
         }
     }
     pub(crate) fn view(&self, selected: Option<&ResourceId>) -> Element<'_, Message> {
-        use iced::widget::{column, container, row, text, text_input};
+        use iced::widget::{button, column, container, row, text, text_input, tooltip};
         let mut header = row![
             text("Services")
+                .font(heading())
                 .size(T.fonts.ui_size)
                 .color(color(T.text.primary)),
             iced::widget::Space::new().width(T.sizes.unit * 2.0),
@@ -267,6 +322,25 @@ impl Tree {
         .align_y(iced::alignment::Vertical::Center);
         if !self.query.is_empty() {
             header = header.push(crate::clear_filter(Message::ClearFilter));
+        } else if let Some(root) = &self.root
+            && root.children.iter().any(Row::project)
+        {
+            let collapse = !self.collapsed.contains(&Key::Host)
+                && root
+                    .children
+                    .iter()
+                    .any(|row| row.project() && !self.collapsed.contains(&row.key));
+            let action = if collapse { "Collapse" } else { "Expand" };
+            header = header.push(tooltip(
+                button(text(action).size(T.fonts.log_size))
+                    .padding(U)
+                    .style(crate::shell::tool_style(false))
+                    .on_press(Message::CollapseProjects(collapse)),
+                container(text(format!("{action} all Compose projects")).size(T.fonts.log_size))
+                    .padding(U * 2.)
+                    .style(|_| container::Style::default().background(color(T.bg.hover))),
+                tooltip::Position::Bottom,
+            ));
         }
         let header = container(header)
             .padding([0, (T.sizes.unit * 3.0) as u16])
@@ -296,7 +370,7 @@ fn resource(
         return None;
     }
     let snap = store.get(id)?;
-    let children = store
+    let mut children: Vec<Row> = store
         .children(id)
         .iter()
         .filter(|id| {
@@ -307,11 +381,51 @@ fn resource(
         })
         .filter_map(|id| resource(store, id, depth + 1, seen))
         .collect();
+    if id.kind == ResourceKind::ComposeService && children.len() == 1 {
+        let mut single = children.remove(0);
+        single.service = Some(id.clone());
+        single.search.push(' ');
+        single.search.push_str(&single.label.to_lowercase());
+        single.label = snap.name;
+        single.depth = depth;
+        return Some(single);
+    }
+    let raw = status(&snap);
+    let status = match id.kind {
+        ResourceKind::ComposeProject => match snap.health {
+            Health::Degraded { .. } => format!("{raw} ready"),
+            _ => format!("compose · {}", children.len()),
+        },
+        ResourceKind::ComposeService
+            if children.len() > 1 && snap.health.class() == HealthClass::Ok =>
+        {
+            format!("{} replicas", children.len())
+        }
+        ResourceKind::Container if snap.health.class() == HealthClass::Ok => snap.detail["ports"]
+            .as_array()
+            .and_then(|ports| ports.iter().find_map(|p| p["host_port"].as_u64()))
+            .map(|port| format!(":{port}"))
+            .unwrap_or_else(|| raw.clone()),
+        _ => raw.clone(),
+    };
+    let health = match snap.health {
+        Health::Exited {
+            code: 0,
+            oom: false,
+        } => HealthClass::Neutral,
+        _ => snap.health.class(),
+    };
     Some(Row {
         key: Key::Resource(id.clone()),
-        label: snap.name.clone(),
-        status: status(&snap),
-        health: Some(snap.health.class()),
+        label: snap.name,
+        service: None,
+        search: if id.kind == ResourceKind::Container {
+            raw.to_lowercase()
+        } else {
+            String::new()
+        },
+        status,
+        health: Some(health),
         depth,
         children,
     })
@@ -343,6 +457,73 @@ fn status(s: &ResourceSnapshot) -> String {
         },
     }
 }
+fn draw_mark(frame: &mut canvas::Frame, row: &Row, y: f32, collapsed: bool) {
+    let x = row.indent();
+    let stroke = |tint| {
+        canvas::Stroke::default()
+            .with_width(U / 3.)
+            .with_color(color(tint))
+            .with_line_cap(canvas::LineCap::Round)
+            .with_line_join(canvas::LineJoin::Round)
+    };
+    if !row.children.is_empty() {
+        let chevron = canvas::Path::new(|path| {
+            let points = if collapsed {
+                [(1., -0.75), (1.75, 0.), (1., 0.75)]
+            } else {
+                [(0.5, -0.4), (1.25, 0.4), (2., -0.4)]
+            };
+            let at = |(dx, dy)| Point::new(x + dx * U, y + dy * U);
+            path.move_to(at(points[0]));
+            path.line_to(at(points[1]));
+            path.line_to(at(points[2]));
+        });
+        frame.stroke(&chevron, stroke(T.text.secondary));
+    }
+    let at = |dx, dy| Point::new(x + dx * U, y + dy * U);
+    let tint = match row.health {
+        Some(HealthClass::Ok) => T.status.ok,
+        Some(HealthClass::Warn) => T.status.warn,
+        Some(HealthClass::Error) => T.status.error,
+        _ => T.text.muted,
+    };
+    match &row.key {
+        Key::Host => {
+            let tint = if row.health == Some(HealthClass::Ok) {
+                T.text.link_on_panel
+            } else {
+                tint
+            };
+            for dy in [-1.5, 0.5] {
+                frame.stroke(
+                    &canvas::Path::rectangle(at(4., dy), Size::new(U * 3., U)),
+                    stroke(tint),
+                );
+            }
+        }
+        Key::Resource(id) if id.kind == ResourceKind::ComposeProject => {
+            let project = canvas::Path::new(|p| {
+                p.rectangle(at(4., -1.25), Size::new(U * 3., U * 2.5));
+                p.move_to(at(4., -0.4));
+                p.line_to(at(7., -0.4));
+                p.move_to(at(5., -0.4));
+                p.line_to(at(5., 1.25));
+            });
+            frame.stroke(&project, stroke(T.text.secondary));
+        }
+        Key::Folder(_) => {}
+        Key::Resource(_) => {
+            let center = if row.branch() { 5.5 } else { 3. };
+            let dot = canvas::Path::circle(at(center, 0.), U);
+            if matches!(row.health, Some(HealthClass::Neutral | HealthClass::Error)) {
+                frame.stroke(&dot, stroke(tint));
+            } else {
+                frame.fill(&dot, color(tint));
+            }
+        }
+    }
+}
+
 struct TreeWidget<'a> {
     tree: &'a Tree,
     selected: Option<ResourceId>,
@@ -389,9 +570,11 @@ impl Widget<Message, iced::Theme, iced::Renderer> for TreeWidget<'_> {
                 if let Some(p) = cursor.position_in(bounds) {
                     let i = ((p.y + self.tree.offset) / T.sizes.tree_row) as usize;
                     if let Some(row) = self.tree.rows.get(i) {
-                        let x = T.sizes.unit * (2.0 + row.depth as f32 * 4.0);
+                        let x = row.indent();
                         shell.publish(
-                            if !row.children.is_empty() && p.x >= x && p.x < x + T.sizes.unit * 4.0
+                            if !row.children.is_empty()
+                                && (matches!(row.key, Key::Host | Key::Folder(_))
+                                    || (p.x >= x - U && p.x < x + U * 3.))
                             {
                                 Message::Toggle(i)
                             } else {
@@ -415,7 +598,9 @@ impl Widget<Message, iced::Theme, iced::Renderer> for TreeWidget<'_> {
         cursor: mouse::Cursor,
         _: &Rectangle,
     ) {
-        use iced::advanced::{Renderer as _, text::Renderer as _};
+        use iced::advanced::{
+            Renderer as _, graphics::geometry::Renderer as _, text::Renderer as _,
+        };
         let b = layout.bounds();
         let rh = T.sizes.tree_row;
         let offset = self.tree.offset;
@@ -450,131 +635,105 @@ impl Widget<Message, iced::Theme, iced::Renderer> for TreeWidget<'_> {
                     b,
                 );
             }
+            let collapsed = if self.tree.query.trim().is_empty() {
+                &self.tree.collapsed
+            } else {
+                &self.tree.filter_collapsed
+            };
+            let mut marks = canvas::Frame::new(r, b.size());
             for i in first..last {
                 let row = &self.tree.rows[i];
                 let y = b.y + i as f32 * rh - offset;
-                let selected =
-                    matches!(&row.key, Key::Resource(id) if Some(id) == self.selected.as_ref());
-                let hovered = hover == Some(i);
-                if selected || hovered {
+                let selected = self.selected.as_ref().is_some_and(|id| row.represents(id));
+                let highlighted = selected || hover == Some(i);
+                if highlighted {
                     r.fill_quad(
                         renderer::Quad {
                             bounds: Rectangle {
-                                x: b.x,
+                                x: b.x + U * 1.5,
                                 y,
-                                width: b.width,
+                                width: b.width - U * 3.,
                                 height: rh,
                             },
+                            border: iced::border::rounded(U),
                             ..Default::default()
                         },
                         color(if selected { T.bg.selection } else { T.bg.hover }),
                     );
                 }
-                let x = b.x + T.sizes.unit * (2.0 + row.depth as f32 * 4.0);
-                let draw_text =
-                    |r: &mut iced::Renderer, value: String, x: f32, width: f32, c: iced::Color| {
-                        r.fill_text(
-                            text::Text {
-                                content: value,
-                                bounds: Size::new(width.max(0.0), rh),
-                                size: Pixels(T.fonts.ui_size),
-                                line_height: text::LineHeight::Absolute(Pixels(rh)),
-                                font: iced::Font::with_name(T.fonts.ui_family),
-                                align_x: text::Alignment::Left,
-                                align_y: alignment::Vertical::Center,
-                                shaping: text::Shaping::Advanced,
-                                wrapping: text::Wrapping::None,
-                            },
-                            Point::new(x, y + rh / 2.0),
-                            c,
-                            Rectangle {
-                                x,
-                                y: b.y,
-                                width: width.max(0.),
-                                height: b.height,
-                            },
-                        );
-                    };
-                if !row.children.is_empty() {
-                    draw_text(
-                        r,
-                        if (if self.tree.query.trim().is_empty() {
-                            &self.tree.collapsed
-                        } else {
-                            &self.tree.filter_collapsed
-                        })
-                        .contains(&row.key)
-                        {
-                            "▸"
-                        } else {
-                            "▾"
-                        }
-                        .into(),
-                        x,
-                        T.sizes.unit * 4.0,
-                        color(T.text.secondary),
-                    );
-                }
-                let dot_x = x + if row.children.is_empty() {
-                    T.sizes.unit * 2.0
-                } else {
-                    T.sizes.unit * 4.0
-                };
-                if let Some(h) = row.health {
-                    let c = match h {
-                        HealthClass::Ok => T.status.ok,
-                        HealthClass::Warn => T.status.warn,
-                        HealthClass::Error => T.status.error,
-                        HealthClass::Neutral => T.text.muted,
-                    };
-                    let d = T.sizes.unit * 2.0;
-                    r.fill_quad(
-                        renderer::Quad {
-                            bounds: Rectangle {
-                                x: dot_x,
-                                y: y + (rh - d) / 2.0,
-                                width: d,
-                                height: d,
-                            },
-                            border: iced::Border {
-                                radius: (d / 2.0).into(),
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        },
-                        color(c),
-                    );
-                }
-                let label_x = dot_x + T.sizes.unit * 4.0;
-                let status_w = if row.depth == 0 {
-                    b.width * 0.48
-                } else {
-                    b.width * 0.24
-                };
-                let status_x = b.x + b.width - status_w - T.sizes.unit * 2.0;
-                draw_text(
-                    r,
-                    row.label.clone(),
-                    label_x,
-                    status_x - label_x,
-                    color(T.text.primary),
+                draw_mark(
+                    &mut marks,
+                    row,
+                    y - b.y + rh / 2.,
+                    collapsed.contains(&row.key),
                 );
-                draw_text(
-                    r,
-                    row.status.clone(),
-                    status_x,
-                    status_w,
-                    color(if selected || hovered {
-                        if row.health == Some(HealthClass::Warn) {
-                            T.text.warn_card_title
-                        } else {
-                            T.text.secondary
-                        }
+                let label_x = b.x
+                    + row.indent()
+                    + U * match row.key {
+                        Key::Folder(_) => 3.5,
+                        _ if row.branch() => 9.,
+                        _ => 5.5,
+                    };
+                let right = b.x + b.width - U * 3.5;
+                let status_w = (row.status.chars().count() as f32 * T.fonts.log_size * 0.6 + U)
+                    .min(b.width * 0.4);
+                let label_w = (right - status_w - U * 2. - label_x).max(0.);
+                let secondary = if highlighted {
+                    T.text.secondary
+                } else {
+                    T.text.muted
+                };
+                let status_color = match row.health {
+                    Some(HealthClass::Warn) if highlighted => T.text.warn_card_title,
+                    Some(HealthClass::Warn) => T.status.warn,
+                    Some(HealthClass::Error) if highlighted => T.text.primary,
+                    Some(HealthClass::Error) => T.text.error,
+                    _ => secondary,
+                };
+                for (value, x, width, tint, is_status) in [
+                    (&row.label, label_x, label_w, T.text.primary, false),
+                    (&row.status, right - status_w, status_w, status_color, true),
+                ] {
+                    let font = if !is_status && row.branch() {
+                        heading()
                     } else {
-                        T.text.muted
-                    }),
-                );
+                        iced::Font::with_name(T.fonts.ui_family)
+                    };
+                    let size = if is_status {
+                        T.fonts.log_size
+                    } else {
+                        T.fonts.ui_size
+                    };
+                    r.fill_text(
+                        text::Text {
+                            content: value.clone(),
+                            bounds: Size::new(width, rh),
+                            size: Pixels(size),
+                            line_height: text::LineHeight::Absolute(Pixels(rh)),
+                            font,
+                            align_x: if is_status {
+                                text::Alignment::Right
+                            } else {
+                                text::Alignment::Left
+                            },
+                            align_y: alignment::Vertical::Center,
+                            shaping: text::Shaping::Advanced,
+                            wrapping: text::Wrapping::None,
+                        },
+                        Point::new(if is_status { right } else { x }, y + rh / 2.),
+                        color(tint),
+                        Rectangle {
+                            x,
+                            y: b.y,
+                            width,
+                            height: b.height,
+                        },
+                    );
+                }
             }
+            r.with_translation(iced::Vector::new(b.x, b.y), |r| {
+                r.draw_geometry(marks.into_geometry())
+            });
         });
     }
 }
@@ -597,13 +756,13 @@ mod tests {
         let project = ResourceId::new(&backend, ResourceKind::ComposeProject, "stack");
         let service = ResourceId::new(&backend, ResourceKind::ComposeService, "stack/api");
         let container = ResourceId::new(&backend, ResourceKind::Container, "abc");
-        for (id, parent) in [
-            (project.clone(), None),
-            (service.clone(), Some(project.clone())),
-            (container.clone(), Some(service)),
+        for (id, name, parent) in [
+            (project.clone(), "stack", None),
+            (service.clone(), "api", Some(project.clone())),
+            (container.clone(), "abc", Some(service)),
         ] {
             store.apply(BackendEvent::Upsert(ResourceSnapshot {
-                name: id.key.clone(),
+                name: name.into(),
                 id,
                 parent,
                 health: Health::Healthy,
@@ -620,12 +779,13 @@ mod tests {
         let mut tree = Tree::default();
         tree.refresh(&store, &backend);
         assert_eq!(tree.rows[0].status, "Disconnected");
-        let i = tree
+        let service_index = tree
             .rows
             .iter()
             .position(|r| r.key == Key::Resource(container.clone()))
             .unwrap();
-        assert_eq!(tree.update(Message::Select(i)), Some(container));
+        assert_eq!(tree.rows[service_index].label, "api");
+        assert_eq!(tree.update(Message::Select(service_index)), Some(container));
         let i = tree
             .rows
             .iter()
@@ -633,7 +793,7 @@ mod tests {
             .unwrap();
         tree.update(Message::Toggle(i));
         tree.refresh(&store, &backend);
-        assert!(!tree.rows.iter().any(|r| r.label == "abc"));
+        assert!(!tree.rows.iter().any(|r| r.label == "api"));
         tree.focus_kind(ResourceKind::Image);
         assert!(
             tree.rows
@@ -652,7 +812,7 @@ mod tests {
         for (id, name, parent) in [
             (project.clone(), "stack", None),
             (service.clone(), "api", Some(project.clone())),
-            (container.clone(), "api-container", Some(service)),
+            (container.clone(), "api-container", Some(service.clone())),
         ] {
             store.apply(BackendEvent::Upsert(ResourceSnapshot {
                 name: name.into(),
@@ -671,20 +831,100 @@ mod tests {
             .position(|row| row.key == Key::Resource(project.clone()))
             .unwrap();
         tree.update(Message::Toggle(project_row));
-        assert!(!tree.rows.iter().any(|row| row.label == "api-container"));
+        assert!(!tree.rows.iter().any(|row| row.represents(&container)));
 
-        tree.update(Message::Filter("api".into()));
+        tree.update(Message::Filter("api-container".into()));
         assert!(tree.rows.iter().any(|row| row.label == "stack"));
-        assert!(tree.rows.iter().any(|row| row.label == "api-container"));
+        let filtered_service = tree
+            .rows
+            .iter()
+            .find(|row| row.key == Key::Resource(container.clone()))
+            .unwrap();
+        assert_eq!(filtered_service.label, "api");
+        assert!(filtered_service.represents(&service));
         tree.update(Message::Filter("no-such-resource".into()));
         assert!(tree.rows.is_empty());
         tree.update(Message::ClearFilter);
-        assert!(!tree.rows.iter().any(|row| row.label == "api-container"));
+        assert!(!tree.rows.iter().any(|row| row.represents(&container)));
 
         tree.update(Message::Filter("still filtered".into()));
-        tree.reveal(&container);
+        tree.reveal(&service);
         assert!(tree.query.is_empty());
-        assert!(tree.rows.iter().any(|row| row.label == "api-container"));
+        assert!(
+            tree.rows
+                .iter()
+                .any(|row| { row.key == Key::Resource(container.clone()) && row.label == "api" })
+        );
         assert!(!tree.collapsed.contains(&Key::Resource(project)));
+        tree.update(Message::CollapseProjects(true));
+        assert!(!tree.rows.iter().any(|row| row.represents(&container)));
+        tree.update(Message::CollapseProjects(false));
+        assert!(tree.rows.iter().any(|row| row.represents(&container)));
+    }
+
+    #[test]
+    fn published_ports_preserve_health_search_and_clean_exits_are_neutral() {
+        let store = Store::new(StoreConfig::default());
+        let backend = BackendId("docker:test".into());
+        let id = ResourceId::new(&backend, ResourceKind::Container, "test");
+        let mut snapshot = ResourceSnapshot {
+            name: "web".into(),
+            id: id.clone(),
+            parent: None,
+            health: Health::Healthy,
+            labels: BTreeMap::new(),
+            detail: serde_json::json!({"ports":[{"host_port":null},{"host_port":8080}]}),
+        };
+        store.apply(BackendEvent::Upsert(snapshot.clone()));
+        let mut tree = Tree::default();
+        tree.refresh(&store, &backend);
+        tree.update(Message::Filter("healthy".into()));
+        let web = tree.rows.iter().find(|row| row.represents(&id)).unwrap();
+        assert_eq!(web.status, ":8080");
+        for (code, expected) in [(0, HealthClass::Neutral), (137, HealthClass::Error)] {
+            snapshot.health = Health::Exited { code, oom: false };
+            store.apply(BackendEvent::Upsert(snapshot.clone()));
+            tree.refresh(&store, &backend);
+            tree.update(Message::Filter("exited".into()));
+            let web = tree.rows.iter().find(|row| row.represents(&id)).unwrap();
+            assert_eq!(web.status, format!("exited {code}"));
+            assert_eq!(web.health, Some(expected));
+        }
+    }
+
+    #[test]
+    fn multiple_replicas_remain_distinct_children_of_service() {
+        let store = Store::new(StoreConfig::default());
+        let backend = BackendId("docker:local".into());
+        let project = ResourceId::new(&backend, ResourceKind::ComposeProject, "stack");
+        let service = ResourceId::new(&backend, ResourceKind::ComposeService, "stack/api");
+        let first = ResourceId::new(&backend, ResourceKind::Container, "container-1");
+        let second = ResourceId::new(&backend, ResourceKind::Container, "container-2");
+        for (id, name, parent) in [
+            (project.clone(), "stack", None),
+            (service.clone(), "api", Some(project)),
+            (first.clone(), "api-1", Some(service.clone())),
+            (second.clone(), "api-2", Some(service.clone())),
+        ] {
+            store.apply(BackendEvent::Upsert(ResourceSnapshot {
+                name: name.into(),
+                id,
+                parent,
+                health: Health::Healthy,
+                labels: BTreeMap::new(),
+                detail: serde_json::Value::Null,
+            }));
+        }
+        let mut tree = Tree::default();
+        tree.refresh(&store, &backend);
+        let service_row = tree
+            .rows
+            .iter()
+            .find(|row| row.key == Key::Resource(service.clone()))
+            .unwrap();
+        assert_eq!(service_row.label, "api");
+        assert_eq!(service_row.children.len(), 2);
+        assert_eq!(service_row.children[0].key, Key::Resource(first));
+        assert_eq!(service_row.children[1].key, Key::Resource(second));
     }
 }

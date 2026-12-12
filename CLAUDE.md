@@ -11,7 +11,7 @@ workflow of a JetBrains IDE (New UI, dark theme). Working name: **Dockyard**.
 - `design/mockup.html`: the reference screen (open it in a browser). Match it.
 
 ## Current phase
-**Phase 2, Docker navigation, responsive panels and read-only remote Compose previews.** Keep Kubernetes on hold until the Docker workflow is usable. Local Compose files link to service status, the inspector and logs on either backend. The FakeBackend editor supports YAML and Dockerfile tabs, syntax highlighting, undo/redo and YAML breadcrumbs. The Compose example has service navigation, inline status and an undoable memory-limit fix. An optional external YAML language server provides validation and completion. Edits stay in memory. Live changes require confirmation for container Start, Stop and Restart or Compose Up and Down.
+**Phase 2, Compact Docker Services tree, responsive panels and read-only remote Compose previews.** Keep Kubernetes on hold until the Docker workflow is usable. Local Compose files link to service status, the inspector and logs on either backend. The FakeBackend editor supports YAML and Dockerfile tabs, syntax highlighting, undo/redo and YAML breadcrumbs. The Compose example has service navigation, inline status and an undoable memory-limit fix. An optional external YAML language server provides validation and completion. Edits stay in memory. Live changes require confirmation for container Start, Stop and Restart or Compose Up and Down.
 Update this line when the phase changes.
 
 ## Ground rules
@@ -40,6 +40,9 @@ Update this line when the phase changes.
 - On SSH connections, select a Compose project, service or container to view its remote YAML.
   Choose Reload YAML or select the project again to reload. Dockyard can read host files via SSH and Dockhand stack
   files via the Docker archive API. Pass `--compose` to use an explicit local file instead.
+- Single-container Compose services use one tree row. Select it for the container inspector.
+  Expand a replicated service to inspect individual containers. Collapse or expand all projects
+  from the Services header.
 - Filter Services by name or status. Click a status bar count to cycle through matching
   containers and show their logs. On narrow windows, switch between the editor and inspector
   with the toolbar button.
