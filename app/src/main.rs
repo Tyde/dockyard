@@ -136,6 +136,11 @@ fn run(
                 actions,
             )
         }
+        None if docker.endpoint.starts_with("ssh://") => {
+            dockyard_ui::run_ssh(store, id, docker, |project| {
+                std::sync::Arc::new(dockyard_compose::Services::new(Some(project), None))
+            })
+        }
         None if !options.fake => dockyard_ui::run_docker(store, id, docker),
         None => dockyard_ui::run_simulation(
             store,

@@ -1,4 +1,4 @@
-use crate::{T, color, compose, editor, inspector, lifecycle, logs, terminal, tree};
+use crate::{T, color, compose, editor, inspector, lifecycle, logs, remote, terminal, tree};
 use dockyard_core::{BackendId, ConnState, Health, ResourceId, ResourceKind, Store, StoreChange};
 use iced::widget::{Space, button, canvas, column, container, row, text, tooltip};
 use iced::{Center, Element, Fill, Font, Point, Size, Task};
@@ -38,6 +38,20 @@ pub fn run_docker(store: Store, backend: BackendId, docker: DockerActions) -> ic
     open(store, backend, None, Some(docker))
 }
 
+pub fn run_ssh(
+    store: Store,
+    backend: BackendId,
+    docker: DockerActions,
+    provider: fn(String) -> Arc<dyn Provider>,
+) -> iced::Result {
+    open(
+        store,
+        backend,
+        Some(Workspace::Remote(provider)),
+        Some(docker),
+    )
+}
+
 pub fn run_simulation(
     store: Store,
     backend: BackendId,
@@ -74,6 +88,7 @@ pub struct ComposeActions {
 
 #[derive(Clone)]
 enum Workspace {
+    Remote(remote::ProviderFor),
     Examples(Providers, Option<ComposeActions>),
     Compose {
         name: String,
@@ -155,6 +170,7 @@ struct Shell {
     store: Store,
     backend: BackendId,
     editor: Option<editor::Editor>,
+    remote: Option<remote::Preview>,
     fake: bool,
     controls: Option<compose::Controls>,
     terminals: Option<terminal::Tabs>,
@@ -173,6 +189,7 @@ struct Shell {
 enum Message {
     Refresh { resources: bool, logs: bool },
     Editor(editor::Message),
+    Remote(dockyard_core::CommandId, editor::Message),
     Compose(compose::Message),
     Lifecycle(lifecycle::Message),
     Terminal(terminal::Message),
@@ -191,6 +208,12 @@ impl Shell {
     ) -> (Self, Task<Message>) {
         let rx = store.subscribe();
         // Wake on changes and coalesce bursts to one view update per frame.
+        let remote = match (&workspace, &docker) {
+            (Some(Workspace::Remote(provider)), Some(docker)) => {
+                Some(remote::Preview::new(docker.clone(), *provider))
+            }
+            _ => None,
+        };
         let editor_enabled = workspace.is_some();
         let changes = iced::futures::stream::unfold(rx, move |mut rx| async move {
             let first = rx.recv().await;
@@ -245,13 +268,14 @@ impl Shell {
                 fake,
                 actions,
             ),
-            None => (None, Task::none(), false, None),
+            None | Some(Workspace::Remote(_)) => (None, Task::none(), false, None),
         };
         (
             Self {
                 store,
                 backend,
                 editor,
+                remote,
                 fake,
                 endpoint: docker
                     .as_ref()
@@ -325,6 +349,9 @@ impl Shell {
                 }
             }
             Message::Refresh { resources, logs } => {
+                if let Some(remote) = &mut self.remote {
+                    remote.refresh(&self.store, resources);
+                }
                 if let Some(tabs) = &mut self.terminals {
                     tabs.refresh(&self.store);
                 }
@@ -359,6 +386,9 @@ impl Shell {
                         .is_some_and(|id| self.store.get(id).is_none())
                     {
                         self.selected = None;
+                        if let Some(remote) = &mut self.remote {
+                            remote.clear(&self.store);
+                        }
                         self.logs.select(&self.store, None);
                     }
                     if self.selected.is_none() {
@@ -371,6 +401,15 @@ impl Shell {
                 }
                 if resources || logs {
                     self.logs.refresh(&self.store, &self.backend)
+                }
+            }
+            Message::Remote(request, msg) => {
+                if let Some(remote) = &mut self.remote {
+                    let (target, task) = remote.update(request, msg, &self.store);
+                    if let Some(id) = target {
+                        return self.update(Message::Editor(editor::Message::Inspect(id)));
+                    }
+                    return task.map(move |msg| Message::Remote(request, msg));
                 }
             }
             Message::Editor(editor::Message::Inspect(id)) => {
@@ -389,6 +428,9 @@ impl Shell {
             }
             Message::Tree(msg) => {
                 if let Some(id) = self.tree.update(msg) {
+                    if let Some(remote) = &mut self.remote {
+                        remote.select(&self.store, &id);
+                    }
                     self.logs.select(&self.store, Some(&id));
                     self.selected = Some(id);
                     self.focus_project = None;
@@ -491,6 +533,8 @@ impl Shell {
                     "Demo · edits in memory only"
                 } else if self.editor.is_some() {
                     "Edits in memory only"
+                } else if self.remote.as_ref().is_some_and(remote::Preview::visible) {
+                    "Select project to reload YAML"
                 } else if self.lifecycle.is_some() {
                     ""
                 } else {
@@ -532,6 +576,9 @@ impl Shell {
         }
         if let Some(editor) = &self.editor {
             upper = upper.push(editor.view().map(Message::Editor));
+        }
+        if let Some((request, preview)) = self.remote.as_ref().and_then(remote::Preview::view) {
+            upper = upper.push(preview.map(move |msg| Message::Remote(request, msg)));
         }
         upper = match &state {
             Some(ConnState::Disconnected { reason }) => {

@@ -57,6 +57,7 @@ pub enum Command {
     ExecClose(ExecSessionId),
     FollowLogs(ResourceId, LogOpts),
     UnfollowLogs(ResourceId),
+    ReadCompose(ResourceId),
     ComposeUp(ProjectRef, Vec<String>),
     ComposeDown(ProjectRef),
     Apply(ManifestRef),
@@ -72,6 +73,7 @@ impl Command {
             Command::Start(id)
             | Command::Stop(id)
             | Command::Restart(id)
+            | Command::ReadCompose(id)
             | Command::Remove(id)
             | Command::Exec(id, _)
             | Command::FollowLogs(id, _)

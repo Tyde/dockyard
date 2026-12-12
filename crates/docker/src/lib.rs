@@ -1,4 +1,7 @@
 //! Docker Engine adapter. All I/O runs on the backend runtime.
+mod compose_files;
+mod compose_paths;
+mod compose_ssh;
 mod endpoint;
 mod exec;
 mod mapping;
@@ -107,6 +110,7 @@ impl DockerBackend {
         .await
         .map_err(reason)?;
         let (finished, mut exits) = mpsc::channel::<exec::Finished>(32);
+        let mut reads = tokio::task::JoinSet::new();
         state.connected_at = Some(tokio::time::Instant::now());
         loop {
             tokio::select! {
@@ -116,9 +120,38 @@ impl DockerBackend {
                         sink.send(BackendEvent::ExecClosed(id,result)).await.map_err(reason)?;
                     }
                 }
+                Some(response) = reads.join_next() => {
+                    let Some(id) = state.read.take() else { continue };
+                    let result = match response {
+                        Ok(files) => {
+                            sink.send(BackendEvent::ComposeFiles(id, files)).await.map_err(reason)?;
+                            Ok(())
+                        }
+                        Err(_) => Err(BackendError::Failed("Compose file reader stopped".into())),
+                    };
+                    sink.send(BackendEvent::CommandDone(id, result)).await.map_err(reason)?;
+                }
                 envelope = commands.recv() => {
                     let Some(envelope) = envelope else { return Ok(()) };
-                    let result = state.command(&docker, sink, envelope.cmd, &finished).await;
+                    let result = if let Command::ReadCompose(project) = envelope.cmd {
+                        if let Some(old) = state.read.take() {
+                            // Drop the previous task and its SSH child before starting a new read.
+                            reads = tokio::task::JoinSet::new();
+                            let error = BackendError::Failed("Another stack was selected".into());
+                            sink.send(BackendEvent::CommandDone(old, Err(error))).await.map_err(reason)?;
+                        }
+                        let host = self.host().unwrap_or_default();
+                        match compose_files::Request::new(host, &project, &state.inventory) {
+                            Ok(request) => {
+                                state.read = Some(envelope.id);
+                                reads.spawn(request.read(docker.clone()));
+                                continue;
+                            }
+                            Err(error) => Err(error),
+                        }
+                    } else {
+                        state.command(&docker, sink, envelope.cmd, &finished).await
+                    };
                     sink.send(BackendEvent::CommandDone(envelope.id, result)).await.map_err(reason)?;
                 }
                 batch = events.next() => {
@@ -176,6 +209,17 @@ impl Backend for DockerBackend {
             {
                 delay = Duration::from_secs(1);
             }
+            if let Some(id) = state.read.take()
+                && sink
+                    .send(BackendEvent::CommandDone(
+                        id,
+                        Err(BackendError::Disconnected),
+                    ))
+                    .await
+                    .is_err()
+            {
+                return;
+            }
             for (id, session) in state.execs.drain() {
                 drop(session);
                 if sink
@@ -230,6 +274,7 @@ impl Backend for DockerBackend {
                     | Command::Restart(_)
                     | Command::FollowLogs(..)
                     | Command::UnfollowLogs(_)
+                    | Command::ReadCompose(_)
                     | Command::Exec(_, _)
                     | Command::ExecInput(_, _)
                     | Command::ExecResize(_, _, _)
@@ -330,6 +375,7 @@ impl Drop for Worker {
 
 #[derive(Default)]
 struct Session {
+    read: Option<dockyard_core::CommandId>,
     connected_at: Option<tokio::time::Instant>,
     inventory: HashMap<ResourceId, ResourceSnapshot>,
     stats: HashMap<ResourceId, Worker>,

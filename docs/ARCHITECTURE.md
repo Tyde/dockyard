@@ -242,6 +242,17 @@ If the server is absent or exits, the editor keeps local highlighting and diagno
 
 ## Contract changes
 
+- Phase 2 SSH Compose previews add `ReadCompose(ResourceId)` for a Compose project and
+  `ComposeFiles(CommandId, Vec<ComposeFile>)` before `CommandDone`. Each file carries its
+  path and either UTF-8 source or an error. The store accepts only the current request
+  and releases its response when consumed. New selections supersede pending requests.
+  Remote content stays in memory and is excluded from debug output and the language server.
+  The backend resolves ordered YAML paths from Compose config file and working directory
+  labels. It accepts up to 12 files of 1 MiB each. Ordinary paths go to a fixed SSH script
+  via stdin. With one running Dockhand container mounting `/app/data`, paths under
+  `/app/data/stacks/` are read through Docker’s archive API in that container. Dockyard
+  reads a single regular archive member in memory without extraction or container exec.
+
 - Phase 2 Docker terminals extend `Exec` with `ExecInput`, `ExecResize` (columns, rows) and
   `ExecClose`, addressed by `ExecSessionId`. Each command gets a `CommandDone`. Successful
   Docker attachment acknowledges the initial command. `ExecOutput` carries raw bytes via

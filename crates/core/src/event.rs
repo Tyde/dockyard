@@ -95,6 +95,22 @@ pub enum BackendError {
     Disconnected,
 }
 
+/// A single file from a project read. Do not include source in debug output.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComposeFile {
+    pub path: String,
+    pub source: Result<String, String>,
+}
+
+impl std::fmt::Debug for ComposeFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ComposeFile")
+            .field("path", &self.path)
+            .field("available", &self.source.is_ok())
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum BackendEvent {
@@ -103,6 +119,7 @@ pub enum BackendEvent {
     Stats(ResourceId, StatsSample),
     Log(ResourceId, LogLine),
     Connection(BackendId, ConnState),
+    ComposeFiles(CommandId, Vec<ComposeFile>),
     CommandDone(CommandId, Result<(), BackendError>),
     /// Ordered TTY bytes. Always use EventSink::send, including for partial UTF-8.
     ExecOutput(ExecSessionId, Vec<u8>),

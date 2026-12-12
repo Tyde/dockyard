@@ -11,7 +11,9 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 use tokio::sync::{broadcast, mpsc};
 
-use crate::event::{BackendError, BackendEvent, ConnState, LogLine, ResourceSnapshot, StatsSample};
+use crate::event::{
+    BackendError, BackendEvent, ComposeFile, ConnState, LogLine, ResourceSnapshot, StatsSample,
+};
 use crate::health::HealthClass;
 use crate::ids::{BackendId, CommandId, ExecSessionId, ResourceId, ResourceKind};
 
@@ -71,6 +73,7 @@ const EXEC_LIMIT: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
 struct Inner {
+    compose: Option<(CommandId, Vec<ComposeFile>)>,
     exec: HashMap<ExecSessionId, ExecBatch>,
     resources: HashMap<ResourceId, ResourceSnapshot>,
     first_seen: HashMap<ResourceId, u64>,
@@ -317,6 +320,14 @@ impl Store {
                         notes.push(StoreChange::Exec(id));
                     }
                 }
+                BackendEvent::ComposeFiles(id, files) => {
+                    // The following CommandDone wakes the view. Ignore superseded reads.
+                    if let Some((request, slot)) = &mut g.compose
+                        && *request == id
+                    {
+                        *slot = files;
+                    }
+                }
                 BackendEvent::CommandDone(id, res) => {
                     if g.commands.insert(id, res).is_none() {
                         g.command_order.push_back(id);
@@ -462,6 +473,19 @@ impl Store {
             }
         }
         out
+    }
+
+    /// Only keep a response for the current editor request.
+    pub fn watch_compose(&self, id: CommandId) {
+        self.inner.write().compose = Some((id, Vec::new()));
+    }
+    pub fn take_compose(&self, id: CommandId) -> Vec<ComposeFile> {
+        self.inner
+            .write()
+            .compose
+            .take_if(|(request, _)| *request == id)
+            .map(|(_, files)| files)
+            .unwrap_or_default()
     }
 
     pub fn command_result(&self, id: CommandId) -> Option<Result<(), BackendError>> {

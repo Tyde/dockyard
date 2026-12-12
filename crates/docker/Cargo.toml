@@ -16,7 +16,8 @@ dockyard-core.workspace = true
 bollard = { version = "0.22.0", features = ["ssl"] }
 futures-util = "0.3.34"
 async-trait.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["process", "io-util"] }
+tar = { version = "0.4.46", default-features = false }
 serde_json.workspace = true
 jiff.workspace = true
 tracing.workspace = true

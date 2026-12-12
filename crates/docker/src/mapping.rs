@@ -138,7 +138,22 @@ pub(crate) fn snapshots(
             .flat_map(|n| n.keys().cloned())
             .collect();
         network_names.sort();
+        // Dockhand runs Compose inside its own filesystem namespace.
+        let dockhand_data = config
+            .and_then(|c| c.image.as_deref())
+            .is_some_and(|image| {
+                matches!(
+                    image.split([':', '@']).next(),
+                    Some("fnsys/dockhand" | "docker.io/fnsys/dockhand")
+                )
+            })
+            && c.mounts
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|m| m.destination.as_deref() == Some("/app/data"));
         let detail = json!({
+            "dockhand_data":dockhand_data,
             "image": config.and_then(|c| c.image.as_ref()),
             "image_digest": c.image,
             "ports": ports,

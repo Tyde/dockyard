@@ -203,6 +203,7 @@ pub struct Editor {
     active: usize,
     providers: Vec<Arc<dyn Provider>>,
     yaml: yaml::Yaml,
+    read_only: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -266,6 +267,7 @@ impl Editor {
             active: 0,
             providers,
             yaml: Default::default(),
+            read_only: false,
         }
     }
 
@@ -275,6 +277,25 @@ impl Editor {
             active: 0,
             providers,
             yaml: Default::default(),
+            read_only: false,
+        }
+    }
+
+    /// Builds a multi-file editor for remote files that can be inspected but not changed.
+    pub fn remote(files: Vec<(String, String)>, providers: Vec<Arc<dyn Provider>>) -> Self {
+        assert!(
+            !files.is_empty(),
+            "remote editor requires at least one file"
+        );
+        Self {
+            tabs: files
+                .into_iter()
+                .map(|(name, source)| Tab::new((&name, Language::Yaml, &source)))
+                .collect(),
+            active: 0,
+            providers,
+            yaml: Default::default(),
+            read_only: true,
         }
     }
 
@@ -283,6 +304,9 @@ impl Editor {
     }
 
     pub fn start_yaml(&mut self) -> Task<Message> {
+        if self.read_only {
+            return Task::none();
+        }
         self.yaml.start(self.tabs[0].source.clone())
     }
 
@@ -312,6 +336,13 @@ impl Editor {
         store: &Store,
         backend: &BackendId,
     ) -> Task<Message> {
+        if self.read_only {
+            match &message {
+                Message::Action(action) if !action.is_edit() => {}
+                Message::Select(_) | Message::Problem(_) | Message::Scrolled(_) => {}
+                _ => return Task::none(),
+            }
+        }
         let tab = &mut self.tabs[self.active];
         let applying = matches!(message, Message::Apply(_) | Message::Accept);
         let old = tab.spans.clone();
@@ -433,8 +464,10 @@ impl Editor {
         }
         let tab = &self.tabs[self.active];
         let diagnostics = &tab.decorations.diagnostics;
-        tabs = tabs.push(Space::new().width(Fill));
-        let yaml = self.active == 0 && self.yaml.started();
+        if !self.read_only {
+            tabs = tabs.push(Space::new().width(Fill));
+        }
+        let yaml = !self.read_only && self.active == 0 && self.yaml.started();
         let completing = yaml && self.yaml.active();
         if yaml {
             tabs = tabs.push(self.yaml.control());
@@ -454,6 +487,15 @@ impl Editor {
                 .on_press(Message::Problem(tab.problem)),
             );
         }
+        let tabs: Element<'_, Message> = if self.read_only {
+            scrollable(tabs)
+                .direction(scrollable::Direction::Horizontal(Default::default()))
+                .width(Fill)
+                .into()
+        } else {
+            tabs.into()
+        };
+        let read_only = self.read_only;
         let editor = responsive(move |size| {
             tab.viewport.set(size);
             let columns = tab
@@ -491,7 +533,22 @@ impl Editor {
                     value: color(T.text.editor),
                     selection: color(T.bg.selection),
                 })
-                .key_binding(move |key| binding(key, yaml, completing))
+                .key_binding(move |key| {
+                    use text_editor::Binding;
+                    binding(key, yaml, completing).filter(|b| {
+                        !read_only
+                            || matches!(
+                                b,
+                                Binding::Unfocus
+                                    | Binding::Copy
+                                    | Binding::Move(_)
+                                    | Binding::Select(_)
+                                    | Binding::SelectAll
+                                    | Binding::SelectWord
+                                    | Binding::SelectLine
+                            )
+                    })
+                })
                 .on_action(Message::Action);
             let layer = canvas(overlay::Overlay {
                 source: &tab.source,
@@ -567,7 +624,9 @@ impl Editor {
                         .on_press(Message::Problem((tab.problem + 1) % diagnostics.len())),
                 );
             }
-            if let Some(fix) = &d.fix {
+            if !self.read_only
+                && let Some(fix) = &d.fix
+            {
                 warning = warning.push(
                     button(
                         text(&fix.title)
@@ -704,5 +763,35 @@ mod tests {
         send!(Message::Redo);
         assert_eq!(editor.tabs[0].content.text(), "app: café");
         assert_eq!(editor.tabs[0].content.cursor(), cursor);
+    }
+
+    #[test]
+    fn remote_files_keep_selection_and_reject_all_edit_paths() {
+        let files = vec![
+            (
+                "/cluster/very/long/path/config.yaml".into(),
+                "name: remote\n".into(),
+            ),
+            ("/cluster/other.yaml".into(), "kind: Pod\n".into()),
+        ];
+        let mut editor = Editor::remote(files, vec![]);
+        let store = Store::new(Default::default());
+        let backend = BackendId("remote".into());
+        let original = editor.tabs[0].source.clone();
+        let _ = editor.update(Message::Action(Action::SelectAll), &store, &backend);
+        let cursor = editor.tabs[0].content.cursor();
+        let _ = editor.update(
+            Message::Action(Action::Edit(Edit::Paste(Arc::new("changed".into())))),
+            &store,
+            &backend,
+        );
+        let _ = editor.update(Message::Undo, &store, &backend);
+        let _ = editor.update(Message::Redo, &store, &backend);
+        let _ = editor.update(Message::Apply(0), &store, &backend);
+        let _ = editor.update(Message::Complete, &store, &backend);
+        assert_eq!(editor.tabs[0].source, original);
+        assert_eq!(editor.tabs[0].content.cursor(), cursor);
+        let _ = editor.update(Message::Select(1), &store, &backend);
+        assert_eq!(editor.tabs[1].name, "/cluster/other.yaml");
     }
 }

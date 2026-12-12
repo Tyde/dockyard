@@ -55,6 +55,9 @@ kinds only; exec terminals. Nobody edits another workstream's crate, only the co
 - [x] Docker exec terminals with per-shell tabs, interactive TTY input, ANSI output, scrollback,
       resizing and session cleanup. Verified with the simulated shell and a local upgraded HTTP
       connection. No exec commands were run on the live host.
+- [x] Discover Compose files on SSH hosts and show read-only YAML tabs, linked services and
+      individual file errors. Verified all three running Rocky stacks through Dockhand’s
+      Docker archive endpoint. Explicit local Compose files keep their own workspace.
 
 ## Phase 3: features that cross workstreams
 Inline status, diagnostics with quick fixes, live-vs-file diff, jump to definition. Each is a
