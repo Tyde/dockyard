@@ -10,11 +10,14 @@ and `git log -5 --oneline` for newer work. The workflow file exists but there is
   [architecture decisions](ARCHITECTURE.md#decision-log), including [contract changes](ARCHITECTURE.md#contract-changes).
 - Run `cargo run -p app -- --fake` for development. The last visual pass used simulated projects
   at 1440×900 and 900×720. The additional crowded inventory was temporary.
-- **Suggested next step, pending user direction** — Docker diagnostics for restart loops,
-  OOM kills and memory pressure. First check what `crates/docker/src/mapping.rs` and the store
-  actually expose. An exit code of 137 alone does not establish an OOM kill. Start with fixture
-  cases and pure rules in `crates/diagnostics`. The existing Compose `mem_limit` check already
-  compares configured limits with observed peaks.
+- **Current milestone: Docker diagnostics** for restart loops, OOM kills, memory pressure and
+  failing health checks. Agreed plan: (1) collect the data, (2) pure rules in `crates/diagnostics`
+  with fixture cases, (3) inspector warning card and tree status, (4) link findings to the
+  Compose `mem_limit` quick fix. Work from snapshots first (restart counts over time). A `core`
+  event for `oom`, `die` and `restart` is deferred, so child-process OOM kills without a
+  container exit stay hidden. An exit code of 137 alone does not establish an OOM kill.
+  Step 1 is done: container details carry restart, exit, OOM and health fields, and
+  `mem_bytes` is the working set as in `docker stats`. Next is step 2.
 - **Current limits** — no file saving, remote Compose writes from the preview, container file
   browser, image build or push, or Kubernetes backend. A local `--compose` file can still target
   a remote Engine. Exec opens a real shell immediately on a live container.

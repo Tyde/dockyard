@@ -77,7 +77,7 @@ fn map_stats(v: &ContainerStatsResponse) -> StatsSample {
             .and_then(|s| s.to_string().parse().ok())
             .unwrap_or_else(jiff::Timestamp::now),
         cpu_percent: cpu_percent as f32,
-        mem_bytes: v.memory_stats.as_ref().and_then(|m| m.usage).unwrap_or(0),
+        mem_bytes: working_set(v.memory_stats.as_ref()),
         mem_limit_bytes: v
             .memory_stats
             .as_ref()
@@ -86,6 +86,21 @@ fn map_stats(v: &ContainerStatsResponse) -> StatsSample {
         net_rx_bytes: rx,
         net_tx_bytes: tx,
     }
+}
+
+/// Memory usage minus inactive file cache, as `docker stats` reports it.
+fn working_set(memory: Option<&bollard::models::ContainerMemoryStats>) -> u64 {
+    let usage = memory.and_then(|m| m.usage).unwrap_or(0);
+    let cache = memory
+        .and_then(|m| m.stats.as_ref())
+        .and_then(|s| {
+            s.get("inactive_file")
+                .or_else(|| s.get("total_inactive_file"))
+        })
+        .copied()
+        .filter(|cache| *cache < usage)
+        .unwrap_or(0);
+    usage.saturating_sub(cache)
 }
 
 pub(crate) async fn logs(docker: Docker, id: ResourceId, opts: LogOpts, sink: EventSink) {
@@ -198,6 +213,44 @@ mod tests {
         assert_eq!(
             map_stats(&ContainerStatsResponse::default()).cpu_percent,
             0.0
+        );
+    }
+
+    fn memory(usage: u64, stats: &[(&str, u64)]) -> ContainerStatsResponse {
+        let stats: std::collections::HashMap<_, _> =
+            stats.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        serde_json::from_value(serde_json::json!({
+            "memory_stats": {"usage": usage, "stats": stats}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn working_set_subtracts_inactive_file_cache() {
+        assert_eq!(
+            map_stats(&memory(1000, &[("inactive_file", 300)])).mem_bytes,
+            700
+        );
+        assert_eq!(
+            map_stats(&memory(1000, &[("total_inactive_file", 200)])).mem_bytes,
+            800
+        );
+        assert_eq!(
+            map_stats(&memory(
+                1000,
+                &[("inactive_file", 300), ("total_inactive_file", 900)]
+            ))
+            .mem_bytes,
+            700
+        );
+        assert_eq!(map_stats(&memory(1000, &[])).mem_bytes, 1000);
+        assert_eq!(
+            map_stats(&memory(1000, &[("inactive_file", 1000)])).mem_bytes,
+            1000
+        );
+        assert_eq!(
+            map_stats(&memory(1000, &[("inactive_file", 5000)])).mem_bytes,
+            1000
         );
     }
 

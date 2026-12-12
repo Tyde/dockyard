@@ -220,6 +220,12 @@ If the server is absent or exits, the editor keeps local highlighting and diagno
 
 ## Contract changes
 
+- Phase 2 Docker diagnostics: `StatsSample::mem_bytes` now excludes inactive file cache
+  (`inactive_file` on cgroup v2, `total_inactive_file` on v1), matching `docker stats`. Peaks
+  and the Compose `mem_limit` check use this working set. Container details add
+  `restart_count`, `restart_max_retries`, `exit_code`, `oom_killed`, `finished_at`,
+  `state_error`, `health_status`, `health_failing_streak` and `health_last_output` (at most
+  512 bytes).
 - Phase 2 SSH Compose previews add `ReadCompose(ResourceId)` for a Compose project and
   `ComposeFiles(CommandId, Vec<ComposeFile>)` before `CommandDone`. Each file carries its
   path and either UTF-8 source or an error. The store accepts only the current request

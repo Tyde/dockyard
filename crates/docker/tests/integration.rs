@@ -44,6 +44,16 @@ async fn local_engine_inventory_commands_and_shutdown() {
                 .expect("event channel")
             {
                 BackendEvent::Upsert(snapshot) if snapshot.id.kind == ResourceKind::Container => {
+                    assert!(
+                        snapshot.detail["restart_count"].is_number(),
+                        "restart_count should be a number for {}",
+                        snapshot.name
+                    );
+                    assert!(
+                        snapshot.detail["oom_killed"].is_boolean(),
+                        "oom_killed should be a bool for {}",
+                        snapshot.name
+                    );
                     inventory.insert(snapshot.id.key);
                 }
                 BackendEvent::Connection(id, ConnState::Connected { server, version })

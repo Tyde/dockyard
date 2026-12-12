@@ -152,6 +152,7 @@ pub(crate) fn snapshots(
                 .unwrap_or_default()
                 .iter()
                 .any(|m| m.destination.as_deref() == Some("/app/data"));
+        let state_health = state.and_then(|s| s.health.as_ref());
         let detail = json!({
             "dockhand_data":dockhand_data,
             "image": config.and_then(|c| c.image.as_ref()),
@@ -162,7 +163,32 @@ pub(crate) fn snapshots(
             "mem_limit_bytes": host.and_then(|h| h.memory).filter(|v| *v > 0),
             "started_at": state.and_then(|s| s.started_at.as_ref()),
             "status": state.and_then(|s| s.status),
-            "running": state.and_then(|s| s.running).unwrap_or(false)
+            "running": state.and_then(|s| s.running).unwrap_or(false),
+            "restart_count": c.restart_count,
+            "restart_max_retries": host
+                .and_then(|h| h.restart_policy.as_ref())
+                .and_then(|p| p.maximum_retry_count)
+                .filter(|n| *n > 0),
+            "exit_code": state.and_then(|s| s.exit_code),
+            "oom_killed": state.and_then(|s| s.oom_killed).unwrap_or(false),
+            "finished_at": state
+                .and_then(|s| s.finished_at.as_deref())
+                .filter(|t| !t.is_empty() && !t.starts_with("0001-01-01")),
+            "state_error": state
+                .and_then(|s| s.error.as_deref())
+                .map(str::trim)
+                .filter(|e| !e.is_empty()),
+            "health_status": state_health
+                .and_then(|h| h.status)
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty()),
+            "health_failing_streak": state_health.and_then(|h| h.failing_streak),
+            "health_last_output": state_health
+                .and_then(|h| h.log.as_ref())
+                .and_then(|l| l.last())
+                .and_then(|r| r.output.as_deref())
+                .map(|o| truncate_output(o.trim(), 512))
+                .filter(|o| !o.is_empty())
         });
         let name = c.name.as_deref().unwrap_or(key).trim_start_matches('/');
         let snapshot = snap(
@@ -275,9 +301,100 @@ pub(crate) fn snapshots(
     out
 }
 
+/// Truncates to at most `max` bytes on a char boundary, appending an ellipsis when cut.
+fn truncate_output(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn detail_of(container: serde_json::Value) -> serde_json::Value {
+        let container: ContainerInspectResponse = serde_json::from_value(container).unwrap();
+        let rows = snapshots(
+            &BackendId("docker:test".into()),
+            vec![container],
+            vec![],
+            vec![],
+            vec![],
+        );
+        rows.into_iter()
+            .find(|r| r.id.kind == ResourceKind::Container)
+            .unwrap()
+            .detail
+    }
+
+    #[test]
+    fn restart_count_and_max_retries() {
+        let d = detail_of(json!({
+            "Id": "c", "RestartCount": 6,
+            "HostConfig": {"RestartPolicy": {"Name": "on-failure", "MaximumRetryCount": 5}}
+        }));
+        assert_eq!(d["restart_count"], 6);
+        assert_eq!(d["restart_max_retries"], 5);
+        let d = detail_of(json!({
+            "Id": "c", "HostConfig": {"RestartPolicy": {"Name": "always", "MaximumRetryCount": 0}}
+        }));
+        assert!(d["restart_count"].is_null());
+        assert!(d["restart_max_retries"].is_null());
+        assert_eq!(d["oom_killed"], false);
+    }
+
+    #[test]
+    fn zero_finished_at_is_null() {
+        let d = detail_of(json!({
+            "Id": "c", "State": {"FinishedAt": "0001-01-01T00:00:00Z", "Error": "  "}
+        }));
+        assert!(d["finished_at"].is_null());
+        assert!(d["state_error"].is_null());
+        let d = detail_of(json!({
+            "Id": "c", "State": {"FinishedAt": "2026-12-10T23:15:55Z", "Error": " boom\n"}
+        }));
+        assert_eq!(d["finished_at"], "2026-12-10T23:15:55Z");
+        assert_eq!(d["state_error"], "boom");
+    }
+
+    #[test]
+    fn oom_kill_with_exit_137() {
+        let d = detail_of(json!({
+            "Id": "c", "State": {"Status": "exited", "OOMKilled": true, "ExitCode": 137,
+                "FinishedAt": "2026-12-10T23:15:55Z"}
+        }));
+        assert_eq!(d["oom_killed"], true);
+        assert_eq!(d["exit_code"], 137);
+    }
+
+    #[test]
+    fn unhealthy_log_is_truncated_on_char_boundary() {
+        // 'é' is two bytes, so 512 falls in the middle of a char after one ASCII byte.
+        let long = format!("x{}", "é".repeat(400));
+        let d = detail_of(json!({
+            "Id": "c", "State": {"Health": {"Status": "unhealthy", "FailingStreak": 3,
+                "Log": [
+                    {"Output": "old"},
+                    {"Output": format!("  {long}\n")}
+                ]}}
+        }));
+        assert_eq!(d["health_status"], "unhealthy");
+        assert_eq!(d["health_failing_streak"], 3);
+        let out = d["health_last_output"].as_str().unwrap();
+        assert!(out.ends_with('…'));
+        let body = out.strip_suffix('…').unwrap();
+        assert_eq!(body.len(), 511);
+        assert!(long.starts_with(body));
+        let d =
+            detail_of(json!({"Id": "c", "State": {"Health": {"Status": "healthy", "Log": []}}}));
+        assert_eq!(d["health_status"], "healthy");
+        assert!(d["health_last_output"].is_null());
+    }
 
     #[test]
     fn image_volume_network_and_unbound_ports() {
