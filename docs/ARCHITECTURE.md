@@ -108,6 +108,15 @@ CrashLoopBackOff, cart-worker 2/2), plus the log lines shown in the mockup.
 Windows named pipe, `DOCKER_HOST`, or SSH. Use the events stream (no polling) to keep the store
 current; per-container stats about once a second; `logs(follow)`; exec with TTY for shells.
 
+Dockyard resolves the explicit `--host` first, then Bollard's `DOCKER_HOST`, Docker context
+and platform default. The Engine client and Compose worker share the resolved endpoint.
+On Unix, `ssh://[user@]host[:port]` selects Bollard's OpenSSH transport. The host can be
+an SSH config alias. The client uses strict host-key checking and batch authentication.
+Verify access with `ssh rocky docker version` before connecting. The remote CLI must support
+`docker system dial-stdio`. Passwords and remote socket paths in SSH URLs are rejected.
+An invalid endpoint leaves the window disconnected. The SSH destination appears in the
+Services tree, toolbar and status bar. Windows retains named pipe and TCP support.
+
 **Compose**: do NOT reimplement. Run `docker compose` (up/down/restart/ps with `--format json`).
 Match containers to services by labels `com.docker.compose.project` and
 `com.docker.compose.service`. Parse the YAML with a parser that keeps source positions

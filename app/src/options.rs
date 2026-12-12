@@ -5,6 +5,7 @@ pub struct Options {
     pub fake: bool,
     pub compose: Option<PathBuf>,
     pub project_name: Option<String>,
+    pub host: Option<String>,
 }
 
 /// Parse command-line arguments, excluding argv[0].
@@ -12,6 +13,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options> {
     let mut fake = false;
     let mut compose = None;
     let mut project_name = None;
+    let mut host = None;
     let mut args = args.into_iter();
 
     while let Some(arg) = args.next() {
@@ -48,6 +50,23 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options> {
                 bail!("invalid Compose project name {value:?}");
             }
             project_name = Some(value);
+        } else if arg == "--host" {
+            if host.is_some() {
+                bail!("duplicate option --host");
+            }
+            let value = args
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("--host requires a URL"))?;
+            if value.is_empty() || is_flag(&value) {
+                bail!("--host requires a URL");
+            }
+            let value = value
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("host URL must be valid UTF-8"))?;
+            if value.trim().is_empty() {
+                bail!("--host requires a URL");
+            }
+            host = Some(value);
         } else {
             bail!("unknown argument {:?}", arg);
         }
@@ -56,11 +75,15 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options> {
     if project_name.is_some() && compose.is_none() {
         bail!("--project-name requires --compose");
     }
+    if fake && host.is_some() {
+        bail!("--host cannot be used with --fake");
+    }
 
     Ok(Options {
         fake,
         compose,
         project_name,
+        host,
     })
 }
 
@@ -83,6 +106,7 @@ mod tests {
             fake,
             compose,
             project_name,
+            ..
         } = parse(args(&[
             "--project-name",
             "web_stack-2",
@@ -102,6 +126,7 @@ mod tests {
         assert!(!options.fake);
         assert_eq!(options.compose, None);
         assert_eq!(options.project_name, None);
+        assert_eq!(options.host, None);
     }
 
     #[test]
@@ -136,5 +161,22 @@ mod tests {
         assert!(parse(args(&["--compose", "--fake"])).is_err());
         assert!(parse(args(&["--project-name"])).is_err());
         assert!(parse(args(&["--project-name", "--fake"])).is_err());
+    }
+
+    #[test]
+    fn parses_host_and_rejects_invalid_host_options() {
+        assert_eq!(
+            parse(args(&["--host", "unix:///var/run/docker.sock"]))
+                .unwrap()
+                .host
+                .as_deref(),
+            Some("unix:///var/run/docker.sock")
+        );
+        assert!(parse(args(&["--host"])).is_err());
+        assert!(parse(args(&["--host", ""])).is_err());
+        assert!(parse(args(&["--host", "--fake"])).is_err());
+        assert!(parse(args(&["--host", "tcp://host", "--host", "tcp://other"])).is_err());
+        assert!(parse(args(&["--fake", "--host", "tcp://host"])).is_err());
+        assert!(parse(args(&["--host", "tcp://host", "--fake"])).is_err());
     }
 }

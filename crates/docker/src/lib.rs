@@ -1,4 +1,5 @@
 //! Read-only Docker Engine adapter. All I/O runs on the backend runtime.
+mod endpoint;
 mod mapping;
 mod streams;
 
@@ -20,9 +21,19 @@ use dockyard_core::{
 use futures_util::{StreamExt, TryStreamExt, stream};
 use tokio::{sync::mpsc, task::JoinHandle};
 
-#[derive(Default)]
 pub struct DockerBackend {
-    host: Option<String>,
+    host: Result<String, String>,
+}
+
+impl Default for DockerBackend {
+    fn default() -> Self {
+        match Self::resolve_host() {
+            Ok(host) => Self::at(host),
+            Err(error) => Self {
+                host: Err(reason(error)),
+            },
+        }
+    }
 }
 
 impl DockerBackend {
@@ -35,22 +46,30 @@ impl DockerBackend {
         bollard::context::resolve_host(default)
     }
 
-    /// Explicit endpoint, primarily for isolated API tests.
     pub fn at(host: impl Into<String>) -> Self {
         Self {
-            host: Some(host.into()),
+            host: endpoint::validate(host.into()),
         }
     }
 
-    async fn connect(&self) -> Result<Docker, Error> {
-        let client = match self.host.as_deref() {
-            Some(host) => Docker::connect_with_host(host)?,
-            None => Docker::connect_with_defaults()?,
-        };
-        client
+    pub fn host(&self) -> Option<&str> {
+        self.host.as_deref().ok()
+    }
+
+    /// The reference inventory in the live test must use the same host key policy.
+    #[cfg(feature = "integration")]
+    pub async fn integration_client(&self) -> Result<Docker, String> {
+        self.connect().await
+    }
+
+    async fn connect(&self) -> Result<Docker, String> {
+        let host = self.host.as_ref().map_err(Clone::clone)?;
+        endpoint::client(host)
+            .map_err(reason)?
             .with_timeout(Duration::from_secs(15))
             .negotiate_version()
             .await
+            .map_err(reason)
     }
 
     async fn session(
@@ -58,7 +77,7 @@ impl DockerBackend {
         sink: &EventSink,
         commands: &mut mpsc::Receiver<CommandEnvelope>,
     ) -> Result<(), String> {
-        let docker = self.connect().await.map_err(reason)?;
+        let docker = self.connect().await?;
         let version = docker.version().await.map_err(reason)?;
         // Replay changes from before the list so nothing can fall into the list/watch gap.
         let since = docker
@@ -114,21 +133,18 @@ fn reason(e: impl std::fmt::Display) -> String {
 #[async_trait]
 impl Backend for DockerBackend {
     fn id(&self) -> BackendId {
-        let remote = self
-            .host
-            .clone()
-            .or_else(|| std::env::var("DOCKER_HOST").ok())
-            .is_some_and(|h| {
-                h.starts_with("tcp://") || h.starts_with("http://") || h.starts_with("https://")
-            });
-        BackendId(
-            if remote {
-                "docker:remote"
-            } else {
-                "docker:local"
+        match self.host() {
+            Some(host) if host.starts_with("ssh://") => BackendId(format!("docker:{host}")),
+            Some(host)
+                if host.starts_with("tcp://")
+                    || host.starts_with("http://")
+                    || host.starts_with("https://") =>
+            {
+                BackendId("docker:remote".into())
             }
-            .into(),
-        )
+            Some(_) => BackendId("docker:local".into()),
+            None => BackendId("docker:unavailable".into()),
+        }
     }
     async fn run(&self, sink: EventSink, mut commands: mpsc::Receiver<CommandEnvelope>) {
         if sink
@@ -138,7 +154,12 @@ impl Backend for DockerBackend {
         {
             return;
         }
-        if let Err(reason) = self.session(&sink, &mut commands).await {
+        if let Err(mut reason) = self.session(&sink, &mut commands).await {
+            if self.host().is_some_and(|host| host.starts_with("ssh://")) {
+                reason.push_str(
+                    ". Check SSH access, the known host key and remote Docker permissions.",
+                );
+            }
             if sink
                 .send(BackendEvent::Connection(
                     self.id(),

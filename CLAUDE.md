@@ -11,7 +11,7 @@ workflow of a JetBrains IDE (New UI, dark theme). Working name: **Dockyard**.
 - `design/mockup.html`: the reference screen (open it in a browser). Match it.
 
 ## Current phase
-**Phase 2, Compose lifecycle controls.** Local Compose files link to service status, the inspector and logs on either backend. The FakeBackend editor supports YAML and Dockerfile tabs, syntax highlighting, undo/redo and YAML breadcrumbs. The Compose example has service navigation, inline status and an undoable memory-limit fix. An optional external YAML language server provides validation and completion. Edits stay in memory. Only confirmed Compose Up and Down can change live resources. The Docker Engine adapter remains read-only.
+**Phase 2, Docker usability and direct SSH connections.** Keep Kubernetes on hold until the Docker workflow is usable. Local Compose files link to service status, the inspector and logs on either backend. The FakeBackend editor supports YAML and Dockerfile tabs, syntax highlighting, undo/redo and YAML breadcrumbs. The Compose example has service navigation, inline status and an undoable memory-limit fix. An optional external YAML language server provides validation and completion. Edits stay in memory. Only confirmed Compose Up and Down can change live resources. The Docker Engine adapter remains read-only.
 Update this line when the phase changes.
 
 ## Ground rules
@@ -34,6 +34,10 @@ Update this line when the phase changes.
 - `cargo build` / `cargo test --workspace`
 - `cargo clippy --workspace -- -D warnings` and `cargo fmt --all` before every commit
 - `cargo run -p app` starts with the Docker backend. `cargo run -p app -- --fake` opens the fixture
+- `cargo run -p app -- --host ssh://rocky` connects over OpenSSH on macOS and Linux.
+  Use an existing trusted host with non-interactive authentication and remote Docker CLI access.
+  `--host` overrides `DOCKER_HOST` and the Docker context. Compose uses the same destination.
+- `sh crates/docker/tests/ssh-replay.sh` tests the SSH transport with a local stand-in.
 - `cargo test -p dockyard-docker --features integration` includes the live Docker suite. Add `--test replay` for the local API replay alone.
 - Add `--compose PATH` to open a local UTF-8 Compose file in memory. Use `--project-name NAME`
   to override the file's literal top-level name or its parent directory name.

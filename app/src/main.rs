@@ -26,11 +26,12 @@ fn main() -> Result<()> {
         use dockyard_docker::DockerBackend;
         // Pin both clients to one resolved endpoint even if the CLI context
         // changes while the window is open. Keep normal disconnected handling.
-        let host = options
-            .compose
-            .as_ref()
-            .and_then(|_| DockerBackend::resolve_host().ok());
-        let backend = host.clone().map(DockerBackend::at).unwrap_or_default();
+        let backend = options
+            .host
+            .as_deref()
+            .map(DockerBackend::at)
+            .unwrap_or_default();
+        let host = backend.host().map(str::to_owned);
         run(backend, options, host)
     }
 }

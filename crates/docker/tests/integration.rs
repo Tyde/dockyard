@@ -5,7 +5,7 @@
 
 use std::{collections::HashSet, time::Duration};
 
-use bollard::{Docker, query_parameters::ListContainersOptionsBuilder};
+use bollard::query_parameters::ListContainersOptionsBuilder;
 use dockyard_core::{
     Backend, BackendEvent, Command, CommandEnvelope, CommandId, ConnState, EventSink, LogOpts,
     ResourceKind,
@@ -18,11 +18,9 @@ const LIMIT: Duration = Duration::from_secs(30);
 #[tokio::test]
 async fn local_engine_inventory_commands_and_shutdown() {
     timeout(LIMIT, async {
-        let docker = Docker::connect_with_defaults()
-            .unwrap()
-            .negotiate_version()
-            .await
-            .unwrap();
+        let backend = DockerBackend::default();
+        let backend_id = backend.id();
+        let docker = backend.integration_client().await.unwrap();
         let live = docker
             .list_containers(Some(
                 ListContainersOptionsBuilder::default().all(true).build(),
@@ -33,14 +31,12 @@ async fn local_engine_inventory_commands_and_shutdown() {
 
         let (sink, mut events) = EventSink::channel(4096);
         let (commands_tx, commands_rx) = mpsc::channel(64);
-        let backend = DockerBackend::default();
         let task: JoinHandle<()> =
             tokio::spawn(async move { backend.run(sink, commands_rx).await });
 
         // The backend deliberately publishes Connected after its initial inventory. Thus
         // seeing this event gives us a complete initial snapshot to compare.
         let mut inventory = HashSet::new();
-        let backend_id = dockyard_core::Backend::id(&DockerBackend::default());
         loop {
             match timeout(LIMIT, events.recv())
                 .await

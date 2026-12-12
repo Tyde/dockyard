@@ -24,7 +24,11 @@ Proves the threading model, the store and the framework under real load.
 
 Phase 1 implementation is complete. The local API replay passed. The live integration test also passed against Docker Engine 29.9.2 through a temporary SSH-forwarded Unix socket.
 
-## Phase 2: workstreams in parallel
+## Phase 2: Docker usability first
+
+Focus on everyday Docker and Compose workflows. Defer Kubernetes until the Docker app is usable.
+The other workstreams below remain longer-term goals.
+
 Compose on top of Docker + editor hooks; Kubernetes plugs into existing tree/inspector with new
 kinds only; exec terminals. Nobody edits another workstream's crate, only the contracts.
 
@@ -39,6 +43,9 @@ kinds only; exec terminals. Nobody edits another workstream's crate, only the co
 - [x] Compose CLI worker for confirmed project Up and Down, with typed Down confirmation,
       endpoint and file checks, FakeBackend simulation and project log selection after Up.
       Tested with a stand-in CLI. Live lifecycle operations have not been exercised.
+- [x] Direct SSH Docker connections on Unix with `--host`, `DOCKER_HOST` or Docker context,
+      strict host-key checking and a local SSH transport replay
+- [ ] Verify direct SSH with a live Docker host. The last attempt to reach rocky timed out.
 
 ## Phase 3: features that cross workstreams
 Inline status, diagnostics with quick fixes, live-vs-file diff, jump to definition. Each is a
@@ -61,7 +68,7 @@ performance budgets, packaging, signing, auto-update.
 | G | Diagnostics | `diagnostics` | rules over file + live state (mem limit vs peak, tag drift, missing probes), quick fixes | core, B hooks, C/E stats |
 | H | Infra / QA / release | CI, fixtures | DinD + kind in CI, recorded fixtures, screenshot tests, builds per OS, signing, auto-update | — |
 
-Order when working alone: A (shell) → C → F (logs) → B → D → E → G, always against FakeBackend
+Order when working alone: A (shell) → C → F (logs) → B → D → F (Docker exec) → G (Docker diagnostics) → E (deferred), always against FakeBackend
 first.
 
 ## Testing
