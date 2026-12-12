@@ -1,8 +1,26 @@
 # Work plan
 
-Split along the boundaries where work can run in parallel: agree the `core` contracts first, then
-each workstream owns its own crates. The UI is built against `FakeBackend` before any real
-backend exists.
+## Session handoff
+
+Phase 1 is complete. Phase 2 continues with Docker and Compose. Keep Kubernetes on hold.
+The latest implementation commit is `ee868c2` on local `main`. Check `git status --short --branch`
+and `git log -5 --oneline` for newer work. The workflow file exists but there is no remote or active CI.
+
+- Start with [CLAUDE.md](../CLAUDE.md), the [current UI](UI-SPEC.md#current-docker-ui) and
+  [architecture decisions](ARCHITECTURE.md#decision-log), including [contract changes](ARCHITECTURE.md#contract-changes).
+- Run `cargo run -p app -- --fake` for development. The last visual pass used simulated projects
+  at 1440×900 and 900×720. The additional crowded inventory was temporary.
+- **Suggested next step, pending user direction** — Docker diagnostics for restart loops,
+  OOM kills and memory pressure. First check what `crates/docker/src/mapping.rs` and the store
+  actually expose. An exit code of 137 alone does not establish an OOM kill. Start with fixture
+  cases and pure rules in `crates/diagnostics`. The existing Compose `mem_limit` check already
+  compares configured limits with observed peaks.
+- **Current limits** — no file saving, remote Compose writes from the preview, container file
+  browser, image build or push, or Kubernetes backend. A local `--compose` file can still target
+  a remote Engine. Exec opens a real shell immediately on a live container.
+- At `ee868c2` the local build, formatting, strict Clippy and 140 workspace tests passed.
+  One opt-in language server test was ignored. The read-only Docker integration suite passed
+  against Rocky. Lifecycle writes and interactive exec were exercised only in simulation and local stand-ins.
 
 ## Phase 0: contracts + framework spike (1–2 weeks)
 - [x] Cargo workspace with empty crates (see ARCHITECTURE.md § Workspace layout)
@@ -28,9 +46,6 @@ Phase 1 implementation is complete. The local API replay passed. The live integr
 
 Focus on everyday Docker and Compose workflows. Defer Kubernetes until the Docker app is usable.
 The other workstreams below remain longer-term goals.
-
-Compose on top of Docker + editor hooks; Kubernetes plugs into existing tree/inspector with new
-kinds only; exec terminals. Nobody edits another workstream's crate, only the contracts.
 
 - [x] Editor foundation on FakeBackend with in-memory YAML and Dockerfile tabs, tree-sitter
       highlighting, Ropey history and YAML breadcrumbs
@@ -73,6 +88,8 @@ performance budgets, packaging, signing, auto-update.
 
 ## Workstreams
 
+These are long-term responsibilities. The checked milestones above record delivery.
+
 | # | Workstream | Crates | Delivers | Needs |
 |---|---|---|---|---|
 | A | App shell + UI kit | `app`, `ui` | window, dockable panels with saved layout, action registry + keymap, search, notifications, status bar, tree, tabs, inspector layout | core, theme |
@@ -88,16 +105,39 @@ Order when working alone: A (shell) → C → F (logs) → B → D → F (Docker
 first.
 
 ## Testing
-- C, E: recorded event fixtures + integration tests on Docker-in-Docker and kind (`integration`
-  feature).
-- A, B, F: screenshot tests driven by FakeBackend.
-- D, G: plain unit tests (YAML in, results out).
+
+Run the [workspace checks](../CLAUDE.md#local-verification) from the repository root.
+For Docker tests without a live Engine, use local HTTP stand-ins and the Unix SSH replay.
+
+```sh
+cargo test -p dockyard-docker --features integration --locked --test replay --test lifecycle --test exec
+sh crates/docker/tests/ssh-replay.sh
+```
+
+For a live Engine, run `cargo test -p dockyard-docker --features integration --locked` with
+the intended Docker environment. The trusted SSH alias `rocky` has been used for read-only tests.
+
+```sh
+DOCKER_HOST=ssh://rocky cargo test -p dockyard-docker --features integration --locked
+```
+
+The Compose file test returns early unless `DOCKYARD_TEST_COMPOSE_PROJECTS` lists deployed
+project names separated by commas. To repeat the earlier Rocky check, verify the names first.
+
+```sh
+DOCKER_HOST=ssh://rocky DOCKYARD_TEST_COMPOSE_PROJECTS=immich,infisical,nginx-proxy-manager \
+  cargo test -p dockyard-docker --features integration --locked --test compose_files
+```
+
+UI verification currently uses Rust tests and manual native-window checks. In `--fake`, select
+the exited count, check Redis and its logs, filter Services, collapse and expand projects,
+and resize the window. Automated screenshot tests, Docker-in-Docker CI and kind remain future work.
 
 ## Risks
-- **Critical path is editor + UI framework.** Start B on day one; YAML and Dockerfile only at first.
+- **Editor scope** is currently YAML and Dockerfile. Saving and applying edited files need a separate design.
 - **Framework**: iced 0.14 is pre-1.0; pin the version, keep the `ui` wrapper thin. No
   screen-reader support yet (no accesskit integration): track upstream, needed by Phase 4.
 - **Startup**: the iced spike missed the 500 ms startup target on the tree screen (674 ms).
 - **Contract drift**: `core` changes are additive; anything else is logged in ARCHITECTURE.md.
-- **Docker connectivity** differs per OS: test socket, pipe, Podman, SSH from Phase 1.
+- **Docker connectivity** varies by OS. Windows pipes and Podman still need verification.
 - **Kubernetes auth**: test kind plus at least one real cloud cluster with a credential plugin.

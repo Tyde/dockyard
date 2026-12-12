@@ -2,100 +2,65 @@
 
 ## Overview
 
-A native Rust app on one GPU-rendered UI framework. Docker, Compose and Kubernetes live in separate
-crates running on a background tokio runtime. A shared store in `core` is the single place the UI
-reads state from. Data flows one way:
+Dockyard is a native Rust app. [The binary](../app/src/main.rs) owns the Tokio runtime,
+chooses Docker or FakeBackend and wires optional Compose support. The iced UI owns local
+view state and reads backend state from the shared store. Kubernetes is deferred.
 
 ```
-backends (docker, k8s, compose) --BackendEvent--> store (core) --change notifications--> views (ui/app)
-views --Command--> backends
+Docker / FakeBackend / Compose worker → EventSink → pump → Store → StoreChange → UI
+UI / log subscription task → CommandEnvelope → backend or Compose worker
 ```
 
 ## UI framework: iced 0.14 (decided 2026-12-12 by the Phase 0 spike)
 
-iced is the framework; the table below is kept as the original comparison. Only `ui` and `app` import it.
-
+Only `crates/ui` imports iced in the main workspace. The following comparison records the spike.
 
 | Option | Why | Risk |
 |---|---|---|
 | **GPUI** (not chosen) | Built for a code editor (powers Zed). Now a standalone Apache-2.0 crate (`gpui`, v0.3.x in late 2026). | Pre-1.0, frequent breaking changes, several community forks: pick ONE package everywhere. |
 | **iced** (chosen) | Elm architecture, stable, used by COSMIC desktop. v0.14.x. | More editor work done by hand. |
 
-Spike: build the same three screens in both and measure:
-1. Services tree with 2,000 nodes
-2. Log view scrolling 200k lines
-3. Editor with a 5k-line YAML file, highlighting and inline hints
-
-Full plan, metrics and targets: `docs/SPIKE.md` (gpui 0.3.0 plain, without gpui-component; iced 0.14.0).
-Record the decision and numbers here under **Decision log**.
+See [the spike](SPIKE.md) for the three test screens and the [decision log](#decision-log)
+for the measurements. The excluded spike workspaces are reference code only.
 
 ## Workspace layout
 
 ```
 dockyard/
-├─ app/              # binary: window, menus, keymap, wiring, --fake flag
+├─ app/              # CLI options, runtime, log subscriptions and workspace wiring
 ├─ crates/
 │  ├─ core/          # contracts: ids, kinds, health, events, commands, Backend trait, store, FakeBackend
-│  ├─ ui/            # theme tokens + components: tool window, tree, tabs, inspector, status bar, inlay, gutter icon
+│  ├─ ui/            # iced shell, theme, tree, inspector, editor, SSH previews, logs and terminal panes
 │  ├─ docker/        # bollard: containers/images/volumes/networks, events, stats, logs, exec
 │  ├─ compose/       # compose parsing with line positions, label matching, `docker compose` runner, gutter/inlay providers
-│  ├─ k8s/           # kube + k8s-openapi: contexts, watchers, logs, exec, apply/scale/rollout, live-vs-file diff
-│  ├─ editor/        # rope buffer, tree-sitter highlighting, LSP client, extension hooks
-│  ├─ terminal/      # terminal emulator widget (alacritty_terminal) + PTY / exec stream adapter
-│  └─ diagnostics/   # rules combining file model + live state, quick fixes
+│  ├─ k8s/           # placeholder for deferred Kubernetes work
+│  ├─ editor/        # Ropey history, tree-sitter highlighting, LSP client, extension hooks
+│  ├─ terminal/      # Alacritty emulator wrapper, with rendering in ui and exec transport in docker
+│  └─ diagnostics/   # Compose memory limit rule and replacement suggestion
 ├─ spikes/           # Phase 0 only: standalone workspaces (gpui, iced, spike-data), excluded from root
 └─ assets/fonts/     # Inter + JetBrains Mono (SIL OFL)
 ```
 
-## core contracts (starting point)
+## Core contracts
 
-```rust
-pub enum ResourceKind { Container, ComposeProject, ComposeService, Image, Volume, Network,
-                        Context, Namespace, Deployment, StatefulSet, Pod, Service, Ingress,
-                        ConfigMap, Secret, Event }
+Use [the core crate](../crates/core/src/lib.rs) for signatures. Changes are additive.
+See [contract changes](#contract-changes) for the history.
 
-pub struct BackendId(pub String);            // e.g. "docker:local", "k8s:prod-eu-1"
-pub struct ResourceId { pub backend: BackendId, pub kind: ResourceKind, pub key: String }
-
-pub enum Health { Running, Healthy, Starting, Restarting,
-                  Degraded { ready: u32, want: u32 },
-                  Exited { code: i64, oom: bool },
-                  CrashLoop { restarts: u32 }, Unknown }
-
-pub struct ResourceSnapshot {
-    pub id: ResourceId, pub parent: Option<ResourceId>, pub name: String,
-    pub health: Health, pub labels: BTreeMap<String, String>,
-    pub detail: serde_json::Value,           // kind-specific details for the inspector
-}
-
-pub enum BackendEvent {                      // backends -> store
-    Upsert(ResourceSnapshot), Removed(ResourceId),
-    Stats(ResourceId, StatsSample), Log(ResourceId, LogLine),
-    Connection(BackendId, ConnState),
-}
-
-pub enum Command {                           // UI -> backends
-    Start(ResourceId), Stop(ResourceId), Restart(ResourceId), Remove(ResourceId),
-    Exec(ResourceId, ExecOpts), FollowLogs(ResourceId, LogOpts), UnfollowLogs(ResourceId),
-    ComposeUp(ProjectRef, Vec<String>), ComposeDown(ProjectRef),
-    Apply(ManifestRef), Scale(ResourceId, u32), RolloutRestart(ResourceId), RolloutUndo(ResourceId),
-}
-
-#[async_trait]
-pub trait Backend: Send + Sync {
-    fn id(&self) -> BackendId;
-    async fn run(&self, events: Sender<BackendEvent>, commands: Receiver<Command>);
-}
-```
-
-The block above is the original sketch; the source of truth is `crates/core/src`. See
-§ Contract changes for where it differs.
-
-Store API: lookup by `ResourceId`, a parent -> children index (feeds the tree), change notifications
-that views subscribe to, a capped log buffer per resource, a short stats history per resource
-(diagnostics use the peak). Defaults: 20k log lines and 600 stats samples per resource
-(`StoreConfig`). Change notifications are a `tokio::sync::broadcast` of `StoreChange`; a view that
-gets `Lagged` re-reads everything it shows. `pump(store, rx)` applies backend events to the store.
+- [Resource IDs](../crates/core/src/ids.rs) combine backend, kind and key. Each
+  [snapshot](../crates/core/src/event.rs) carries a parent, name, [health](../crates/core/src/health.rs),
+  labels and kind-specific JSON details.
+- [Backend::run](../crates/core/src/backend.rs) receives an `EventSink` and an
+  `mpsc::Receiver<CommandEnvelope>`. Each [command](../crates/core/src/command.rs) has an ID
+  and receives a matching `CommandDone`, including unsupported commands. A variant in core
+  does not imply a corresponding live action.
+- [Store](../crates/core/src/store.rs) indexes roots, children and resources by backend and kind.
+  `first_seen_version` distinguishes a reinserted resource from a previous instance with the
+  same ID. Removing a parent removes its subtree. Views subscribe to the `StoreChange`
+  broadcast and reread the displayed state on lag.
+- The store retains up to 20,000 log lines and 600 stats samples per resource by default.
+  `logs_after` returns a cursor, the oldest retained sequence and new lines in arrival order.
+  The UI evicts stale cached lines and merges the current sources for display. Terminal output
+  and remote Compose responses have separate opt-in inboxes described below.
 
 `FakeBackend` replays `crates/core/fixtures/mockup.json`, which reproduces the mockup: compose
 project `dev-stack` (api, web, postgres running; worker restarting; redis exited 137 OOM),
@@ -104,9 +69,11 @@ CrashLoopBackOff, cart-worker 2/2), plus the log lines shown in the mockup.
 
 ## Backends
 
-**Docker (`bollard`)**: async client for the Docker and Podman APIs. Connect via local socket,
-Windows named pipe, `DOCKER_HOST`, or SSH. Use the events stream (no polling) to keep the store
-current; per-container stats about once a second; `logs(follow)`; exec with TTY for shells.
+### Docker
+
+The Docker backend uses Bollard 0.22.0. Docker events keep inventory current. Running containers
+stream stats about once a second. The backend supports log following, interactive TTY exec and
+container Start, Stop and Restart. Podman compatibility remains unverified.
 
 Dockyard resolves the explicit `--host` first, then Bollard's `DOCKER_HOST`, Docker context
 and platform default. The Engine client and Compose worker share the resolved endpoint.
@@ -117,25 +84,30 @@ Verify access with `ssh rocky docker version` before connecting. The remote CLI 
 An invalid endpoint leaves the window disconnected. The SSH destination appears in the
 Services tree, toolbar and status bar. Windows retains named pipe and TCP support.
 
-**Compose**: do NOT reimplement. Run `docker compose` (up/down/restart/ps with `--format json`).
-Match containers to services by labels `com.docker.compose.project` and
-`com.docker.compose.service`. Parse the YAML with a parser that keeps source positions
-(tree-sitter-yaml) so service names map to editor lines for gutter icons and inline status.
+If a resolved endpoint fails or its event stream ends, the backend clears stale inventory,
+closes exec sessions and retries with exponential backoff from 1 to 30 seconds. An unresolved
+endpoint requires relaunching with corrected settings. The app follows each live container
+with a 200-line tail and resubscribes on reinsertion. Log filtering happens in the UI.
 
-**Kubernetes (`kube` + `k8s-openapi`)**: kubeconfig contexts including exec credential plugins
-(e.g. `aws eks get-token`). Use `kube::runtime` watchers/reflectors for Deployments, Pods, Events.
-Pod logs including `previous: true`. Exec via websocket. Apply/scale/rollout restart/undo.
-Live-vs-file diff: fetch live object, strip managed fields/status, diff against the file.
+### Compose
+
+Docker groups containers by `com.docker.compose.project` and `com.docker.compose.service`.
+The Compose crate maps YAML source positions to that inventory. Its CLI worker runs Up and
+Down for explicitly opened local files. The SSH workspace instead requests a read-only
+preview on selection. See [the preview protocol](#contract-changes) for file discovery and limits.
+
+### Kubernetes (deferred)
+
+`crates/k8s` is a placeholder. The demo loads only the Docker backend from the shared fixture.
+The proposed design uses `kube` and `k8s-openapi` for kubeconfig contexts, exec credential plugins,
+watchers and reflectors, previous pod logs, WebSocket exec, apply, scaling and rollout actions.
+A future live diff would omit managed fields and status.
 
 ## Editor
 
-Rope buffer (`ropey`), tree-sitter highlighting (YAML, Dockerfile first), LSP client to
-`yaml-language-server` with the Compose and Kubernetes JSON schemas (validation, completion).
-Extension hooks other crates register with:
-- gutter icon providers (run arrows next to `services:` and each service)
-- inlay providers (`● running · up 2m · 0.0.0.0:8080`)
-- diagnostics + quick fixes (from `diagnostics`)
-- breadcrumb provider (YAML path)
+Ropey provides edit history and tree-sitter supplies YAML and Dockerfile highlighting.
+The iced editor owns text input, selection and scrolling. YAML mappings support breadcrumbs
+and Compose providers. The optional language server is scoped to the embedded Compose example.
 
 The demo registers `dockyard_compose::DemoServices` through `dockyard_ui::run_simulation`.
 Each `dockyard_editor::Provider` receives the current source, YAML mappings, store and backend.
@@ -160,7 +132,7 @@ removes links when the corresponding resources disappear.
 
 ### Compose lifecycle controls
 
-For a valid project name, the toolbar offers Up and Down. Confirm Up to run
+With a local `--compose` file and a valid project name, the toolbar offers Up and Down. Confirm Up to run
 `docker compose up --detach` for the whole project. Down requires typing the displayed
 project name and runs `docker compose down` without volume deletion flags. Both use the
 displayed name, absolute file path and parent directory. Only run trusted configurations.
@@ -194,11 +166,17 @@ If the server is absent or exits, the editor keeps local highlighting and diagno
 ## Threading and performance
 
 - tokio multi-thread runtime for backends; UI thread owns view state.
-- Channels between them (bounded, with drop-oldest for logs and stats).
+- The bounded event channel uses awaited sends for state changes and terminal output.
+  `send_lossy` drops incoming log or stats events when the channel is full. Separately,
+  the store evicts the oldest entries when its per-resource buffers reach capacity.
 - Log views render only visible rows; filtering runs on the buffer, not in the view.
 - Stats sampled about 1 Hz; keep ~10 minutes of history per container.
 
 ## Decision log
+- 2026-12-12: The compact Services tree changes presentation only. A single-container
+  service uses its service name, selects the container on click and matches either ID for
+  navigation. Both names remain searchable. Multiple replicas keep their parent service.
+  The tree renders a clean exit as neutral without changing the core health classification.
 - 2026-12-12: **Decision: iced 0.14.0** (user confirmed after the Phase 0 spike). Details:
   `docs/SPIKE.md`, `spikes/{gpui,iced}/NOTES.md`, raw numbers in `spikes/results/`. macOS, 120 Hz,
   one run each, release builds.
@@ -267,7 +245,7 @@ If the server is absent or exits, the editor keeps local highlighting and diagno
     and `Receiver<CommandEnvelope>` instead of raw `Sender<BackendEvent>` / `Receiver<Command>`.
   - Commands are wrapped in `CommandEnvelope { id: CommandId, cmd }`; backends answer every command
     with `BackendEvent::CommandDone(CommandId, Result<(), BackendError>)`.
-  - Added `Health::Completed`; `ExecOpts` carries an `ExecSessionId` (exec I/O events come in Phase 2).
+  - Added `Health::Completed`; `ExecOpts` carries an `ExecSessionId`.
   - Previously undefined types are now defined in `dockyard-core`: `StatsSample`, `LogLine`
     (`level` drives colour, optional `tag` overrides the label, e.g. `LOG`, `EXIT`), `ConnState`,
     `ExecOpts`, `LogOpts`, `ProjectRef`, `ManifestRef`, `BackendError`.

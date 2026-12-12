@@ -3,6 +3,31 @@
 Reference: `design/mockup.html` (1440×900, dark theme). Style: JetBrains New UI conventions,
 but with Dockyard's own name and icon. Do not use JetBrains logos or trademarks.
 
+## Current Docker UI
+
+The sections below this summary describe the target design. Use the Phase 2 checklist in
+[WORKPLAN.md](WORKPLAN.md#phase-2-docker-usability-first) for implementation status.
+
+- Choose an Engine at launch. The toolbar shows the endpoint. The strip toggles Services
+  and output panels and jumps to Images, Volumes and Networks.
+- The Services header filters by name or status and expands or collapses Compose projects.
+  A single replica appears once under its service name. Clicking it opens the container,
+  and searching its full container name still works. Multiple replicas remain expandable.
+  Project and service inspector rows navigate to their children.
+- A running or healthy container can show its first published host port. Clean exits have
+  a neutral ring, failures a red ring and warnings amber text. Status counts cycle through
+  matching containers and open their logs. All logs returns to the combined stream.
+- On SSH, select a stack or one of its descendants to request read-only YAML. Reload YAML
+  fetches it again. An explicit local `--compose` file replaces the preview. Narrow windows
+  have a toolbar switch between the editor and inspector.
+- Gutter arrows navigate. Compose Up and Down are separate confirmed controls for the demo
+  and eligible local files. Edits and quick fixes stay in memory. Only the embedded demo
+  Compose tab can use the optional YAML language server.
+- Container Start, Stop and Restart require confirmation. Exec shell attaches an interactive
+  `/bin/sh`. Logs support service chips, text filtering and pause or resume of automatic following.
+- Project and branch menus, host switching inside the window, context menus, Files, a Problems
+  tab, image builds and Kubernetes controls remain design goals.
+
 ## Core rule
 
 **Choose where you're working, select something, and every panel switches to it.**
