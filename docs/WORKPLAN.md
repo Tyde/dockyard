@@ -32,7 +32,8 @@ kinds only; exec terminals. Nobody edits another workstream's crate, only the co
       highlighting, Ropey history and YAML breadcrumbs
 - [x] Editor extension hooks for gutter icons, inlays, diagnostics and quick fixes, exercised
       on the FakeBackend Compose example with read-only service selection and an in-memory fix
-- [ ] YAML language server integration for validation and completion
+- [x] Optional external YAML language server for validation and completion in the Compose
+      example. Verified against an installed server and with an in-memory protocol peer.
 
 ## Phase 3: features that cross workstreams
 Inline status, diagnostics with quick fixes, live-vs-file diff, jump to definition. Each is a

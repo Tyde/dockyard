@@ -135,6 +135,20 @@ UTF-8 byte ranges. Providers run synchronously on edits and store refreshes, so 
 and free of blocking I/O. The demo binds the example to the fixture project `dev-stack`.
 Gutter arrows select resources, and fixes use the tab’s undo history. Neither sends commands.
 
+### Optional YAML language server
+
+The demo opens the Compose buffer over stdio with `yaml-language-server --stdio`. The client
+uses a virtual file URI and sends full document changes over a Tokio watch channel. The server
+fetches the public Compose schema from the Compose Specification repository. Schema validation
+and suggestions may be unavailable offline. The configuration also associates Kubernetes schemas
+with YAML in `k8s/` for future manifest tabs. Only the Compose tab is connected today.
+
+The client converts UTF-16 positions to UTF-8 byte ranges and drops mismatched document versions.
+Servers that omit diagnostic versions are treated as reporting on the latest sent text.
+The UI merges server issues with local diagnostics. Moving the caret, editing or switching tabs
+dismisses pending suggestions. Completions use the same undo history as quick fixes.
+If the server is absent or exits, the editor keeps local highlighting and diagnostics.
+
 ## Threading and performance
 
 - tokio multi-thread runtime for backends; UI thread owns view state.

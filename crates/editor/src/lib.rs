@@ -1,6 +1,7 @@
 //! Document history and syntax analysis, independent of the window toolkit.
 mod extensions;
 mod history;
+pub mod lsp;
 mod syntax;
 
 pub use extensions::*;

@@ -34,6 +34,9 @@ tree, editor or logs drives the inspector, the log filter and the available acti
   wavy-underline warnings with quick fixes (e.g. redis `mem_limit: 64m` below peak 212 MB).
 - Path bar at the bottom (`services › api › environment › DATABASE_URL`).
 - Optional "Live" tab: what is running on the cluster vs. the file.
+- In the demo YAML tab, click Complete or press Ctrl+Space to request suggestions when the
+  optional language server is ready. Use Up/Down to browse, Enter or Tab to insert and Escape
+  to dismiss. Click the issue count to jump to the selected diagnostic.
 - Top-right: problem count and schema badge (`✓ Compose spec`).
 
 ### Inspector (right panel)

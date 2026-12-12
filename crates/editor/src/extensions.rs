@@ -34,12 +34,14 @@ pub struct Inlay {
     pub health: HealthClass,
 }
 
+#[derive(Clone, Debug)]
 pub struct Diagnostic {
     pub range: Range<usize>,
     pub message: String,
     pub fix: Option<QuickFix>,
 }
 
+#[derive(Clone, Debug)]
 pub struct QuickFix {
     pub title: String,
     /// Replaces the diagnostic's range in the current document.

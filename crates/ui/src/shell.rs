@@ -112,11 +112,15 @@ impl Shell {
             }
             Some((Message::Refresh { resources, logs }, rx))
         });
+        let mut editor = demo.map(editor::Editor::examples);
+        let yaml = editor
+            .as_mut()
+            .map_or_else(Task::none, editor::Editor::start_yaml);
         (
             Self {
                 store,
                 backend,
-                editor: demo.map(editor::Editor::examples),
+                editor,
                 tree: Default::default(),
                 logs: Default::default(),
                 selected: None,
@@ -130,6 +134,7 @@ impl Shell {
                     logs: true,
                 }),
                 Task::run(changes, |m| m),
+                yaml.map(Message::Editor),
             ]),
         )
     }

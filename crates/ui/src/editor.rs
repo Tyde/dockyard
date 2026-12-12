@@ -1,7 +1,9 @@
 //! The native editor owns shaping, selection, clipboard and viewport state per tab.
 mod overlay;
+mod yaml;
 use crate::{T, color};
 use dockyard_core::{BackendId, ResourceId, Store};
+use dockyard_editor::lsp;
 use dockyard_editor::{Decorations, Document, Mapping, Provider};
 use dockyard_editor::{EXAMPLES, History, Language, Syntax, Token};
 use iced::widget::{canvas, operation, responsive, scrollable, stack};
@@ -138,6 +140,20 @@ impl Tab {
         self.problem = 0;
     }
 
+    fn replace(&mut self, range: Range<usize>, replacement: &str) {
+        if self.source.get(range.clone()).is_none() {
+            return;
+        }
+        let mut source = self.source.clone();
+        let end = range.start + replacement.len();
+        source.replace_range(range, replacement);
+        if self.history.record(&source, self.content.cursor()) {
+            self.content = text_editor::Content::with_text(&source);
+            self.reparse(source);
+        }
+        self.jump(end);
+    }
+
     fn jump(&mut self, byte: usize) {
         let prefix = &self.source[..byte];
         let line = prefix.bytes().filter(|b| *b == b'\n').count();
@@ -186,10 +202,16 @@ pub struct Editor {
     tabs: [Tab; EXAMPLES.len()],
     active: usize,
     providers: Vec<Arc<dyn Provider>>,
+    yaml: yaml::Yaml,
 }
 
 #[derive(Clone, Debug)]
 pub enum Message {
+    Server(lsp::Event),
+    Complete,
+    Cycle(isize),
+    Accept,
+    Dismiss,
     Select(usize),
     Inspect(ResourceId),
     Scrolled(operation::AbsoluteOffset),
@@ -200,9 +222,27 @@ pub enum Message {
     Redo,
 }
 
-fn binding(key: text_editor::KeyPress) -> Option<text_editor::Binding<Message>> {
+fn binding(
+    key: text_editor::KeyPress,
+    yaml: bool,
+    completing: bool,
+) -> Option<text_editor::Binding<Message>> {
     use text_editor::{Binding, Status};
     if matches!(key.status, Status::Focused { .. }) {
+        if yaml && key.modifiers.control() && key.key == Key::Named(Named::Space) {
+            return Some(Binding::Custom(Message::Complete));
+        }
+        if completing {
+            match key.key {
+                Key::Named(Named::ArrowUp) => return Some(Binding::Custom(Message::Cycle(-1))),
+                Key::Named(Named::ArrowDown) => return Some(Binding::Custom(Message::Cycle(1))),
+                Key::Named(Named::Tab | Named::Enter) => {
+                    return Some(Binding::Custom(Message::Accept));
+                }
+                Key::Named(Named::Escape) => return Some(Binding::Custom(Message::Dismiss)),
+                _ => {}
+            }
+        }
         if key.modifiers.command() && key.key.to_latin(key.physical_key) == Some('z') {
             return Some(Binding::Custom(if key.modifiers.shift() {
                 Message::Redo
@@ -225,7 +265,12 @@ impl Editor {
             tabs: EXAMPLES.map(Tab::new),
             active: 0,
             providers,
+            yaml: Default::default(),
         }
+    }
+
+    pub fn start_yaml(&mut self) -> Task<Message> {
+        self.yaml.start(self.tabs[0].source.clone())
     }
 
     pub fn refresh(&mut self, store: &Store, backend: &BackendId) {
@@ -237,6 +282,12 @@ impl Editor {
             backend,
         };
         tab.decorations = Decorations::collect(&doc, self.providers.iter().map(Arc::as_ref));
+        if self.active == 0 {
+            tab.decorations
+                .diagnostics
+                .extend(self.yaml.diagnostics.iter().cloned());
+            tab.decorations.diagnostics.sort_by_key(|d| d.range.start);
+        }
         tab.problem = tab
             .problem
             .min(tab.decorations.diagnostics.len().saturating_sub(1));
@@ -249,22 +300,53 @@ impl Editor {
         backend: &BackendId,
     ) -> Task<Message> {
         let tab = &mut self.tabs[self.active];
-        let applying = matches!(message, Message::Apply(_));
+        let applying = matches!(message, Message::Apply(_) | Message::Accept);
         let old = tab.spans.clone();
         let cursor = tab.content.cursor();
         match message {
+            Message::Server(event) => {
+                self.yaml.receive(event);
+                if self.active == 0 {
+                    self.refresh(store, backend);
+                }
+                return Task::none();
+            }
+            Message::Complete => {
+                return if self.active == 0 {
+                    self.yaml.request(tab)
+                } else {
+                    Task::none()
+                };
+            }
+            Message::Cycle(delta) => {
+                self.yaml.move_by(delta);
+                return operation::focus(INPUT_ID);
+            }
+            Message::Dismiss => {
+                self.yaml.dismiss();
+                return operation::focus(INPUT_ID);
+            }
+            Message::Accept => {
+                if self.active == 0
+                    && let Some(item) = self.yaml.take()
+                {
+                    tab.replace(item.range, &item.replacement);
+                }
+            }
             Message::Inspect(_) => return Task::none(), // handled by the shell
             Message::Scrolled(offset) => {
                 tab.scroll = offset;
                 return Task::none();
             }
             Message::Select(index) => {
+                self.yaml.dismiss();
                 self.active = index;
                 self.refresh(store, backend);
                 return operation::scroll_to(SCROLL_ID, self.tabs[index].scroll);
             }
             Message::Problem(index) => {
                 if let Some(d) = tab.decorations.diagnostics.get(index) {
+                    self.yaml.dismiss();
                     tab.problem = index;
                     tab.jump(d.range.start);
                     return Task::batch([tab.reveal(), operation::focus(INPUT_ID)]);
@@ -274,14 +356,7 @@ impl Editor {
                 if let Some(d) = tab.decorations.diagnostics.get(index)
                     && let Some(fix) = &d.fix
                 {
-                    let mut source = tab.source.clone();
-                    source.replace_range(d.range.clone(), &fix.replacement);
-                    let end = d.range.start + fix.replacement.len();
-                    if tab.history.record(&source, cursor) {
-                        tab.content = text_editor::Content::with_text(&source);
-                        tab.reparse(source);
-                        tab.jump(end);
-                    }
+                    tab.replace(d.range.clone(), &fix.replacement.clone());
                 }
             }
             Message::Action(action) => tab.perform(action),
@@ -294,7 +369,13 @@ impl Editor {
         } else {
             Task::none()
         };
+        if changed || cursor != tab.content.cursor() {
+            self.yaml.dismiss();
+        }
         if changed {
+            if self.active == 0 {
+                self.yaml.change(&tab.source);
+            }
             self.refresh(store, backend);
         }
         if applying && changed {
@@ -339,11 +420,17 @@ impl Editor {
         }
         let tab = &self.tabs[self.active];
         let diagnostics = &tab.decorations.diagnostics;
+        tabs = tabs.push(Space::new().width(Fill));
+        let yaml = self.active == 0;
+        let completing = yaml && self.yaml.active();
+        if yaml {
+            tabs = tabs.push(self.yaml.control());
+        }
         if !diagnostics.is_empty() {
-            tabs = tabs.push(Space::new().width(Fill)).push(
+            tabs = tabs.push(
                 button(
                     text(format!(
-                        "{} warning{}",
+                        "{} issue{}",
                         diagnostics.len(),
                         if diagnostics.len() == 1 { "" } else { "s" }
                     ))
@@ -391,7 +478,7 @@ impl Editor {
                     value: color(T.text.editor),
                     selection: color(T.bg.selection),
                 })
-                .key_binding(binding)
+                .key_binding(move |key| binding(key, yaml, completing))
                 .on_action(Message::Action);
             let layer = canvas(overlay::Overlay {
                 source: &tab.source,
@@ -444,7 +531,9 @@ impl Editor {
                 .width(Fill)
                 .style(|_| container::Style::default().background(color(T.bg.editor)))
         ];
-        if let Some(d) = diagnostics.get(tab.problem) {
+        if completing {
+            body = body.push(self.yaml.choices());
+        } else if let Some(d) = diagnostics.get(tab.problem) {
             let mut warning = row![
                 button(
                     text(&d.message)
