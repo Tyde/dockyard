@@ -200,6 +200,8 @@ enum Message {
     },
     Editor(editor::Message),
     Remote(dockyard_core::CommandId, editor::Message),
+    /// Show the editor diagnostic whose message starts with this prefix.
+    ShowFix(String),
     Compose(compose::Message),
     Lifecycle(lifecycle::Message),
     Terminal(terminal::Message),
@@ -512,6 +514,14 @@ impl Shell {
                     self.focus_project = None;
                 }
             }
+            Message::ShowFix(prefix) => {
+                if let Some(editor) = &mut self.editor
+                    && let Some(task) = editor.focus_diagnostic(&prefix, &self.store, &self.backend)
+                {
+                    self.prefer_inspector = false;
+                    return task.map(Message::Editor);
+                }
+            }
             Message::Editor(msg) => {
                 if let Some(editor) = &mut self.editor {
                     return editor
@@ -728,6 +738,13 @@ impl Shell {
                         && !self.remote.as_ref().is_some_and(remote::Preview::visible)))
                     && self.width > T.sizes.tree_width * 3.,
                 Message::Navigate,
+                |service| {
+                    let prefix = format!("{service} · ");
+                    self.editor
+                        .as_ref()
+                        .is_some_and(|editor| editor.fix_index(&prefix).is_some())
+                        .then_some(Message::ShowFix(prefix))
+                },
                 |snapshot| {
                     self.lifecycle.as_ref().map(|controls| {
                         let launch = self.terminals.as_ref().map(|tabs| {

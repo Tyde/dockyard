@@ -12,7 +12,7 @@ workflow of a JetBrains IDE (New UI, dark theme). Working name: **Dockyard**.
 
 ## Current phase
 **Phase 2 is active. Focus on Docker and Compose usability. Kubernetes is deferred.**
-The latest implementation milestone is the compact Services tree (`ee868c2`).
+The latest implementation milestone is Docker diagnostics (OOM kills, restart loops, memory pressure).
 See [the handoff](docs/WORKPLAN.md#session-handoff) for the next suggested work and known limits.
 [Current UI behavior](docs/UI-SPEC.md#current-docker-ui) takes precedence over future mockup features.
 Update this section and the work plan when a development step finishes.

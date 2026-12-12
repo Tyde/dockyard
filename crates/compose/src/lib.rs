@@ -111,15 +111,30 @@ impl Provider for Services {
             let Some(value) = doc.source.get(value_range.clone()) else {
                 continue;
             };
-            let peak = doc
-                .store
-                .children(service_id)
-                .into_iter()
-                .filter_map(|child| doc.store.stats_peak_mem(&child))
+            let containers = doc.store.children(service_id);
+            let peak = containers
+                .iter()
+                .filter_map(|child| doc.store.stats_peak_mem(child))
                 .max();
-            let Some(peak) = peak else { continue };
-            let Some((message, replacement)) = dockyard_diagnostics::memory_limit(value, peak)
-            else {
+            // An OOM kill stays on the container until it is recreated. Once the
+            // file's limit differs from the limit the container died with, the
+            // fix has been applied (or edited) and the kill no longer applies.
+            let file_limit = dockyard_diagnostics::memory_limit_bytes(value);
+            let oom = containers.iter().any(|child| {
+                doc.store.get(child).is_some_and(|c| {
+                    (matches!(c.health, Health::Exited { oom: true, .. })
+                        || c.detail["oom_killed"].as_bool() == Some(true))
+                        && c.detail["mem_limit_bytes"]
+                            .as_u64()
+                            .is_none_or(|limit| Some(limit) == file_limit)
+                })
+            });
+            let found = if oom {
+                dockyard_diagnostics::memory_limit_after_oom(value, peak)
+            } else {
+                peak.and_then(|peak| dockyard_diagnostics::memory_limit(value, peak))
+            };
+            let Some((message, replacement)) = found else {
                 continue;
             };
             output.diagnostics.push(Diagnostic {
@@ -221,7 +236,22 @@ mod tests {
             .iter()
             .find(|diagnostic| diagnostic.range == redis_limit)
             .unwrap();
-        assert!(diagnostic.message.contains("observed peak"));
+        assert!(
+            diagnostic
+                .message
+                .contains("redis · Docker reported an OOM kill"),
+            "{}",
+            diagnostic.message
+        );
+        assert!(diagnostic.message.contains("212"));
+        assert_eq!(
+            decorations
+                .diagnostics
+                .iter()
+                .filter(|d| d.range == redis_limit)
+                .count(),
+            1
+        );
         assert_eq!(diagnostic.fix.as_ref().unwrap().replacement, "256m");
 
         let renamed = source.replacen("dev-stack", "different", 1);

@@ -11,6 +11,45 @@ const MIB: u64 = 1024 * 1024;
 /// The returned replacement is rounded up to a power of two MiB and retains
 /// single or double quotes from the input scalar.
 pub fn memory_limit(value: &str, peak_bytes: u64) -> Option<(String, String)> {
+    let (limit_bytes, quote) = parse_limit(value)?;
+    if limit_bytes >= peak_bytes || peak_bytes == 0 {
+        return None;
+    }
+    let replacement = format_replacement(peak_bytes.div_ceil(MIB), quote)?;
+    let peak_mib = peak_bytes as f64 / MIB as f64;
+    let limit_mib = limit_bytes as f64 / MIB as f64;
+    let warning = format!(
+        "Memory limit {limit_mib:.1} MiB is below the observed peak of {peak_mib:.1} MiB.",
+    );
+    Some((warning, replacement))
+}
+
+/// Explain an OOM kill and suggest at least double the limit, or the observed
+/// peak when that is larger, rounded up to a power of two MiB.
+pub fn memory_limit_after_oom(value: &str, peak_bytes: Option<u64>) -> Option<(String, String)> {
+    let (limit_bytes, quote) = parse_limit(value)?;
+    let limit_mib = limit_bytes as f64 / MIB as f64;
+    let doubled = limit_bytes.checked_mul(2)?.div_ceil(MIB);
+    let needed = doubled.max(peak_bytes.map_or(0, |p| p.div_ceil(MIB)));
+    let replacement = format_replacement(needed, quote)?;
+    let mut message =
+        format!("Docker reported an OOM kill with a memory limit of {limit_mib:.1} MiB.");
+    if let Some(peak) = peak_bytes {
+        message.push_str(&format!(
+            " The observed peak was {:.1} MiB.",
+            peak as f64 / MIB as f64
+        ));
+    }
+    Some((message, replacement))
+}
+
+/// Bytes in a Compose memory limit scalar such as `64m` or `'1g'`.
+pub fn memory_limit_bytes(value: &str) -> Option<u64> {
+    parse_limit(value).map(|(bytes, _)| bytes)
+}
+
+/// Parse a limit scalar, returning bytes and the surrounding quote, if any.
+fn parse_limit(value: &str) -> Option<(u64, Option<char>)> {
     let trimmed = value.trim();
     let (scalar, quote) = if trimmed.len() >= 2 {
         let first = trimmed.as_bytes()[0] as char;
@@ -23,25 +62,15 @@ pub fn memory_limit(value: &str, peak_bytes: u64) -> Option<(String, String)> {
     } else {
         (trimmed, None)
     };
+    Some((parse_bytes(scalar)?, quote))
+}
 
-    let limit_bytes = parse_bytes(scalar)?;
-    if limit_bytes >= peak_bytes || peak_bytes == 0 {
-        return None;
-    }
-
-    let mib_needed = peak_bytes.checked_add(MIB - 1)? / MIB;
-    let suggested_mib = mib_needed.checked_next_power_of_two()?;
-    let replacement = format!("{suggested_mib}m");
-    let replacement = match quote {
+fn format_replacement(mib_needed: u64, quote: Option<char>) -> Option<String> {
+    let replacement = format!("{}m", mib_needed.checked_next_power_of_two()?);
+    Some(match quote {
         Some(q) => format!("{q}{replacement}{q}"),
         None => replacement,
-    };
-    let peak_mib = peak_bytes as f64 / MIB as f64;
-    let limit_mib = limit_bytes as f64 / MIB as f64;
-    let warning = format!(
-        "Memory limit {limit_mib:.1} MiB is below the observed peak of {peak_mib:.1} MiB.",
-    );
-    Some((warning, replacement))
+    })
 }
 
 fn parse_bytes(value: &str) -> Option<u64> {
@@ -69,7 +98,7 @@ fn parse_bytes(value: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::memory_limit;
+    use super::{memory_limit, memory_limit_after_oom};
 
     #[test]
     fn suggests_next_power_of_two_mib() {
@@ -99,5 +128,41 @@ mod tests {
         assert_eq!(memory_limit("nope", 1), None);
         assert_eq!(memory_limit("18446744073709551615g", 1), None);
         assert_eq!(memory_limit("1m", 0), None);
+    }
+
+    #[test]
+    fn oom_doubles_limit_or_uses_larger_peak() {
+        let (message, replacement) =
+            memory_limit_after_oom("64m", Some(212 * 1024 * 1024)).unwrap();
+        assert_eq!(replacement, "256m");
+        assert_eq!(
+            message,
+            "Docker reported an OOM kill with a memory limit of 64.0 MiB. The observed peak was 212.0 MiB."
+        );
+        let (message, replacement) = memory_limit_after_oom("64m", Some(70 * 1024 * 1024)).unwrap();
+        assert_eq!(replacement, "128m");
+        assert!(message.contains("70.0 MiB"));
+        assert_eq!(memory_limit_after_oom("100m", None).unwrap().1, "256m");
+        assert!(
+            !memory_limit_after_oom("64m", None)
+                .unwrap()
+                .0
+                .contains("peak")
+        );
+    }
+
+    #[test]
+    fn oom_preserves_quotes_and_units() {
+        assert_eq!(memory_limit_after_oom("'1g'", None).unwrap().1, "'2048m'");
+        assert_eq!(
+            memory_limit_after_oom("\"512kb\"", None).unwrap().1,
+            "\"1m\""
+        );
+    }
+
+    #[test]
+    fn oom_ignores_unparsable() {
+        assert_eq!(memory_limit_after_oom("nope", Some(1)), None);
+        assert_eq!(memory_limit_after_oom("0m", None), None);
     }
 }

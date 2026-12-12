@@ -28,7 +28,8 @@ The sections below this summary describe the target design. Use the Phase 2 chec
 - Container diagnostics replace the tree status with a short label (`OOM killed`,
   `restarting ×6`, `unhealthy`, `memory 94%`) and are searchable. The inspector shows up to
   three cards for the selected container. Otherwise it shows the worst problem among the
-  selection's containers or elsewhere, with a link to that container.
+  selection's containers or elsewhere, with a link to that container. OOM and memory
+  pressure cards link to the Compose `mem_limit` fix in the open editor tab.
 - Project and branch menus, host switching inside the window, context menus, Files, a Problems
   tab, image builds and Kubernetes controls remain design goals.
 

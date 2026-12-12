@@ -10,18 +10,16 @@ and `git log -5 --oneline` for newer work. The workflow file exists but there is
   [architecture decisions](ARCHITECTURE.md#decision-log), including [contract changes](ARCHITECTURE.md#contract-changes).
 - Run `cargo run -p app -- --fake` for development. The last visual pass used simulated projects
   at 1440×900 and 900×720. The additional crowded inventory was temporary.
-- **Current milestone: Docker diagnostics** for restart loops, OOM kills, memory pressure and
-  failing health checks. Agreed plan: (1) collect the data, (2) pure rules in `crates/diagnostics`
-  with fixture cases, (3) inspector warning card and tree status, (4) link findings to the
-  Compose `mem_limit` quick fix. Work from snapshots first (restart counts over time). A `core`
-  event for `oom`, `die` and `restart` is deferred, so child-process OOM kills without a
-  container exit stay hidden. An exit code of 137 alone does not establish an OOM kill.
-  Step 1 is done: container details carry restart, exit, OOM and health fields, and
-  `mem_bytes` is the working set as in `docker stats`. Step 2 is done:
-  `dockyard_diagnostics::container_findings` and `RestartHistory` cover OOM kills, SIGKILL
-  without OOM, error exits, restart loops, exhausted retries, memory pressure against the
-  configured limit and failing health checks. Step 3 is done: tree labels and inspector cards,
-  recomputed on inventory and stats changes. Next is step 4 (link findings to the Compose fix).
+- **Docker diagnostics milestone is complete.** Snapshot-based rules in `crates/diagnostics`
+  cover OOM kills (only when Docker reports one), SIGKILL without OOM, error exits, restart
+  loops, exhausted retries, memory pressure against the configured limit and failing health
+  checks. The tree and inspector show them, and OOM or pressure cards link to the Compose
+  `mem_limit` fix. Restart loops need a few minutes of observation unless Docker already
+  reports a high restart count. A `core` event for `oom`, `die` and `restart` is deferred, so
+  child-process OOM kills without a container exit stay hidden. The OOM editor warning is
+  dropped once the file limit differs from the deployed one.
+- **Suggested next step, pending user direction**: a Problems tab listing all findings, or the
+  deferred Docker event contract for `oom`, `die` and `restart` with timestamps.
 - **Current limits** — no file saving, remote Compose writes from the preview, container file
   browser, image build or push, or Kubernetes backend. A local `--compose` file can still target
   a remote Engine. Exec opens a real shell immediately on a live container.
@@ -84,6 +82,9 @@ The other workstreams below remain longer-term goals.
       navigation, compact editor and inspector switching, remote YAML reload and log controls.
 - [x] Compact the Docker tree to one row per single-container service, retain replica navigation,
       distinguish hosts and projects, and show published ports and failure states.
+- [x] Docker diagnostics for OOM kills, restart loops, memory pressure and failing health checks
+      with tree labels, inspector cards and a link to the Compose `mem_limit` fix. Verified on
+      FakeBackend at 1440×900 and 900×720. The read-only Rocky suite checks the new fields.
 
 ## Phase 3: features that cross workstreams
 Inline status, diagnostics with quick fixes, live-vs-file diff, jump to definition. Each is a

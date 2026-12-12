@@ -303,6 +303,30 @@ impl Editor {
         self.tabs[0].history.is_dirty()
     }
 
+    /// Index of the active tab's diagnostic that carries a quick fix and whose
+    /// message starts with `prefix`. Read-only previews never offer fixes.
+    pub fn fix_index(&self, prefix: &str) -> Option<usize> {
+        if self.read_only {
+            return None;
+        }
+        self.tabs[self.active]
+            .decorations
+            .diagnostics
+            .iter()
+            .position(|d| d.fix.is_some() && d.message.starts_with(prefix))
+    }
+
+    /// Select the diagnostic found by [`Self::fix_index`] and move the caret to it.
+    pub fn focus_diagnostic(
+        &mut self,
+        prefix: &str,
+        store: &Store,
+        backend: &BackendId,
+    ) -> Option<Task<Message>> {
+        let index = self.fix_index(prefix)?;
+        Some(self.update(Message::Problem(index), store, backend))
+    }
+
     pub fn start_yaml(&mut self) -> Task<Message> {
         if self.read_only {
             return Task::none();
@@ -713,6 +737,43 @@ mod tests {
     }
 
     #[test]
+    fn focus_diagnostic_selects_the_fix_for_a_service() {
+        use dockyard_core::{Backend, BackendEvent, FakeBackend};
+        let fake = FakeBackend::mockup(Default::default()).remove(0);
+        let store = Store::new(Default::default());
+        let backend = fake.id();
+        let mut editor = Editor::examples(vec![Arc::new(dockyard_compose::DemoServices)]);
+        for resource in &fake.data().resources {
+            store.apply(BackendEvent::Upsert(resource.clone()));
+        }
+        for stats in &fake.data().stats {
+            for sample in &stats.samples {
+                store.apply(BackendEvent::Stats(stats.resource.clone(), sample.clone()));
+            }
+        }
+        editor.refresh(&store, &backend);
+        assert_eq!(editor.fix_index("api · "), None);
+        assert!(
+            editor
+                .focus_diagnostic("api · ", &store, &backend)
+                .is_none()
+        );
+        let index = editor.fix_index("redis · ").unwrap();
+        assert!(
+            editor
+                .focus_diagnostic("redis · ", &store, &backend)
+                .is_some()
+        );
+        let tab = &editor.tabs[0];
+        assert_eq!(tab.problem, index);
+        let range = &tab.decorations.diagnostics[index].range;
+        assert_eq!(
+            tab.content.cursor().position.line,
+            tab.source[..range.start].matches('\n').count()
+        );
+    }
+
+    #[test]
     fn demo_warning_tracks_edits_fixes_and_undo() {
         use dockyard_core::{Backend, BackendEvent, FakeBackend};
         let fake = FakeBackend::mockup(Default::default()).remove(0);
@@ -723,7 +784,9 @@ mod tests {
             store.apply(BackendEvent::Upsert(resource.clone()));
         }
         editor.refresh(&store, &backend);
-        assert!(editor.tabs[0].decorations.diagnostics.is_empty());
+        let early = &editor.tabs[0].decorations.diagnostics;
+        assert_eq!(early.len(), 1);
+        assert!(!early[0].message.contains("peak"));
         for stats in &fake.data().stats {
             for sample in &stats.samples {
                 store.apply(BackendEvent::Stats(stats.resource.clone(), sample.clone()));

@@ -5,7 +5,7 @@ use dockyard_core::{
     ids::{ResourceId, ResourceKind},
     store::Store,
 };
-use dockyard_diagnostics::{Finding, Severity};
+use dockyard_diagnostics::{Finding, FindingKind, Severity};
 use iced::{
     Alignment, Element, Length,
     widget::{button, column, container, progress_bar, row, scrollable, text},
@@ -20,6 +20,7 @@ pub(crate) fn view<'a, M: Clone + 'a>(
     selected: Option<&ResourceId>,
     wide: bool,
     navigate: impl Fn(ResourceId) -> M + 'a,
+    show_fix: impl Fn(&str) -> Option<M>,
     actions: impl FnOnce(&dockyard_core::ResourceSnapshot) -> Option<Element<'a, M>>,
 ) -> Element<'a, M> {
     let Some(snapshot) = selected.and_then(|id| store.get(id)) else {
@@ -68,7 +69,7 @@ pub(crate) fn view<'a, M: Clone + 'a>(
         separator(),
     ]
     .spacing(unit(3.0));
-    for card in finding_cards(store, diagnostics, &snapshot.id, &navigate) {
+    for card in finding_cards(store, diagnostics, &snapshot.id, &navigate, &show_fix) {
         body = body.push(card);
     }
 
@@ -287,6 +288,7 @@ fn finding_cards<'a, M: Clone + 'a>(
     diagnostics: &Diagnostics,
     id: &ResourceId,
     navigate: &impl Fn(ResourceId) -> M,
+    show_fix: &impl Fn(&str) -> Option<M>,
 ) -> Vec<Element<'a, M>> {
     if id.kind == ResourceKind::Container {
         let own: Vec<_> = diagnostics
@@ -294,7 +296,14 @@ fn finding_cards<'a, M: Clone + 'a>(
             .iter()
             .filter(|f| f.severity >= Severity::Warning)
             .take(3)
-            .map(|f| card(f, None, None))
+            .map(|f| {
+                let link = matches!(f.kind, FindingKind::OomKilled | FindingKind::MemoryPressure)
+                    .then(|| compose_service(store, id))
+                    .flatten()
+                    .and_then(|service| show_fix(&service))
+                    .map(|message| ("Show mem_limit fix".to_string(), message));
+                card(f, None, link)
+            })
             .collect();
         if !own.is_empty() {
             return own;
@@ -316,6 +325,16 @@ fn finding_cards<'a, M: Clone + 'a>(
         Some(&name),
         Some((format!("Show {name}"), navigate(other))),
     )]
+}
+
+/// Compose service name of a container, from its label or parent service.
+fn compose_service(store: &Store, id: &ResourceId) -> Option<String> {
+    let snapshot = store.get(id)?;
+    if let Some(name) = snapshot.labels.get("com.docker.compose.service") {
+        return Some(name.clone());
+    }
+    let parent = store.get(snapshot.parent.as_ref()?)?;
+    (parent.id.kind == ResourceKind::ComposeService).then_some(parent.name)
 }
 
 fn card<'a, M: Clone + 'a>(
