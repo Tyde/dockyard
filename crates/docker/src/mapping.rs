@@ -146,6 +146,7 @@ pub(crate) fn snapshots(
             "restart": host.and_then(|h| h.restart_policy.as_ref()).and_then(|p| p.name).map(|v| v.to_string()),
             "mem_limit_bytes": host.and_then(|h| h.memory).filter(|v| *v > 0),
             "started_at": state.and_then(|s| s.started_at.as_ref()),
+            "status": state.and_then(|s| s.status),
             "running": state.and_then(|s| s.running).unwrap_or(false)
         });
         let name = c.name.as_deref().unwrap_or(key).trim_start_matches('/');

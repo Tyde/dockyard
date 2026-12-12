@@ -49,6 +49,9 @@ kinds only; exec terminals. Nobody edits another workstream's crate, only the co
 - [x] Automatically reconnect to the same Docker endpoint after startup or event stream failure.
       Clear stale resources, reload inventory and resume stats and log tails. Exercise connection
       loss and recovery with a local Engine API replay.
+- [x] Start, stop and restart individual Docker containers from the inspector with confirmation,
+      pending state and error feedback. Exercise writes on FakeBackend and a local Engine API
+      stand-in. The live Docker suite remains read-only.
 
 ## Phase 3: features that cross workstreams
 Inline status, diagnostics with quick fixes, live-vs-file diff, jump to definition. Each is a

@@ -92,6 +92,17 @@ fn run(
     rt.spawn(pump(store.clone(), rx));
     let backend_sink = sink.clone();
     rt.spawn(async move { backend.run(backend_sink, crx).await });
+    let docker = dockyard_ui::DockerActions {
+        commands: commands.clone(),
+        endpoint: host.clone().unwrap_or_else(|| {
+            if options.fake {
+                "Fixture".into()
+            } else {
+                id.0.clone()
+            }
+        }),
+        fake: options.fake,
+    };
     match file {
         Some((name, source, services, project)) => {
             let actions = project.and_then(|project| {
@@ -121,11 +132,11 @@ fn run(
                 name,
                 source,
                 vec![std::sync::Arc::new(services)],
-                options.fake,
+                docker,
                 actions,
             )
         }
-        None if !options.fake => dockyard_ui::run(store, id),
+        None if !options.fake => dockyard_ui::run_docker(store, id, docker),
         None => dockyard_ui::run_simulation(
             store,
             id,

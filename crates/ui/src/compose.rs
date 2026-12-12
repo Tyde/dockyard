@@ -8,7 +8,7 @@ use iced::{
 };
 use tokio::sync::mpsc;
 
-fn action_style(_: &iced::Theme, status: button::Status) -> button::Style {
+pub(crate) fn action_style(_: &iced::Theme, status: button::Status) -> button::Style {
     let disabled = status == button::Status::Disabled;
     button::Style {
         background: Some(
@@ -61,7 +61,6 @@ pub struct Controls {
     typed_project: String,
     pending: Option<CommandId>,
     pending_intent: Option<Intent>,
-    next_id: u64,
     status: Status,
 }
 
@@ -75,9 +74,12 @@ impl Controls {
             typed_project: String::new(),
             pending: None,
             pending_intent: None,
-            next_id: u64::MAX,
             status: Status::Idle,
         }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.pending.is_some()
     }
 
     pub fn view(&self, enabled: bool) -> Element<'_, Message> {
@@ -220,7 +222,7 @@ impl Controls {
     }
 
     fn send(&mut self, intent: Intent) {
-        let id = CommandId(self.next_id);
+        let id = crate::next_command_id();
         let command = match intent {
             Intent::Up => Command::ComposeUp(self.project.clone(), Vec::new()),
             Intent::Down => Command::ComposeDown(self.project.clone()),
@@ -241,7 +243,6 @@ impl Controls {
         };
         match self.commands.try_send(CommandEnvelope { id, cmd: command }) {
             Ok(()) => {
-                self.next_id = self.next_id.saturating_sub(1);
                 self.pending = Some(id);
                 self.pending_intent = Some(intent);
                 self.status = Status::Pending { summary, detail };
@@ -328,7 +329,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
         controls.update(Message::Confirm, true);
         let command = rx.recv().await.unwrap();
-        assert_eq!(command.id, CommandId(u64::MAX));
+        assert!(command.id.0 > u64::MAX / 2);
         assert!(matches!(command.cmd, Command::ComposeUp(_, _)));
         assert!(controls.pending.is_some());
 

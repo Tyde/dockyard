@@ -1,4 +1,4 @@
-//! Read-only, resource-aware details for the selected item in the services tree.
+//! Resource-aware details for the selected item in the services tree.
 
 use crate::{T, color};
 use dockyard_core::{
@@ -16,6 +16,7 @@ use serde_json::Value;
 pub(crate) fn view<'a, M: Clone + 'a>(
     store: &Store,
     selected: Option<&ResourceId>,
+    actions: impl FnOnce(&dockyard_core::ResourceSnapshot) -> Option<Element<'a, M>>,
 ) -> Element<'a, M> {
     let Some(snapshot) = selected.and_then(|id| store.get(id)) else {
         return container(
@@ -35,6 +36,9 @@ pub(crate) fn view<'a, M: Clone + 'a>(
         .into();
     };
 
+    let controls = (snapshot.id.kind == ResourceKind::Container)
+        .then(|| actions(&snapshot))
+        .flatten();
     let detail = snapshot.detail;
     let stats = store.latest_stats(&snapshot.id);
     let kind = kind_label(snapshot.id.kind);
@@ -61,6 +65,9 @@ pub(crate) fn view<'a, M: Clone + 'a>(
 
     match snapshot.id.kind {
         ResourceKind::Container => {
+            if let Some(controls) = controls {
+                body = body.push(controls);
+            }
             body = body.push(section("CONTAINER DETAILS"));
             body = body.push(field("Image", string(&detail, "image")));
             body = body.push(field("Digest", string(&detail, "image_digest")));

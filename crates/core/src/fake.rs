@@ -264,6 +264,7 @@ impl FakeBackend {
                     .cloned()
                     .map(|mut container| {
                         container.health = Health::Running;
+                        set_detail(&mut container, "running", true.into());
                         container
                     }),
             );
@@ -403,8 +404,13 @@ fn set_container_health(
     }
     let mut events = Vec::new();
     let mut parent = None;
+    let running = matches!(
+        &health,
+        Health::Running | Health::Healthy | Health::Starting
+    );
     if let Some(c) = state.get_mut(id) {
         c.health = health.clone();
+        set_detail(c, "running", running.into());
         parent = c.parent.clone();
         events.push(BackendEvent::Upsert(c.clone()));
     }
@@ -617,6 +623,36 @@ mod tests {
         // Service logs include its container's lines.
         let svc = rid(&docker(), ResourceKind::ComposeService, "dev-stack/redis");
         assert_eq!(s.logs_subtree(&svc).len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn start_stop_restart_keep_container_running_detail_and_command_results_in_sync() {
+        let h = harness(FakeOptions::default()).await;
+        let redis = rid(&docker(), ResourceKind::Container, "adef13485ae5");
+
+        h.send(&docker(), 40, Command::Start(redis.clone())).await;
+        let started = h.store.get(&redis).unwrap();
+        assert_eq!(started.health, Health::Running);
+        assert_eq!(started.detail["running"], true);
+        assert_eq!(h.store.command_result(CommandId(40)), Some(Ok(())));
+
+        h.send(&docker(), 41, Command::Stop(redis.clone())).await;
+        let stopped = h.store.get(&redis).unwrap();
+        assert_eq!(
+            stopped.health,
+            Health::Exited {
+                code: 0,
+                oom: false
+            }
+        );
+        assert_eq!(stopped.detail["running"], false);
+        assert_eq!(h.store.command_result(CommandId(41)), Some(Ok(())));
+
+        h.send(&docker(), 42, Command::Restart(redis.clone())).await;
+        let restarted = h.store.get(&redis).unwrap();
+        assert_eq!(restarted.health, Health::Running);
+        assert_eq!(restarted.detail["running"], true);
+        assert_eq!(h.store.command_result(CommandId(42)), Some(Ok(())));
     }
 
     #[tokio::test(start_paused = true)]

@@ -1,4 +1,4 @@
-//! Read-only Docker Engine adapter. All I/O runs on the backend runtime.
+//! Docker Engine adapter. All I/O runs on the backend runtime.
 mod endpoint;
 mod mapping;
 mod streams;
@@ -110,7 +110,7 @@ impl DockerBackend {
             tokio::select! {
                 envelope = commands.recv() => {
                     let Some(envelope) = envelope else { return Ok(()) };
-                    let result = state.command(&docker, sink, envelope.cmd);
+                    let result = state.command(&docker, sink, envelope.cmd).await;
                     sink.send(BackendEvent::CommandDone(envelope.id, result)).await.map_err(reason)?;
                 }
                 batch = events.next() => {
@@ -204,9 +204,11 @@ impl Backend for DockerBackend {
                     }
                 };
                 let error = match envelope.cmd {
-                    Command::FollowLogs(..) | Command::UnfollowLogs(_) => {
-                        BackendError::Disconnected
-                    }
+                    Command::Start(_)
+                    | Command::Stop(_)
+                    | Command::Restart(_)
+                    | Command::FollowLogs(..)
+                    | Command::UnfollowLogs(_) => BackendError::Disconnected,
                     _ => unsupported(),
                 };
                 if sink
@@ -222,7 +224,9 @@ impl Backend for DockerBackend {
 }
 
 fn unsupported() -> BackendError {
-    BackendError::Unsupported("Docker backend is read-only and supports container logs only".into())
+    BackendError::Unsupported(
+        "Docker backend supports container start, stop, restart and logs only".into(),
+    )
 }
 
 #[derive(Default, PartialEq)]
@@ -307,14 +311,32 @@ struct Session {
     logs: HashMap<ResourceId, (LogOpts, Worker)>,
 }
 
+enum ContainerAction {
+    Start,
+    Stop,
+    Restart,
+}
+
 impl Session {
-    fn command(
+    async fn command(
         &mut self,
         docker: &Docker,
         sink: &EventSink,
         cmd: Command,
     ) -> Result<(), BackendError> {
         match cmd {
+            Command::Start(id) => {
+                self.container_action(docker, id, ContainerAction::Start)
+                    .await?;
+            }
+            Command::Stop(id) => {
+                self.container_action(docker, id, ContainerAction::Stop)
+                    .await?;
+            }
+            Command::Restart(id) => {
+                self.container_action(docker, id, ContainerAction::Restart)
+                    .await?;
+            }
             Command::FollowLogs(id, opts)
                 if id.kind == ResourceKind::Container && !opts.previous =>
             {
@@ -335,6 +357,36 @@ impl Session {
             _ => return Err(unsupported()),
         }
         Ok(())
+    }
+
+    async fn container_action(
+        &self,
+        docker: &Docker,
+        id: ResourceId,
+        action: ContainerAction,
+    ) -> Result<(), BackendError> {
+        if id.kind != ResourceKind::Container || !self.inventory.contains_key(&id) {
+            return Err(BackendError::NotFound(id));
+        }
+        tokio::time::timeout(Duration::from_secs(15), async {
+            match action {
+                ContainerAction::Start => docker.start_container(&id.key, None).await.map(|_| ()),
+                ContainerAction::Stop => docker.stop_container(&id.key, None).await.map(|_| ()),
+                ContainerAction::Restart => docker.restart_container(&id.key, None).await,
+            }
+        })
+        .await
+        .map_err(|_| {
+            BackendError::Failed(
+                "Docker request timed out. Check the container state before retrying.".into(),
+            )
+        })?
+        .map_err(|error| match error {
+            Error::DockerResponseServerError {
+                status_code: 404, ..
+            } => BackendError::NotFound(id),
+            error => BackendError::Failed(reason(error)),
+        })
     }
 
     async fn refresh(
@@ -463,7 +515,7 @@ mod tests {
         let id = ResourceId::new(&backend.id(), ResourceKind::Container, "c");
         let (sink, mut events) = EventSink::channel(8);
         let (tx, rx) = mpsc::channel(2);
-        for (n, cmd) in [Command::Stop(id.clone()), Command::UnfollowLogs(id)]
+        for (n, cmd) in [Command::Remove(id.clone()), Command::UnfollowLogs(id)]
             .into_iter()
             .enumerate()
         {

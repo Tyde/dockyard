@@ -1,4 +1,4 @@
-use crate::{T, color, compose, editor, inspector, logs, tree};
+use crate::{T, color, compose, editor, inspector, lifecycle, logs, tree};
 use dockyard_core::{BackendId, ConnState, Health, ResourceId, ResourceKind, Store, StoreChange};
 use iced::widget::{Space, button, canvas, column, container, row, text, tooltip};
 use iced::{Center, Element, Fill, Font, Point, Size, Task};
@@ -11,7 +11,7 @@ type Providers = Vec<Arc<dyn Provider>>;
 const U: f32 = T.sizes.unit;
 
 pub fn run(store: Store, backend: BackendId) -> iced::Result {
-    open(store, backend, None)
+    open(store, backend, None, None)
 }
 
 pub fn run_demo(store: Store, backend: BackendId) -> iced::Result {
@@ -19,7 +19,23 @@ pub fn run_demo(store: Store, backend: BackendId) -> iced::Result {
 }
 
 pub fn run_demo_with(store: Store, backend: BackendId, providers: Providers) -> iced::Result {
-    open(store, backend, Some(Workspace::Examples(providers, None)))
+    open(
+        store,
+        backend,
+        Some(Workspace::Examples(providers, None)),
+        None,
+    )
+}
+
+#[derive(Clone)]
+pub struct DockerActions {
+    pub commands: tokio::sync::mpsc::Sender<dockyard_core::CommandEnvelope>,
+    pub endpoint: String,
+    pub fake: bool,
+}
+
+pub fn run_docker(store: Store, backend: BackendId, docker: DockerActions) -> iced::Result {
+    open(store, backend, None, Some(docker))
 }
 
 pub fn run_simulation(
@@ -34,13 +50,18 @@ pub fn run_simulation(
             files: vec![],
             workdir: Default::default(),
         },
-        commands,
+        commands: commands.clone(),
         endpoint: "Fixture".into(),
     };
     open(
         store,
         backend,
         Some(Workspace::Examples(providers, Some(actions))),
+        Some(DockerActions {
+            commands,
+            endpoint: "Fixture".into(),
+            fake: true,
+        }),
     )
 }
 
@@ -71,7 +92,7 @@ pub fn run_compose(
     name: String,
     source: String,
     providers: Providers,
-    fake: bool,
+    docker: DockerActions,
     actions: Option<ComposeActions>,
 ) -> iced::Result {
     open(
@@ -81,15 +102,28 @@ pub fn run_compose(
             name,
             source: source.into(),
             providers,
-            fake,
+            fake: docker.fake,
             actions,
         }),
+        Some(docker),
     )
 }
 
-fn open(store: Store, backend: BackendId, workspace: Option<Workspace>) -> iced::Result {
+fn open(
+    store: Store,
+    backend: BackendId,
+    workspace: Option<Workspace>,
+    docker: Option<DockerActions>,
+) -> iced::Result {
     iced::application(
-        move || Shell::boot(store.clone(), backend.clone(), workspace.clone()),
+        move || {
+            Shell::boot(
+                store.clone(),
+                backend.clone(),
+                workspace.clone(),
+                docker.clone(),
+            )
+        },
         Shell::update,
         Shell::view,
     )
@@ -123,6 +157,7 @@ struct Shell {
     editor: Option<editor::Editor>,
     fake: bool,
     controls: Option<compose::Controls>,
+    lifecycle: Option<lifecycle::Controls>,
     endpoint: Option<String>,
     focus_project: Option<String>,
     tree: tree::Tree,
@@ -138,6 +173,7 @@ enum Message {
     Refresh { resources: bool, logs: bool },
     Editor(editor::Message),
     Compose(compose::Message),
+    Lifecycle(lifecycle::Message),
     Tree(tree::Message),
     Logs(logs::Message),
     Tool(Tool),
@@ -149,6 +185,7 @@ impl Shell {
         store: Store,
         backend: BackendId,
         workspace: Option<Workspace>,
+        docker: Option<DockerActions>,
     ) -> (Self, Task<Message>) {
         let rx = store.subscribe();
         // Wake on changes and coalesce bursts to one view update per frame.
@@ -212,7 +249,11 @@ impl Shell {
                 backend,
                 editor,
                 fake,
-                endpoint: actions.as_ref().map(|a| a.endpoint.clone()),
+                endpoint: docker
+                    .as_ref()
+                    .map(|a| a.endpoint.clone())
+                    .or_else(|| actions.as_ref().map(|a| a.endpoint.clone())),
+                lifecycle: docker.map(lifecycle::Controls::new),
                 controls: actions.map(|a| compose::Controls::new(a.project, a.commands, fake)),
                 focus_project: None,
                 tree: Default::default(),
@@ -232,15 +273,31 @@ impl Shell {
             ]),
         )
     }
+    fn lifecycle_enabled(&self) -> bool {
+        matches!(
+            self.store.connection(&self.backend),
+            Some(ConnState::Connected { .. })
+        ) && !self.controls.as_ref().is_some_and(compose::Controls::busy)
+    }
     fn actions_enabled(&self) -> bool {
         matches!(
             self.store.connection(&self.backend),
             Some(ConnState::Connected { .. })
-        ) && self.editor.as_ref().is_some_and(|editor| !editor.dirty())
+        ) && !self
+            .lifecycle
+            .as_ref()
+            .is_some_and(lifecycle::Controls::busy)
+            && self.editor.as_ref().is_some_and(|editor| !editor.dirty())
     }
 
     fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
+            Message::Lifecycle(msg) => {
+                let enabled = self.lifecycle_enabled();
+                if let Some(controls) = &mut self.lifecycle {
+                    controls.update(msg, &self.store, self.selected.as_ref(), enabled);
+                }
+            }
             Message::Compose(msg) => {
                 self.focus_project = None;
                 let enabled = self.actions_enabled();
@@ -328,6 +385,9 @@ impl Shell {
                 self.tree.focus_kind(kind);
             }
         }
+        if let Some(controls) = &mut self.lifecycle {
+            controls.refresh(&self.store, self.selected.as_ref());
+        }
         Task::none()
     }
 
@@ -382,10 +442,10 @@ impl Shell {
                     "Undo Compose edits to run"
                 } else if self.fake {
                     "Demo · edits in memory only"
-                } else if self.controls.is_some() {
-                    "Edits in memory only"
                 } else if self.editor.is_some() {
-                    "Docker read only · edits in memory only"
+                    "Edits in memory only"
+                } else if self.lifecycle.is_some() {
+                    ""
                 } else {
                     "Read only"
                 }
@@ -445,7 +505,17 @@ impl Shell {
                     .center(Fill),
                 )
             }
-            _ => upper.push(inspector::view(&self.store, self.selected.as_ref())),
+            _ => upper.push(inspector::view(
+                &self.store,
+                self.selected.as_ref(),
+                |snapshot| {
+                    self.lifecycle.as_ref().map(|controls| {
+                        controls
+                            .view(&self.store, snapshot, self.lifecycle_enabled())
+                            .map(Message::Lifecycle)
+                    })
+                },
+            )),
         };
         let mut workspace = column![upper].spacing(U / 4.).width(Fill);
         if self.show_logs {
@@ -655,7 +725,7 @@ mod tests {
                 },
             }),
         };
-        let (mut shell, _) = Shell::boot(store.clone(), backend.id(), Some(workspace));
+        let (mut shell, _) = Shell::boot(store.clone(), backend.id(), Some(workspace), None);
         assert!(!shell.actions_enabled());
         store.apply(BackendEvent::Connection(
             backend.id(),
@@ -703,6 +773,7 @@ mod tests {
             store.clone(),
             backend.id(),
             Some(Workspace::Examples(vec![], None)),
+            None,
         );
         let refresh = Message::Refresh {
             resources: true,

@@ -234,7 +234,11 @@ If the server is absent or exits, the editor keeps local highlighting and diagno
   endpoint once and pins both clients to it. A separate Tokio worker accepts project commands
   over its own channel and shares the Docker event sink. This keeps the Engine event stream
   responsive during CLI operations and requires no new backend identity or core types.
-  Compose command IDs count down from u64::MAX while log subscriptions count up from 1.
+  Compose and container actions share a command ID counter that counts down from u64::MAX
+  while log subscriptions count up from 1.
+- 2026-12-12: The inspector confirms container actions against the selected ID, name, state
+  and store insertion version. Reconnecting invalidates old confirmations. Engine events
+  drive inventory changes after Start, Stop and Restart. CommandDone reports the API result.
 
 ## Contract changes
 - 2026-12-11 (before first implementation, so nothing to migrate):
