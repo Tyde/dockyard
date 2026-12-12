@@ -5,6 +5,7 @@ mod inspector;
 mod lifecycle;
 mod logs;
 mod shell;
+mod terminal;
 pub mod theme;
 mod tree;
 

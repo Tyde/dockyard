@@ -16,6 +16,25 @@ pub(crate) enum Action {
     Restart,
 }
 
+fn running_state(s: &ResourceSnapshot) -> Option<bool> {
+    if s.id.kind != ResourceKind::Container
+        || matches!(
+            s.detail["status"].as_str(),
+            Some("dead" | "removing" | "paused")
+        )
+    {
+        return None;
+    }
+    Some(s.detail["running"].as_bool().unwrap_or(matches!(
+        s.health,
+        Health::Running | Health::Healthy | Health::Starting | Health::Degraded { .. }
+    )))
+}
+
+pub(crate) fn can_exec(s: &ResourceSnapshot) -> bool {
+    running_state(s) == Some(true) && s.health != Health::Restarting
+}
+
 impl Action {
     fn label(self) -> &'static str {
         match self {
@@ -25,19 +44,9 @@ impl Action {
         }
     }
     fn available(self, s: &ResourceSnapshot) -> bool {
-        if s.id.kind != ResourceKind::Container {
+        let Some(running) = running_state(s) else {
             return false;
-        }
-        if matches!(
-            s.detail["status"].as_str(),
-            Some("dead" | "removing" | "paused")
-        ) {
-            return false;
-        }
-        let running = s.detail["running"].as_bool().unwrap_or(matches!(
-            s.health,
-            Health::Running | Health::Healthy | Health::Starting | Health::Degraded { .. }
-        ));
+        };
         match self {
             Self::Start => !running && matches!(s.health, Health::Exited { .. } | Health::Starting),
             Self::Stop => running || s.health == Health::Restarting,

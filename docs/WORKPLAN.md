@@ -52,6 +52,9 @@ kinds only; exec terminals. Nobody edits another workstream's crate, only the co
 - [x] Start, stop and restart individual Docker containers from the inspector with confirmation,
       pending state and error feedback. Exercise writes on FakeBackend and a local Engine API
       stand-in. The live Docker suite remains read-only.
+- [x] Docker exec terminals with per-shell tabs, interactive TTY input, ANSI output, scrollback,
+      resizing and session cleanup. Verified with the simulated shell and a local upgraded HTTP
+      connection. No exec commands were run on the live host.
 
 ## Phase 3: features that cross workstreams
 Inline status, diagnostics with quick fixes, live-vs-file diff, jump to definition. Each is a

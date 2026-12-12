@@ -7,3 +7,6 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+alacritty_terminal = { version = "0.26.0", default-features = false }

@@ -13,7 +13,7 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::event::{BackendError, BackendEvent, ConnState, LogLine, ResourceSnapshot, StatsSample};
 use crate::health::HealthClass;
-use crate::ids::{BackendId, CommandId, ResourceId, ResourceKind};
+use crate::ids::{BackendId, CommandId, ExecSessionId, ResourceId, ResourceKind};
 
 #[derive(Debug, Clone)]
 pub struct StoreConfig {
@@ -46,6 +46,7 @@ pub enum StoreChange {
     Logs(ResourceId),
     Connection(BackendId),
     CommandDone(CommandId),
+    Exec(ExecSessionId),
 }
 
 /// A consistent read of one resource's log ring. Sequence numbers are store-wide
@@ -59,8 +60,18 @@ pub struct LogBatch {
     pub lines: Vec<(u64, LogLine)>,
 }
 
+/// Single-consumer inbox. A slow renderer must never silently lose escape sequences.
+#[derive(Default)]
+pub struct ExecBatch {
+    pub bytes: Vec<u8>,
+    pub closed: Option<Result<(), BackendError>>,
+}
+
+const EXEC_LIMIT: usize = 4 * 1024 * 1024;
+
 #[derive(Default)]
 struct Inner {
+    exec: HashMap<ExecSessionId, ExecBatch>,
     resources: HashMap<ResourceId, ResourceSnapshot>,
     first_seen: HashMap<ResourceId, u64>,
     roots: HashMap<BackendId, BTreeSet<(ResourceKind, String, ResourceId)>>,
@@ -286,6 +297,26 @@ impl Store {
                     g.connections.insert(b.clone(), state);
                     notes.push(StoreChange::Connection(b));
                 }
+                BackendEvent::ExecOutput(id, bytes) => {
+                    if let Some(inbox) = g.exec.get_mut(&id)
+                        && inbox.closed.is_none()
+                    {
+                        if bytes.len() > EXEC_LIMIT - inbox.bytes.len() {
+                            inbox.closed = Some(Err(BackendError::Failed(
+                                "Terminal output exceeded the display buffer".into(),
+                            )));
+                        } else {
+                            inbox.bytes.extend(bytes);
+                        }
+                        notes.push(StoreChange::Exec(id));
+                    }
+                }
+                BackendEvent::ExecClosed(id, result) => {
+                    if let Some(inbox) = g.exec.get_mut(&id) {
+                        inbox.closed.get_or_insert(result);
+                        notes.push(StoreChange::Exec(id));
+                    }
+                }
                 BackendEvent::CommandDone(id, res) => {
                     if g.commands.insert(id, res).is_none() {
                         g.command_order.push_back(id);
@@ -440,6 +471,26 @@ impl Store {
     /// Monotonic counter bumped on every applied event.
     pub fn version(&self) -> u64 {
         self.inner.read().version
+    }
+
+    /// Register before dispatching Exec so even an immediate prompt is retained.
+    pub fn watch_exec(&self, id: ExecSessionId) {
+        self.inner.write().exec.entry(id).or_default();
+    }
+
+    /// Drain bytes independently of broadcast delivery. Closure consumes the inbox.
+    pub fn take_exec(&self, id: ExecSessionId) -> Option<ExecBatch> {
+        let mut inner = self.inner.write();
+        let inbox = inner.exec.get_mut(&id)?;
+        if inbox.closed.is_some() {
+            inner.exec.remove(&id)
+        } else {
+            Some(std::mem::take(inbox))
+        }
+    }
+
+    pub fn forget_exec(&self, id: ExecSessionId) {
+        self.inner.write().exec.remove(&id);
     }
 
     /// Subscribes to change notifications. On `RecvError::Lagged` do a full re-read.
@@ -1045,5 +1096,27 @@ mod resource_index_tests {
             vec![other.id.clone()]
         );
         assert_eq!(store.roots(&b), vec![other.id]);
+    }
+}
+
+#[cfg(test)]
+mod exec_tests {
+    use super::*;
+    #[test]
+    fn exec_inboxes_preserve_order_and_ignore_late_bytes() {
+        let store = Store::new(StoreConfig::default());
+        let id = ExecSessionId(1);
+        store.watch_exec(id);
+        store.apply(BackendEvent::ExecOutput(id, vec![0x1b]));
+        store.apply(BackendEvent::ExecOutput(id, b"[m".to_vec()));
+        store.apply(BackendEvent::ExecClosed(id, Ok(())));
+        store.apply(BackendEvent::ExecOutput(id, vec![0]));
+        let batch = store.take_exec(id).unwrap();
+        assert_eq!(batch.bytes, b"\x1b[m");
+        assert_eq!(batch.closed, Some(Ok(())));
+        assert!(store.take_exec(id).is_none());
+        store.watch_exec(id);
+        store.apply(BackendEvent::ExecOutput(id, vec![0; EXEC_LIMIT + 1]));
+        assert!(matches!(store.take_exec(id).unwrap().closed, Some(Err(_))));
     }
 }

@@ -241,6 +241,16 @@ If the server is absent or exits, the editor keeps local highlighting and diagno
   drive inventory changes after Start, Stop and Restart. CommandDone reports the API result.
 
 ## Contract changes
+
+- Phase 2 Docker terminals extend `Exec` with `ExecInput`, `ExecResize` (columns, rows) and
+  `ExecClose`, addressed by `ExecSessionId`. Each command gets a `CommandDone`. Successful
+  Docker attachment acknowledges the initial command. `ExecOutput` carries raw bytes via
+  lossless sends, and `ExecClosed` reports stream completion or failure. Closing a tab drops
+  the transport. Docker does not guarantee that this terminates every remote process.
+  The UI registers a store inbox before dispatch, drains bytes into an Alacritty emulator
+  on refresh and discards the inbox on close. Broadcast lag does not lose partial escape
+  sequences. More than 4 MiB of unread output ends the session with a visible error.
+  Reconnect never starts a replacement shell.
 - 2026-12-11 (before first implementation, so nothing to migrate):
   - `Backend::run` takes `EventSink` (lossless `send` for state, lossy `send_lossy` for Log/Stats)
     and `Receiver<CommandEnvelope>` instead of raw `Sender<BackendEvent>` / `Receiver<Command>`.

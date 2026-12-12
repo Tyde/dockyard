@@ -9,7 +9,7 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 
 use crate::health::Health;
-use crate::ids::{BackendId, CommandId, ResourceId};
+use crate::ids::{BackendId, CommandId, ExecSessionId, ResourceId};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResourceSnapshot {
@@ -104,6 +104,9 @@ pub enum BackendEvent {
     Log(ResourceId, LogLine),
     Connection(BackendId, ConnState),
     CommandDone(CommandId, Result<(), BackendError>),
+    /// Ordered TTY bytes. Always use EventSink::send, including for partial UTF-8.
+    ExecOutput(ExecSessionId, Vec<u8>),
+    ExecClosed(ExecSessionId, Result<(), BackendError>),
 }
 
 /// The receiving end of the event channel was dropped.

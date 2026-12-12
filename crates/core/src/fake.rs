@@ -16,7 +16,7 @@ use crate::event::{
     StatsSample,
 };
 use crate::health::Health;
-use crate::ids::{BackendId, ResourceId, ResourceKind};
+use crate::ids::{BackendId, ExecSessionId, ResourceId, ResourceKind};
 
 const MOCKUP_JSON: &str = include_str!("../fixtures/mockup.json");
 
@@ -372,6 +372,87 @@ impl FakeBackend {
     }
 }
 
+/// A deliberately small line editor and command set. It never invokes a process.
+struct FakeShell {
+    target: ResourceId,
+    line: Vec<u8>,
+}
+
+impl FakeShell {
+    fn new(target: ResourceId) -> Self {
+        Self {
+            target,
+            line: Vec::new(),
+        }
+    }
+    fn prompt() -> &'static str {
+        "dockyard@simulated:/app$ "
+    }
+
+    fn input(&mut self, bytes: &[u8]) -> (Vec<u8>, bool) {
+        let mut out = Vec::new();
+        let mut closed = false;
+        for &byte in bytes {
+            match byte {
+                0x03 => {
+                    // Ctrl-C
+                    out.extend_from_slice(b"^C\r\n");
+                    self.line.clear();
+                    out.extend_from_slice(Self::prompt().as_bytes());
+                }
+                0x04 if self.line.is_empty() => {
+                    out.extend_from_slice(b"logout\r\n");
+                    closed = true;
+                    break;
+                }
+                b'\r' | b'\n' => {
+                    out.extend_from_slice(b"\r\n");
+                    let line = String::from_utf8_lossy(&self.line).trim().to_owned();
+                    self.line.clear();
+                    if line == "exit" {
+                        out.extend_from_slice(b"logout\r\n");
+                        closed = true;
+                        break;
+                    }
+                    match line.as_str() {
+                        "" => (),
+                        "help" => out.extend_from_slice(
+                            b"Simulated commands: help, echo TEXT, clear, pwd, whoami, exit\r\n",
+                        ),
+                        "pwd" => out.extend_from_slice(b"/app\r\n"),
+                        "whoami" => out.extend_from_slice(b"dockyard\r\n"),
+                        "clear" => out.extend_from_slice(b"\x1b[2J\x1b[H"),
+                        _ if line == "echo" => out.extend_from_slice(b"\r\n"),
+                        _ if line.starts_with("echo ") => {
+                            out.extend_from_slice(&line.as_bytes()[5..]);
+                            out.extend_from_slice(b"\r\n");
+                        }
+                        _ => {
+                            out.extend_from_slice(
+                                b"dockyard: command is not available in the simulated shell\r\n",
+                            );
+                        }
+                    }
+                    if !closed {
+                        out.extend_from_slice(Self::prompt().as_bytes());
+                    }
+                }
+                0x08 | 0x7f => {
+                    if self.line.pop().is_some() {
+                        out.extend_from_slice(b"\x08 \x08");
+                    }
+                }
+                0x00..=0x1f => (),
+                _ => {
+                    self.line.push(byte);
+                    out.push(byte);
+                }
+            }
+        }
+        (out, closed)
+    }
+}
+
 fn set_detail(snap: &mut ResourceSnapshot, key: &str, value: serde_json::Value) {
     if let Some(o) = snap.detail.as_object_mut() {
         o.insert(key.to_owned(), value);
@@ -451,10 +532,15 @@ impl Backend for FakeBackend {
             .stats_interval
             .map(|period| tokio::time::interval_at(tokio::time::Instant::now() + period, period));
         let mut n: u64 = 0;
+        let mut shells: HashMap<ExecSessionId, FakeShell> = HashMap::new();
         loop {
             tokio::select! {
                 cmd = commands.recv() => {
                     let Some(env) = cmd else { break };
+                    if matches!(env.cmd, Command::Exec(..) | Command::ExecInput(..) | Command::ExecResize(..) | Command::ExecClose(..)) {
+                        if !handle_shell_command(self, &env, &state, &events, &mut shells).await { return; }
+                        continue;
+                    }
                     let result = self.apply_command(&mut state, &env.cmd);
                     let done = match result {
                         Ok(evs) => {
@@ -462,6 +548,14 @@ impl Backend for FakeBackend {
                                 if events.send(ev).await.is_err() {
                                     return;
                                 }
+                            }
+                            let closed: Vec<_> = shells.iter().filter(|(_, s)| {
+                                !state.contains_key(&s.target) ||
+                                matches!(&env.cmd, Command::Stop(id) | Command::Restart(id) if *id == s.target)
+                            }).map(|(id, _)| *id).collect();
+                            for session in closed {
+                                shells.remove(&session);
+                                if events.send(BackendEvent::ExecClosed(session, Ok(()))).await.is_err() { return; }
                             }
                             Ok(())
                         }
@@ -486,6 +580,104 @@ impl Backend for FakeBackend {
         }
         tracing::debug!(backend = %self.id, "fake backend stopped");
     }
+}
+
+/// Handles interactive commands separately from the backend's normal resource command path.
+async fn handle_shell_command(
+    backend: &FakeBackend,
+    env: &CommandEnvelope,
+    state: &HashMap<ResourceId, ResourceSnapshot>,
+    events: &EventSink,
+    shells: &mut HashMap<ExecSessionId, FakeShell>,
+) -> bool {
+    let result = match &env.cmd {
+        Command::Exec(target, opts) => {
+            if target.backend != backend.id || !state.contains_key(target) {
+                Err(BackendError::NotFound(target.clone()))
+            } else if target.kind != ResourceKind::Container {
+                Err(BackendError::Unsupported(
+                    "exec is only available for containers".into(),
+                ))
+            } else if !matches!(state[target].health, Health::Running | Health::Healthy) {
+                Err(BackendError::Failed("container is not running".into()))
+            } else if let std::collections::hash_map::Entry::Vacant(slot) =
+                shells.entry(opts.session)
+            {
+                slot.insert(FakeShell::new(target.clone()));
+                let output = format!(
+                    "Dockyard simulated shell on {}. Type 'help' for available commands.\r\n{}",
+                    state[target].name,
+                    FakeShell::prompt()
+                );
+                if events
+                    .send(BackendEvent::ExecOutput(opts.session, output.into_bytes()))
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+                Ok(())
+            } else {
+                Err(BackendError::Failed("exec session already exists".into()))
+            }
+        }
+        Command::ExecInput(session, bytes) => {
+            if let Some(shell) = shells.get_mut(session) {
+                let (output, closed) = shell.input(bytes);
+                if !output.is_empty()
+                    && events
+                        .send(BackendEvent::ExecOutput(*session, output))
+                        .await
+                        .is_err()
+                {
+                    return false;
+                }
+                if closed {
+                    shells.remove(session);
+                    if events
+                        .send(BackendEvent::ExecClosed(*session, Ok(())))
+                        .await
+                        .is_err()
+                    {
+                        return false;
+                    }
+                }
+                Ok(())
+            } else {
+                Err(BackendError::Failed("exec session is not attached".into()))
+            }
+        }
+        Command::ExecClose(session) => {
+            if shells.remove(session).is_some() {
+                if events
+                    .send(BackendEvent::ExecClosed(*session, Ok(())))
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+                Ok(())
+            } else {
+                Err(BackendError::Failed("exec session is not attached".into()))
+            }
+        }
+        Command::ExecResize(session, _, _) => {
+            if shells.contains_key(session) {
+                Ok(())
+            } else {
+                Err(BackendError::Failed("exec session is not attached".into()))
+            }
+        }
+        _ => return true,
+    };
+    if events
+        .send(BackendEvent::CommandDone(env.id, result))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -559,6 +751,88 @@ mod tests {
         let all = FakeBackend::load_all(MOCKUP_JSON, FakeOptions::default()).unwrap();
         assert_eq!(all.len(), 2);
         assert!(FakeBackend::load_all("{", FakeOptions::default()).is_err());
+    }
+
+    #[test]
+    fn simulated_shell_echo_controls_and_exit() {
+        let mut shell = FakeShell::new(rid(&docker(), ResourceKind::Container, "demo"));
+        let (initial, closed) = shell.input(b"");
+        assert!(initial.is_empty());
+        assert!(!closed);
+        let (out, closed) = shell.input(b"echo hello\r");
+        assert!(!closed);
+        let output = String::from_utf8(out).unwrap();
+        assert!(output.contains("hello\r\n"));
+        assert!(output.contains(FakeShell::prompt()));
+        let (out, closed) = shell.input(b"ab\x7fc\r");
+        assert!(!closed);
+        let edited = String::from_utf8(out).unwrap();
+        assert!(edited.contains("\x08 \x08"));
+        assert!(edited.contains("c\r\n"));
+        let (_, closed) = shell.input(b"\x03");
+        assert!(!closed);
+        let (out, closed) = shell.input(b"exit\r");
+        assert!(closed);
+        assert!(String::from_utf8(out).unwrap().contains("logout"));
+    }
+
+    #[tokio::test]
+    async fn exec_dispatch_emits_output_done_and_close_events() {
+        let backend = FakeBackend::mockup(FakeOptions::default())
+            .into_iter()
+            .find(|b| b.id() == docker())
+            .unwrap();
+        let container = backend
+            .data
+            .resources
+            .iter()
+            .find(|r| {
+                r.id.kind == ResourceKind::Container
+                    && matches!(r.health, Health::Running | Health::Healthy)
+            })
+            .unwrap()
+            .id
+            .clone();
+        let state: HashMap<_, _> = backend
+            .data
+            .resources
+            .iter()
+            .cloned()
+            .map(|r| (r.id.clone(), r))
+            .collect();
+        let (sink, mut rx) = EventSink::channel(16);
+        let mut shells = HashMap::new();
+        let session = ExecSessionId(707);
+        let attach = CommandEnvelope {
+            id: CommandId(1),
+            cmd: Command::Exec(
+                container.clone(),
+                crate::command::ExecOpts {
+                    session,
+                    cmd: vec![],
+                    tty: true,
+                },
+            ),
+        };
+        assert!(handle_shell_command(&backend, &attach, &state, &sink, &mut shells).await);
+        assert!(matches!(rx.recv().await, Some(BackendEvent::ExecOutput(id, _)) if id == session));
+        assert!(matches!(
+            rx.recv().await,
+            Some(BackendEvent::CommandDone(CommandId(1), Ok(())))
+        ));
+        let input = CommandEnvelope {
+            id: CommandId(2),
+            cmd: Command::ExecInput(session, b"exit\r".to_vec()),
+        };
+        assert!(handle_shell_command(&backend, &input, &state, &sink, &mut shells).await);
+        assert!(matches!(rx.recv().await, Some(BackendEvent::ExecOutput(id, _)) if id == session));
+        assert!(
+            matches!(rx.recv().await, Some(BackendEvent::ExecClosed(id, Ok(()))) if id == session)
+        );
+        assert!(matches!(
+            rx.recv().await,
+            Some(BackendEvent::CommandDone(CommandId(2), Ok(())))
+        ));
     }
 
     #[test]

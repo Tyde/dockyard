@@ -51,6 +51,10 @@ pub enum Command {
     Restart(ResourceId),
     Remove(ResourceId),
     Exec(ResourceId, ExecOpts),
+    ExecInput(ExecSessionId, Vec<u8>),
+    /// Terminal size in columns, then rows.
+    ExecResize(ExecSessionId, u16, u16),
+    ExecClose(ExecSessionId),
     FollowLogs(ResourceId, LogOpts),
     UnfollowLogs(ResourceId),
     ComposeUp(ProjectRef, Vec<String>),
@@ -62,7 +66,7 @@ pub enum Command {
 }
 
 impl Command {
-    /// The resource the command acts on; `None` for ComposeUp/ComposeDown/Apply.
+    /// The resource the command acts on, if addressed directly.
     pub fn target(&self) -> Option<&ResourceId> {
         match self {
             Command::Start(id)
@@ -75,7 +79,12 @@ impl Command {
             | Command::Scale(id, _)
             | Command::RolloutRestart(id)
             | Command::RolloutUndo(id) => Some(id),
-            Command::ComposeUp(..) | Command::ComposeDown(_) | Command::Apply(_) => None,
+            Command::ExecInput(..)
+            | Command::ExecResize(..)
+            | Command::ExecClose(_)
+            | Command::ComposeUp(..)
+            | Command::ComposeDown(_)
+            | Command::Apply(_) => None,
         }
     }
 }

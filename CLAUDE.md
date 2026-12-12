@@ -11,7 +11,7 @@ workflow of a JetBrains IDE (New UI, dark theme). Working name: **Dockyard**.
 - `design/mockup.html`: the reference screen (open it in a browser). Match it.
 
 ## Current phase
-**Phase 2, Docker usability and confirmed container controls.** Keep Kubernetes on hold until the Docker workflow is usable. Local Compose files link to service status, the inspector and logs on either backend. The FakeBackend editor supports YAML and Dockerfile tabs, syntax highlighting, undo/redo and YAML breadcrumbs. The Compose example has service navigation, inline status and an undoable memory-limit fix. An optional external YAML language server provides validation and completion. Edits stay in memory. Live changes require confirmation for container Start, Stop and Restart or Compose Up and Down.
+**Phase 2, Docker usability and interactive container shells.** Keep Kubernetes on hold until the Docker workflow is usable. Local Compose files link to service status, the inspector and logs on either backend. The FakeBackend editor supports YAML and Dockerfile tabs, syntax highlighting, undo/redo and YAML breadcrumbs. The Compose example has service navigation, inline status and an undoable memory-limit fix. An optional external YAML language server provides validation and completion. Edits stay in memory. Live changes require confirmation for container Start, Stop and Restart or Compose Up and Down.
 Update this line when the phase changes.
 
 ## Ground rules
@@ -39,6 +39,9 @@ Update this line when the phase changes.
   `--host` overrides `DOCKER_HOST` and the Docker context. Compose uses the same destination.
 - Select a container in Services for Start, Stop and Restart. Confirm the container and host in the inspector.
   Use `--fake` to simulate these actions.
+- Select a running container and choose Exec shell to open an attached `/bin/sh` on that host.
+  Click the terminal to type. Type `exit` to end the shell. Closing a tab drops the attachment.
+  In `--fake`, type `help` for the simulated commands. No local processes are started by the simulation.
 - Dockyard retries the same resolved Docker endpoint after connection or event-stream failure.
   Delays double from 1 second to 30 seconds. A reconnect loads fresh inventory, stats and log tails.
 - `sh crates/docker/tests/ssh-replay.sh` tests the SSH transport with a local stand-in.

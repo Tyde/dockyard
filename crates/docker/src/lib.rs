@@ -1,5 +1,6 @@
 //! Docker Engine adapter. All I/O runs on the backend runtime.
 mod endpoint;
+mod exec;
 mod mapping;
 mod streams;
 
@@ -16,7 +17,7 @@ use bollard::{
 };
 use dockyard_core::{
     Backend, BackendError, BackendEvent, BackendId, Command, CommandEnvelope, ConnState, EventSink,
-    LogOpts, ResourceId, ResourceKind, ResourceSnapshot,
+    ExecSessionId, LogOpts, ResourceId, ResourceKind, ResourceSnapshot,
 };
 use futures_util::{StreamExt, TryStreamExt, stream};
 use tokio::{sync::mpsc, task::JoinHandle};
@@ -105,12 +106,19 @@ impl DockerBackend {
         ))
         .await
         .map_err(reason)?;
+        let (finished, mut exits) = mpsc::channel::<exec::Finished>(32);
         state.connected_at = Some(tokio::time::Instant::now());
         loop {
             tokio::select! {
+                Some((id, engine_id, result)) = exits.recv() => {
+                    if state.execs.get(&id).is_some_and(|s|s.engine_id==engine_id){
+                        state.execs.remove(&id);
+                        sink.send(BackendEvent::ExecClosed(id,result)).await.map_err(reason)?;
+                    }
+                }
                 envelope = commands.recv() => {
                     let Some(envelope) = envelope else { return Ok(()) };
-                    let result = state.command(&docker, sink, envelope.cmd).await;
+                    let result = state.command(&docker, sink, envelope.cmd, &finished).await;
                     sink.send(BackendEvent::CommandDone(envelope.id, result)).await.map_err(reason)?;
                 }
                 batch = events.next() => {
@@ -168,6 +176,19 @@ impl Backend for DockerBackend {
             {
                 delay = Duration::from_secs(1);
             }
+            for (id, session) in state.execs.drain() {
+                drop(session);
+                if sink
+                    .send(BackendEvent::ExecClosed(
+                        id,
+                        Err(BackendError::Disconnected),
+                    ))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
             state.logs.clear();
             state.stats.clear();
             if self.host().is_some_and(|host| host.starts_with("ssh://")) {
@@ -208,7 +229,11 @@ impl Backend for DockerBackend {
                     | Command::Stop(_)
                     | Command::Restart(_)
                     | Command::FollowLogs(..)
-                    | Command::UnfollowLogs(_) => BackendError::Disconnected,
+                    | Command::UnfollowLogs(_)
+                    | Command::Exec(_, _)
+                    | Command::ExecInput(_, _)
+                    | Command::ExecResize(_, _, _)
+                    | Command::ExecClose(_) => BackendError::Disconnected,
                     _ => unsupported(),
                 };
                 if sink
@@ -225,7 +250,7 @@ impl Backend for DockerBackend {
 
 fn unsupported() -> BackendError {
     BackendError::Unsupported(
-        "Docker backend supports container start, stop, restart and logs only".into(),
+        "Docker backend supports container start, stop, restart, exec and logs only".into(),
     )
 }
 
@@ -309,6 +334,7 @@ struct Session {
     inventory: HashMap<ResourceId, ResourceSnapshot>,
     stats: HashMap<ResourceId, Worker>,
     logs: HashMap<ResourceId, (LogOpts, Worker)>,
+    execs: HashMap<ExecSessionId, exec::ExecSession>,
 }
 
 enum ContainerAction {
@@ -323,6 +349,7 @@ impl Session {
         docker: &Docker,
         sink: &EventSink,
         cmd: Command,
+        finished: &mpsc::Sender<exec::Finished>,
     ) -> Result<(), BackendError> {
         match cmd {
             Command::Start(id) => {
@@ -336,6 +363,51 @@ impl Session {
             Command::Restart(id) => {
                 self.container_action(docker, id, ContainerAction::Restart)
                     .await?;
+            }
+            Command::Exec(id, opts) => {
+                if self.execs.contains_key(&opts.session) {
+                    return Err(BackendError::Failed(format!(
+                        "exec session {:?} is already active",
+                        opts.session
+                    )));
+                }
+                if id.kind != ResourceKind::Container || !self.inventory.contains_key(&id) {
+                    return Err(BackendError::NotFound(id));
+                }
+                if self.inventory[&id].detail["status"] != "running" {
+                    return Err(BackendError::Failed("Container is not running".into()));
+                }
+                let session = exec::start(docker, id, opts, sink.clone(), finished.clone()).await?;
+                self.execs.insert(session.id, session);
+            }
+            Command::ExecInput(session, bytes) => {
+                let exec = self.execs.get_mut(&session).ok_or_else(|| {
+                    BackendError::Failed(format!("exec session {session:?} is not active"))
+                })?;
+                exec.write(&bytes).await?;
+            }
+            Command::ExecResize(session, cols, rows) => {
+                let exec = self.execs.get(&session).ok_or_else(|| {
+                    BackendError::Failed(format!("exec session {session:?} is not active"))
+                })?;
+                docker
+                    .resize_exec(
+                        &exec.engine_id,
+                        bollard::exec::ResizeExecOptions {
+                            width: cols,
+                            height: rows,
+                        },
+                    )
+                    .await
+                    .map_err(|e| BackendError::Failed(reason(e)))?;
+            }
+            Command::ExecClose(session) => {
+                if let Some(exec) = self.execs.remove(&session) {
+                    drop(exec);
+                    sink.send(BackendEvent::ExecClosed(session, Ok(())))
+                        .await
+                        .map_err(|e| BackendError::Failed(reason(e)))?;
+                }
             }
             Command::FollowLogs(id, opts)
                 if id.kind == ResourceKind::Container && !opts.previous =>
@@ -479,6 +551,20 @@ impl Session {
             if changes.includes(id.kind) {
                 self.stats.remove(&id);
                 self.logs.remove(&id);
+                let sessions = self
+                    .execs
+                    .iter()
+                    .filter_map(|(session, exec)| (exec.container == id).then_some(*session))
+                    .collect::<Vec<_>>();
+                for session in sessions {
+                    self.execs.remove(&session);
+                    sink.send(BackendEvent::ExecClosed(
+                        session,
+                        Err(BackendError::NotFound(id.clone())),
+                    ))
+                    .await
+                    .map_err(reason)?;
+                }
                 sink.send(BackendEvent::Removed(id)).await.map_err(reason)?;
             } else {
                 self.inventory.insert(id, snap);

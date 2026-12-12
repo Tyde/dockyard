@@ -1,4 +1,4 @@
-use crate::{T, color, compose, editor, inspector, lifecycle, logs, tree};
+use crate::{T, color, compose, editor, inspector, lifecycle, logs, terminal, tree};
 use dockyard_core::{BackendId, ConnState, Health, ResourceId, ResourceKind, Store, StoreChange};
 use iced::widget::{Space, button, canvas, column, container, row, text, tooltip};
 use iced::{Center, Element, Fill, Font, Point, Size, Task};
@@ -157,6 +157,7 @@ struct Shell {
     editor: Option<editor::Editor>,
     fake: bool,
     controls: Option<compose::Controls>,
+    terminals: Option<terminal::Tabs>,
     lifecycle: Option<lifecycle::Controls>,
     endpoint: Option<String>,
     focus_project: Option<String>,
@@ -174,6 +175,7 @@ enum Message {
     Editor(editor::Message),
     Compose(compose::Message),
     Lifecycle(lifecycle::Message),
+    Terminal(terminal::Message),
     Tree(tree::Message),
     Logs(logs::Message),
     Tool(Tool),
@@ -205,7 +207,9 @@ impl Shell {
                         resources = true;
                         break;
                     }
-                    Some(StoreChange::Stats(_) | StoreChange::CommandDone(_)) => {}
+                    Some(
+                        StoreChange::Stats(_) | StoreChange::Exec(_) | StoreChange::CommandDone(_),
+                    ) => {}
                     Some(StoreChange::Logs(_)) => logs = true,
                     _ => {
                         resources = true;
@@ -253,6 +257,7 @@ impl Shell {
                     .as_ref()
                     .map(|a| a.endpoint.clone())
                     .or_else(|| actions.as_ref().map(|a| a.endpoint.clone())),
+                terminals: docker.clone().map(terminal::Tabs::new),
                 lifecycle: docker.map(lifecycle::Controls::new),
                 controls: actions.map(|a| compose::Controls::new(a.project, a.commands, fake)),
                 focus_project: None,
@@ -292,6 +297,20 @@ impl Shell {
 
     fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
+            Message::Terminal(terminal::Message::Logs(msg)) => self.logs.update(msg),
+            Message::Terminal(msg) => {
+                let enabled = self.lifecycle_enabled()
+                    && !self
+                        .lifecycle
+                        .as_ref()
+                        .is_some_and(lifecycle::Controls::busy);
+                if let Some(tabs) = &mut self.terminals {
+                    if matches!(msg, terminal::Message::Open(..)) {
+                        self.show_logs = true;
+                    }
+                    tabs.update(msg, &self.store, self.selected.as_ref(), enabled);
+                }
+            }
             Message::Lifecycle(msg) => {
                 let enabled = self.lifecycle_enabled();
                 if let Some(controls) = &mut self.lifecycle {
@@ -306,6 +325,9 @@ impl Shell {
                 }
             }
             Message::Refresh { resources, logs } => {
+                if let Some(tabs) = &mut self.terminals {
+                    tabs.refresh(&self.store);
+                }
                 if let Some(controls) = &mut self.controls
                     && let Some(name) = controls.refresh(&self.store)
                 {
@@ -374,12 +396,37 @@ impl Shell {
             }
             Message::Logs(msg) => self.logs.update(msg),
             Message::All => {
+                if let Some(tabs) = &mut self.terminals {
+                    tabs.show_logs();
+                }
                 self.focus_project = None;
                 self.logs.select(&self.store, None);
                 self.show_logs = true;
             }
             Message::Tool(Tool::Services) => self.show_tree = !self.show_tree,
-            Message::Tool(Tool::Logs) => self.show_logs = !self.show_logs,
+            Message::Tool(Tool::Logs) => {
+                self.show_logs = !self.show_logs
+                    || self
+                        .terminals
+                        .as_ref()
+                        .is_some_and(terminal::Tabs::showing_shell);
+                if let Some(tabs) = &mut self.terminals {
+                    tabs.show_logs();
+                }
+            }
+            Message::Tool(Tool::Terminal) => {
+                if let Some(tabs) = &mut self.terminals {
+                    self.show_logs = !self.show_logs || !tabs.showing_shell();
+                    if !tabs.showing_shell() {
+                        tabs.update(
+                            terminal::Message::Select(tabs.last()),
+                            &self.store,
+                            None,
+                            false,
+                        );
+                    }
+                }
+            }
             Message::Tool(Tool::Folder(kind)) => {
                 self.show_tree = true;
                 self.tree.focus_kind(kind);
@@ -460,13 +507,21 @@ impl Shell {
         .spacing(U * 3.)
         .padding([0., U * 3.])
         .height(T.sizes.toolbar);
+        let showing_shell = self
+            .terminals
+            .as_ref()
+            .is_some_and(terminal::Tabs::showing_shell);
         let strip = column![
             tool(Tool::Services, "Services", self.show_tree),
             tool(Tool::Folder(ResourceKind::Image), "Images", false),
             tool(Tool::Folder(ResourceKind::Volume), "Volumes", false),
             tool(Tool::Folder(ResourceKind::Network), "Networks", false),
             Space::new().height(Fill),
-            tool(Tool::Logs, "Logs", self.show_logs)
+            self.terminals
+                .as_ref()
+                .and_then(terminal::Tabs::last)
+                .map(|_| tool(Tool::Terminal, "Terminal", self.show_logs && showing_shell)),
+            tool(Tool::Logs, "Logs", self.show_logs && !showing_shell)
         ]
         .spacing(U)
         .padding(U)
@@ -510,16 +565,34 @@ impl Shell {
                 self.selected.as_ref(),
                 |snapshot| {
                     self.lifecycle.as_ref().map(|controls| {
-                        controls
-                            .view(&self.store, snapshot, self.lifecycle_enabled())
-                            .map(Message::Lifecycle)
+                        let launch = self.terminals.as_ref().map(|tabs| {
+                            tabs.launch(
+                                &self.store,
+                                snapshot,
+                                self.lifecycle_enabled() && !controls.busy(),
+                            )
+                            .map(Message::Terminal)
+                        });
+                        column![
+                            launch,
+                            controls
+                                .view(&self.store, snapshot, self.lifecycle_enabled())
+                                .map(Message::Lifecycle)
+                        ]
+                        .spacing(U * 2.)
+                        .into()
                     })
                 },
             )),
         };
         let mut workspace = column![upper].spacing(U / 4.).width(Fill);
         if self.show_logs {
-            workspace = workspace.push(self.logs.view().map(Message::Logs));
+            workspace = workspace.push(match &self.terminals {
+                Some(tabs) => tabs
+                    .view(self.logs.view().map(terminal::Message::Logs))
+                    .map(Message::Terminal),
+                None => self.logs.view().map(Message::Logs),
+            });
         }
         let status = row![
             container(Space::new())
@@ -586,10 +659,11 @@ fn panel(_: &iced::Theme) -> container::Style {
 enum Tool {
     Services,
     Folder(ResourceKind),
+    Terminal,
     Logs,
 }
 
-fn tool_style(active: bool) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+pub(crate) fn tool_style(active: bool) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
     move |_, status| button::Style {
         text_color: color(T.text.primary),
         background: Some(
@@ -649,6 +723,11 @@ impl canvas::Program<Message> for Tool {
                         b.rectangle(p(2., y), Size::new(bounds.width * 0.75, bounds.height / 4.));
                         line(b, 4., y + 2., 5., y + 2.);
                     }
+                }
+                Tool::Terminal => {
+                    line(b, 2., 4., 6., 8.);
+                    b.line_to(p(2., 12.));
+                    line(b, 8., 12., 14., 12.);
                 }
                 Tool::Logs => {
                     for (i, x) in [14., 14., 11., 8.].into_iter().enumerate() {
