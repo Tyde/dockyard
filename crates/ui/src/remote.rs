@@ -49,6 +49,18 @@ impl Preview {
     pub fn visible(&self) -> bool {
         self.current.is_some()
     }
+    pub fn can_reload(&self) -> bool {
+        self.current.as_ref().is_some_and(|p| !p.pending)
+    }
+
+    pub fn reload(&mut self, store: &Store) {
+        if self.can_reload()
+            && let Some(id) = self.current.as_ref().map(|p| p.id.clone())
+        {
+            self.select(store, &id);
+        }
+    }
+
     pub fn clear(&mut self, store: &Store) {
         if let Some(old) = self.current.take() {
             store.take_compose(old.request);
@@ -175,7 +187,7 @@ impl Preview {
                         .size(T.fonts.log_size)
                         .color(color(T.text.error)),
                 )
-                .push(text("Select the project again to retry.").size(T.fonts.log_size));
+                .push(text("Choose Reload YAML to retry.").size(T.fonts.log_size));
         }
         panel = panel.push(
             container(scrollable(header))
@@ -250,6 +262,15 @@ mod tests {
         assert!(current.editor.is_some());
         assert_eq!(current.errors, ["/app/other.yml · Missing"]);
         assert!(preview.view().is_some());
+        assert!(preview.can_reload());
+        preview.reload(&store);
+        assert_eq!(
+            rx.try_recv().unwrap().cmd,
+            Command::ReadCompose(project.clone())
+        );
+        assert!(!preview.can_reload());
+        preview.reload(&store);
+        assert!(rx.try_recv().is_err());
         store.apply(BackendEvent::Removed(project));
         preview.refresh(&store, true);
         assert!(!preview.visible());

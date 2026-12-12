@@ -11,7 +11,7 @@ use iced::{
     Center, Element, Fill, Font, Length,
     advanced::text::{Highlighter, highlighter::Format},
     keyboard::{Key, key::Named},
-    widget::{Space, button, column, container, row, text, text_editor},
+    widget::{Space, button, column, container, row, text, text_editor, tooltip},
 };
 use iced::{Size, Task};
 use std::cell::Cell;
@@ -433,34 +433,64 @@ impl Editor {
         let mut tabs = row![].height(T.sizes.panel_header).align_y(Center);
         for (index, tab) in self.tabs.iter().enumerate() {
             let active = index == self.active;
+            let basename = tab.name.rsplit('/').next().unwrap_or(&tab.name);
+            let duplicate =
+                self.tabs.iter().enumerate().any(|(i, other)| {
+                    i != index && other.name.rsplit('/').next() == Some(basename)
+                });
             let title = format!(
                 "{}{}",
-                tab.name,
+                if duplicate { &tab.name } else { basename },
                 if tab.history.is_dirty() { "  •" } else { "" }
             );
-            tabs = tabs.push(
-                button(text(title).size(T.fonts.ui_size))
-                    .padding([U * 2., U * 3.])
-                    .style(move |_, status| button::Style {
-                        background: Some(
-                            color(if active {
-                                T.bg.editor
-                            } else if status == button::Status::Hovered {
-                                T.bg.hover
-                            } else {
-                                T.bg.panel
-                            })
-                            .into(),
-                        ),
-                        text_color: color(if active {
-                            T.text.primary
+            let label = column![
+                container(text(title).size(T.fonts.ui_size))
+                    .padding([0., U * 3.])
+                    .center_y(T.sizes.panel_header - U / 2.),
+                container(Space::new())
+                    .width(Fill)
+                    .height(U / 2.)
+                    .style(
+                        move |_| container::Style::default().background(color(if active {
+                            T.border.accent
                         } else {
-                            T.text.secondary
-                        }),
-                        ..Default::default()
-                    })
-                    .on_press(Message::Select(index)),
-            );
+                            T.bg.panel
+                        }))
+                    )
+            ]
+            .width(Length::Shrink);
+            let select = button(label)
+                .padding(0)
+                .style(move |_, status| button::Style {
+                    background: Some(
+                        color(if active {
+                            T.bg.editor
+                        } else if status == button::Status::Hovered {
+                            T.bg.hover
+                        } else {
+                            T.bg.panel
+                        })
+                        .into(),
+                    ),
+                    text_color: color(if active {
+                        T.text.primary
+                    } else {
+                        T.text.secondary
+                    }),
+                    ..Default::default()
+                })
+                .on_press(Message::Select(index));
+            tabs = if basename != tab.name && !duplicate {
+                tabs.push(tooltip(
+                    select,
+                    container(text(&tab.name).size(T.fonts.log_size))
+                        .padding(U * 2.)
+                        .style(|_| container::Style::default().background(color(T.bg.hover))),
+                    tooltip::Position::Bottom,
+                ))
+            } else {
+                tabs.push(select)
+            };
         }
         let tab = &self.tabs[self.active];
         let diagnostics = &tab.decorations.diagnostics;

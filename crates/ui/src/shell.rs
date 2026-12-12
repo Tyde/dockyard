@@ -142,6 +142,7 @@ fn open(
         Shell::update,
         Shell::view,
     )
+    .subscription(|_| iced::window::resize_events().map(|(_, size)| Message::Resize(size)))
     .title("Dockyard")
     .theme(|_: &Shell| iced::Theme::Dark)
     .style(|_, _| iced::theme::Style {
@@ -180,7 +181,9 @@ struct Shell {
     tree: tree::Tree,
     logs: logs::Logs,
     selected: Option<ResourceId>,
-    counts: String,
+    counts: [Vec<ResourceId>; 5],
+    width: f32,
+    prefer_inspector: bool,
     show_tree: bool,
     show_logs: bool,
 }
@@ -197,6 +200,11 @@ enum Message {
     Logs(logs::Message),
     Tool(Tool),
     All,
+    Resize(Size),
+    SwitchPane,
+    Reload,
+    Navigate(ResourceId),
+    NextStatus(usize),
 }
 
 impl Shell {
@@ -288,7 +296,9 @@ impl Shell {
                 tree: Default::default(),
                 logs: Default::default(),
                 selected: None,
-                counts: String::new(),
+                counts: Default::default(),
+                width: T.sizes.window_width,
+                prefer_inspector: false,
                 show_tree: true,
                 show_logs: true,
             },
@@ -319,8 +329,59 @@ impl Shell {
             && self.editor.as_ref().is_some_and(|editor| !editor.dirty())
     }
 
+    fn compact(&self) -> bool {
+        let sidebar = if self.show_tree {
+            T.sizes.tree_width
+        } else {
+            0.
+        };
+        self.width - sidebar - T.sizes.strip_icon_width - U * 2. < T.sizes.tree_width * 2.6
+            && (self.editor.is_some() || self.remote.as_ref().is_some_and(remote::Preview::visible))
+    }
+
+    fn select(&mut self, id: ResourceId, reveal: bool) {
+        if self.store.get(&id).is_none() {
+            return;
+        }
+        if reveal {
+            self.tree.reveal(&id);
+        }
+        if let Some(remote) = &mut self.remote {
+            remote.select(&self.store, &id);
+        }
+        self.logs.select(&self.store, Some(&id));
+        self.selected = Some(id);
+        self.focus_project = None;
+    }
+
     fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
+            Message::Resize(size) => self.width = size.width,
+            Message::SwitchPane => self.prefer_inspector = !self.prefer_inspector,
+            Message::Reload => {
+                if let Some(remote) = &mut self.remote {
+                    remote.reload(&self.store);
+                    self.prefer_inspector = false;
+                }
+            }
+            Message::Navigate(id) => self.select(id, true),
+            Message::NextStatus(group) => {
+                let ids = &self.counts[group];
+                if !ids.is_empty() {
+                    let index = ids
+                        .iter()
+                        .position(|id| Some(id) == self.selected.as_ref())
+                        .map_or(0, |i| (i + 1) % ids.len());
+                    self.select(ids[index].clone(), true);
+                    self.prefer_inspector = true;
+                    self.show_tree = true;
+                    self.show_logs = true;
+                    if let Some(tabs) = &mut self.terminals {
+                        tabs.show_logs();
+                    }
+                }
+            }
+
             Message::Terminal(terminal::Message::Logs(msg)) => self.logs.update(msg),
             Message::Terminal(msg) => {
                 let enabled = self.lifecycle_enabled()
@@ -360,6 +421,9 @@ impl Shell {
                 {
                     self.focus_project = Some(name);
                 }
+                if resources {
+                    self.tree.refresh(&self.store, &self.backend);
+                }
                 if let Some(name) = &self.focus_project
                     && let Some(id) = self
                         .store
@@ -367,10 +431,11 @@ impl Shell {
                         .into_iter()
                         .find(|id| self.store.get(id).is_some_and(|s| s.name == *name))
                 {
-                    self.logs.select(&self.store, Some(&id));
-                    self.selected = Some(id);
+                    self.select(id, true);
                     self.show_logs = true;
-                    self.focus_project = None;
+                    if let Some(tabs) = &mut self.terminals {
+                        tabs.show_logs();
+                    }
                 }
                 if let Some(editor) = &mut self.editor
                     && resources
@@ -378,7 +443,6 @@ impl Shell {
                     editor.refresh(&self.store, &self.backend);
                 }
                 if resources {
-                    self.tree.refresh(&self.store, &self.backend);
                     self.counts = counts(&self.store, &self.backend);
                     if self
                         .selected
@@ -414,6 +478,7 @@ impl Shell {
             }
             Message::Editor(editor::Message::Inspect(id)) => {
                 if self.store.get(&id).is_some() {
+                    self.tree.reveal(&id);
                     self.logs.select(&self.store, Some(&id));
                     self.selected = Some(id);
                     self.focus_project = None;
@@ -428,12 +493,11 @@ impl Shell {
             }
             Message::Tree(msg) => {
                 if let Some(id) = self.tree.update(msg) {
-                    if let Some(remote) = &mut self.remote {
-                        remote.select(&self.store, &id);
-                    }
-                    self.logs.select(&self.store, Some(&id));
-                    self.selected = Some(id);
-                    self.focus_project = None;
+                    self.prefer_inspector = !matches!(
+                        id.kind,
+                        ResourceKind::ComposeProject | ResourceKind::ComposeService
+                    );
+                    self.select(id, false);
                 }
             }
             Message::Logs(msg) => self.logs.update(msg),
@@ -513,6 +577,9 @@ impl Shell {
         } else {
             Space::new().into()
         };
+        let compact = self.compact();
+        let show_inspector = !compact || self.prefer_inspector;
+        let show_editor = !compact || !self.prefer_inspector;
         let toolbar = row![
             logo,
             text("Dockyard").size(T.fonts.ui_size).font(Font {
@@ -533,8 +600,6 @@ impl Shell {
                     "Demo · edits in memory only"
                 } else if self.editor.is_some() {
                     "Edits in memory only"
-                } else if self.remote.as_ref().is_some_and(remote::Preview::visible) {
-                    "Select project to reload YAML"
                 } else if self.lifecycle.is_some() {
                     ""
                 } else {
@@ -543,6 +608,22 @@ impl Shell {
             )
             .size(T.fonts.log_size)
             .color(color(T.text.secondary)),
+            self.remote
+                .as_ref()
+                .filter(|remote| remote.visible())
+                .map(|remote| button(text("Reload YAML").size(T.fonts.ui_size))
+                    .on_press_maybe(remote.can_reload().then_some(Message::Reload))
+                    .style(tool_style(false))),
+            compact.then(|| button(
+                text(if show_inspector {
+                    "Show editor"
+                } else {
+                    "Show inspector"
+                })
+                .size(T.fonts.ui_size)
+            )
+            .style(tool_style(true))
+            .on_press(Message::SwitchPane)),
             button(text("All logs").size(T.fonts.ui_size))
                 .on_press(Message::All)
                 .style(tool_style(false))
@@ -574,10 +655,12 @@ impl Shell {
         if self.show_tree {
             upper = upper.push(self.tree.view(self.selected.as_ref()).map(Message::Tree));
         }
-        if let Some(editor) = &self.editor {
+        if show_editor && let Some(editor) = &self.editor {
             upper = upper.push(editor.view().map(Message::Editor));
         }
-        if let Some((request, preview)) = self.remote.as_ref().and_then(remote::Preview::view) {
+        if show_editor
+            && let Some((request, preview)) = self.remote.as_ref().and_then(remote::Preview::view)
+        {
             upper = upper.push(preview.map(move |msg| Message::Remote(request, msg)));
         }
         upper = match &state {
@@ -607,9 +690,15 @@ impl Shell {
                     .center(Fill),
                 )
             }
+            _ if !show_inspector => upper,
             _ => upper.push(inspector::view(
                 &self.store,
                 self.selected.as_ref(),
+                (!show_editor
+                    || (self.editor.is_none()
+                        && !self.remote.as_ref().is_some_and(remote::Preview::visible)))
+                    && self.width > T.sizes.tree_width * 3.,
+                Message::Navigate,
                 |snapshot| {
                     self.lifecycle.as_ref().map(|controls| {
                         let launch = self.terminals.as_ref().map(|tabs| {
@@ -650,13 +739,7 @@ impl Shell {
                     .border(iced::border::rounded(U))),
             text(connection).size(T.fonts.log_size),
             Space::new().width(Fill),
-            text(if matches!(state, Some(ConnState::Connected { .. })) {
-                self.counts.as_str()
-            } else {
-                ""
-            })
-            .size(T.fonts.log_size)
-            .color(color(T.text.secondary))
+            matches!(state, Some(ConnState::Connected { .. })).then(|| self.status_links())
         ]
         .align_y(Center)
         .spacing(U * 2.)
@@ -673,10 +756,52 @@ impl Shell {
         .spacing(U / 4.)
         .into()
     }
+    fn status_links(&self) -> Element<'_, Message> {
+        let mut links = row![].align_y(Center).spacing(U);
+        for (index, (ids, name)) in self
+            .counts
+            .iter()
+            .zip(["running", "exited", "restarting", "starting", "other"])
+            .enumerate()
+        {
+            if ids.is_empty() && index != 0 {
+                continue;
+            }
+            let dot = match index {
+                0 => T.status.ok,
+                1 => T.status.error,
+                2 | 3 => T.status.warn,
+                _ => T.text.muted,
+            };
+            let link = button(
+                row![
+                    text("●").size(T.fonts.log_size).color(color(dot)),
+                    text(format!("{} {name}", ids.len())).size(T.fonts.log_size)
+                ]
+                .align_y(Center)
+                .spacing(U),
+            )
+            .padding([U / 2., U * 1.5])
+            .style(tool_style(false))
+            .on_press_maybe((!ids.is_empty()).then_some(Message::NextStatus(index)));
+            links = if ids.is_empty() {
+                links.push(link)
+            } else {
+                links.push(tooltip(
+                    link,
+                    container(text(format!("Show next {name} container")).size(T.fonts.log_size))
+                        .padding(U * 2.)
+                        .style(panel),
+                    tooltip::Position::Top,
+                ))
+            };
+        }
+        links.into()
+    }
 }
 
-fn counts(store: &Store, backend: &BackendId) -> String {
-    let mut totals = [0; 5];
+fn counts(store: &Store, backend: &BackendId) -> [Vec<ResourceId>; 5] {
+    let mut totals: [Vec<ResourceId>; 5] = Default::default();
     for id in store.by_kind(backend, ResourceKind::Container) {
         if let Some(s) = store.get(&id) {
             totals[match s.health {
@@ -686,16 +811,11 @@ fn counts(store: &Store, backend: &BackendId) -> String {
                 Health::Restarting => 2,
                 Health::Starting => 3,
                 _ => 4,
-            }] += 1;
+            }]
+            .push(id);
         }
     }
     totals
-        .into_iter()
-        .zip(["running", "exited", "restarting", "starting", "other"])
-        .filter(|(n, name)| *n > 0 || *name == "running")
-        .map(|(n, name)| format!("{n} {name}"))
-        .collect::<Vec<_>>()
-        .join(" · ")
 }
 
 fn panel(_: &iced::Theme) -> container::Style {
@@ -906,7 +1026,22 @@ mod tests {
             logs: true,
         };
         let _ = shell.update(refresh.clone());
-        assert_eq!(shell.counts, "3 running · 1 exited · 1 restarting");
+        assert_eq!(shell.counts.each_ref().map(Vec::len), [3, 1, 1, 0, 0]);
+        shell.show_tree = false;
+        shell.show_logs = false;
+        let _ = shell.update(Message::Resize(Size::new(
+            T.sizes.tree_width * 2.5,
+            T.sizes.window_height,
+        )));
+        let _ = shell.update(Message::NextStatus(1));
+        assert!(shell.show_tree && shell.show_logs && shell.compact() && shell.prefer_inspector);
+        assert_eq!(shell.selected.as_ref(), shell.counts[1].first());
+        let _ = shell.update(Message::SwitchPane);
+        assert!(!shell.prefer_inspector);
+        for i in [0, 1, 2, 0] {
+            let _ = shell.update(Message::NextStatus(0));
+            assert_eq!(shell.selected.as_ref(), shell.counts[0].get(i));
+        }
         let selected = shell.selected.clone().unwrap();
         store.apply(BackendEvent::Removed(selected.clone()));
         let _ = shell.update(refresh);

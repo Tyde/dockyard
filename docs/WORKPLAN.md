@@ -58,6 +58,8 @@ kinds only; exec terminals. Nobody edits another workstream's crate, only the co
 - [x] Discover Compose files on SSH hosts and show read-only YAML tabs, linked services and
       individual file errors. Verified all three running Rocky stacks through Dockhand’s
       Docker archive endpoint. Explicit local Compose files keep their own workspace.
+- [x] Docker usability pass with Services filtering, clickable status counts and inspector
+      navigation, compact editor and inspector switching, remote YAML reload and log controls.
 
 ## Phase 3: features that cross workstreams
 Inline status, diagnostics with quick fixes, live-vs-file diff, jump to definition. Each is a

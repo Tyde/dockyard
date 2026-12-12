@@ -7,7 +7,7 @@ use dockyard_core::{BackendId, LogLevel, LogLine, ResourceId, ResourceKind, Stor
 use iced::advanced::text::{Alignment, LineHeight, Shaping, Text, Wrapping};
 use iced::advanced::widget::Tree;
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, renderer};
-use iced::widget::{button, column, container, row, scrollable, text, text_input};
+use iced::widget::{button, column, container, row, scrollable, text, text_input, tooltip};
 use iced::{Element, Event, Font, Length, Pixels, Point, Rectangle, Size, alignment};
 
 use crate::{T, color};
@@ -16,6 +16,7 @@ use crate::{T, color};
 pub(crate) enum Message {
     Filter(String),
     Toggle(ResourceId),
+    AllSources,
     Follow,
     Scroll(f32),
 }
@@ -237,6 +238,10 @@ impl Logs {
                 }
                 self.refilter();
             }
+            Message::AllSources => {
+                self.disabled.clear();
+                self.refilter();
+            }
             Message::Follow => {
                 self.follow = !self.follow;
                 if self.follow {
@@ -258,27 +263,38 @@ impl Logs {
             .align_y(alignment::Vertical::Center);
         for (id, name) in &self.services {
             let enabled = !self.disabled.contains(id);
-            chips = chips.push(
-                button(text(name).size(T.fonts.log_size))
-                    .padding([T.sizes.unit, T.sizes.unit * 2.0])
-                    .style(move |_, _| button::Style {
-                        background: Some(
-                            color(if enabled { T.bg.selection } else { T.bg.panel }).into(),
-                        ),
-                        text_color: color(if enabled {
-                            T.text.primary
-                        } else {
-                            T.text.secondary
-                        }),
-                        border: iced::Border {
-                            color: color(T.border.button),
-                            width: T.sizes.unit / 4.,
-                            radius: T.sizes.unit.into(),
-                        },
-                        ..button::Style::default()
-                    })
-                    .on_press(Message::Toggle(id.clone())),
-            );
+            let label = source_label(name);
+            let shortened = &label != name;
+            let chip = button(text(label).size(T.fonts.log_size))
+                .padding([T.sizes.unit, T.sizes.unit * 2.0])
+                .style(move |_, _| button::Style {
+                    background: Some(
+                        color(if enabled { T.bg.selection } else { T.bg.panel }).into(),
+                    ),
+                    text_color: color(if enabled {
+                        T.text.primary
+                    } else {
+                        T.text.secondary
+                    }),
+                    border: iced::Border {
+                        color: color(T.border.button),
+                        width: T.sizes.unit / 4.,
+                        radius: T.sizes.unit.into(),
+                    },
+                    ..button::Style::default()
+                })
+                .on_press(Message::Toggle(id.clone()));
+            chips = if shortened {
+                chips.push(tooltip(
+                    chip,
+                    container(text(name).size(T.fonts.log_size))
+                        .padding(T.sizes.unit * 2.)
+                        .style(|_| container::Style::default().background(color(T.bg.hover))),
+                    tooltip::Position::Top,
+                ))
+            } else {
+                chips.push(chip)
+            };
         }
         let mut bar = row![
             column![
@@ -302,55 +318,100 @@ impl Logs {
             text_input("Filter logs", &self.query)
                 .on_input(Message::Filter)
                 .padding(T.sizes.unit)
-                .style(|_, status| text_input::Style {
-                    background: color(T.bg.editor).into(),
-                    border: iced::Border {
-                        color: color(if matches!(status, text_input::Status::Focused { .. }) {
-                            T.border.accent
-                        } else {
-                            T.border.button
-                        }),
-                        width: T.sizes.unit / 4.,
-                        radius: T.sizes.unit.into(),
-                    },
-                    value: color(T.text.primary),
-                    placeholder: color(T.text.muted),
-                    icon: color(T.text.secondary),
-                    selection: color(T.bg.selection),
-                })
+                .style(crate::filter_style)
                 .size(T.fonts.log_size)
-                .width(T.sizes.unit * 38.0),
+                .width(T.sizes.unit * 34.0),
         );
+        if !self.query.is_empty() {
+            bar = bar.push(crate::clear_filter(Message::Filter(String::new())));
+        }
+        if !self.services.is_empty() && !self.disabled.is_empty() {
+            bar = bar.push(
+                button(text("All sources").size(T.fonts.log_size))
+                    .padding([T.sizes.unit, T.sizes.unit * 1.5])
+                    .style(|_, _| button::Style {
+                        background: Some(color(T.bg.hover).into()),
+                        text_color: color(T.text.primary),
+                        border: iced::border::rounded(T.sizes.unit),
+                        ..Default::default()
+                    })
+                    .on_press(Message::AllSources),
+            );
+        }
+        let following = self.follow;
         bar = bar.push(
-            button(text(if self.follow { "Following" } else { "Follow" }).size(T.fonts.log_size))
-                .padding([T.sizes.unit, T.sizes.unit * 2.])
-                .style(|_, _| button::Style {
-                    background: Some(
-                        color(if self.follow {
-                            T.bg.accent_button
-                        } else {
-                            T.bg.hover
-                        })
-                        .into(),
-                    ),
-                    text_color: color(T.text.on_accent),
-                    border: iced::border::rounded(T.sizes.unit),
-                    ..Default::default()
+            button(
+                text(if self.follow {
+                    "Pause follow"
+                } else {
+                    "Resume follow"
                 })
-                .on_press(Message::Follow),
+                .size(T.fonts.log_size),
+            )
+            .padding([T.sizes.unit, T.sizes.unit * 2.])
+            .style(move |_, _| button::Style {
+                background: Some(
+                    color(if following {
+                        T.bg.accent_button
+                    } else {
+                        T.bg.hover
+                    })
+                    .into(),
+                ),
+                text_color: color(if following {
+                    T.text.on_accent
+                } else {
+                    T.text.primary
+                }),
+                border: iced::border::rounded(T.sizes.unit),
+                ..Default::default()
+            })
+            .on_press(Message::Follow),
         );
-        let panel = column![
-            container(bar)
-                .padding([0., T.sizes.unit * 2.])
-                .height(T.sizes.panel_header),
+        let rows: Element<'_, Message> = if self.hits.is_empty() {
+            let message = if self.services.is_empty() {
+                if self.selected.is_some() {
+                    "No logs are available for this selection yet."
+                } else {
+                    "No log sources are available yet."
+                }
+            } else if self.entries.is_empty() {
+                "No log lines are available yet."
+            } else if self
+                .services
+                .iter()
+                .all(|(id, _)| self.disabled.contains(id))
+            {
+                "All log sources are hidden. Choose All sources to restore them."
+            } else if !self.query.is_empty() {
+                "No matching lines. Try a different filter or clear the search."
+            } else {
+                "No log lines are available yet."
+            };
+            container(
+                text(message)
+                    .size(T.fonts.log_size)
+                    .color(color(T.text.muted)),
+            )
+            .padding(T.sizes.unit * 3.)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+        } else {
             Element::new(LogRows {
                 entries: &self.entries,
                 hits: &self.hits,
                 services: &self.services,
                 offset: self.offset,
                 follow: self.follow,
-                viewport: self.viewport.clone()
+                viewport: self.viewport.clone(),
             })
+        };
+        let panel = column![
+            container(bar)
+                .padding([0., T.sizes.unit * 2.])
+                .height(T.sizes.panel_header),
+            rows
         ]
         .height(T.sizes.logs_height);
         container(panel)
@@ -360,6 +421,18 @@ impl Logs {
                 ..container::Style::default()
             })
             .into()
+    }
+}
+
+const MAX_CHARS: usize = 22;
+
+fn source_label(name: &str) -> String {
+    let mut chars = name.chars();
+    let prefix: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
     }
 }
 
@@ -433,6 +506,16 @@ impl Widget<Message, iced::Theme, iced::Renderer> for LogRows<'_> {
             ..Font::default()
         };
         let cw = T.fonts.log_size * 0.6;
+        let source_width = self
+            .services
+            .iter()
+            .map(|(_, name)| name.chars().count())
+            .max()
+            .unwrap_or_default()
+            .clamp(8, MAX_CHARS + 1) as f32
+            * cw;
+        let level_x = b.x + T.sizes.unit * 3. + 16. * cw + source_width;
+        let message_x = level_x + 7. * cw;
         renderer.with_layer(b, |r| {
             r.fill_quad(
                 renderer::Quad {
@@ -482,12 +565,17 @@ impl Widget<Message, iced::Theme, iced::Renderer> for LogRows<'_> {
                             T.text.line_number
                         },
                     ),
-                    (name.to_owned(), x + 14.0 * cw, 8.0 * cw, T.log_color(svc)),
-                    (level, x + 24.0 * cw, 5.0 * cw, level_color),
+                    (
+                        source_label(name),
+                        x + 14.0 * cw,
+                        source_width,
+                        T.log_color(svc),
+                    ),
+                    (level, level_x, 5.0 * cw, level_color),
                     (
                         entry.line.text.clone(),
-                        x + 31.0 * cw,
-                        (b.width - 31.0 * cw).max(0.0),
+                        message_x,
+                        (b.x + b.width - message_x).max(0.0),
                         T.text.primary,
                     ),
                 ] {
@@ -521,6 +609,44 @@ mod tests {
     use dockyard_core::{
         BackendEvent, Health, LogStream, ResourceKind, ResourceSnapshot, StoreConfig,
     };
+
+    #[test]
+    fn source_labels_are_short_and_preserve_short_names() {
+        assert_eq!(source_label("api"), "api");
+        assert_eq!(
+            source_label("service-with-a-very-long-docker-name"),
+            "service-with-a-very-lo…"
+        );
+    }
+
+    #[test]
+    fn all_sources_and_follow_controls_restore_expected_state() {
+        let mut logs = Logs::default();
+        let a = ResourceId::new(
+            &BackendId("docker:test".into()),
+            ResourceKind::ComposeService,
+            "a",
+        );
+        let b = ResourceId::new(
+            &BackendId("docker:test".into()),
+            ResourceKind::ComposeService,
+            "b",
+        );
+        logs.services = vec![(a.clone(), "api".into()), (b.clone(), "worker".into())];
+        logs.disabled.extend([a, b]);
+        logs.update(Message::AllSources);
+        assert!(logs.disabled.is_empty());
+
+        assert!(logs.follow);
+        logs.update(Message::Follow);
+        assert!(!logs.follow);
+        logs.update(Message::Follow);
+        assert!(logs.follow);
+
+        logs.query = "needle".into();
+        logs.update(Message::Filter(String::new()));
+        assert!(logs.query.is_empty());
+    }
 
     #[test]
     fn selection_filters_merge_and_controls() {

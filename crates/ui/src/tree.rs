@@ -19,6 +19,8 @@ pub(crate) enum Message {
     Toggle(usize),
     Select(usize),
     Scroll(f32),
+    Filter(String),
+    ClearFilter,
 }
 #[derive(Clone)]
 struct Row {
@@ -34,8 +36,10 @@ pub(crate) struct Tree {
     root: Option<Row>,
     rows: Vec<Row>,
     collapsed: HashSet<Key>,
+    filter_collapsed: HashSet<Key>,
     offset: f32,
     viewport: Rc<Cell<f32>>,
+    query: String,
 }
 impl Default for Tree {
     fn default() -> Self {
@@ -43,8 +47,10 @@ impl Default for Tree {
             root: None,
             rows: Vec::new(),
             collapsed: HashSet::new(),
+            filter_collapsed: HashSet::new(),
             offset: 0.0,
             viewport: Rc::new(Cell::new(T.sizes.tree_row * 10.0)),
+            query: String::new(),
         }
     }
 }
@@ -110,9 +116,29 @@ impl Tree {
                 }
             }
         }
+        fn filtered(row: &Row, query: &str) -> Option<Row> {
+            let matches = row.label.to_lowercase().contains(query)
+                || row.status.to_lowercase().contains(query);
+            if matches {
+                return Some(row.clone());
+            }
+            let children = row
+                .children
+                .iter()
+                .filter_map(|child| filtered(child, query))
+                .collect::<Vec<_>>();
+            (!children.is_empty()).then(|| Row {
+                children,
+                ..row.clone()
+            })
+        }
         self.rows.clear();
         if let Some(root) = &self.root {
-            append(root, &self.collapsed, &mut self.rows);
+            if self.query.trim().is_empty() {
+                append(root, &self.collapsed, &mut self.rows);
+            } else if let Some(root) = filtered(root, &self.query.trim().to_lowercase()) {
+                append(&root, &self.filter_collapsed, &mut self.rows);
+            }
         }
         self.clamp();
     }
@@ -129,8 +155,13 @@ impl Tree {
                     && !row.children.is_empty()
                 {
                     let key = row.key.clone();
-                    if !self.collapsed.remove(&key) {
-                        self.collapsed.insert(key);
+                    let collapsed = if self.query.trim().is_empty() {
+                        &mut self.collapsed
+                    } else {
+                        &mut self.filter_collapsed
+                    };
+                    if !collapsed.remove(&key) {
+                        collapsed.insert(key);
                     }
                     self.rebuild();
                 }
@@ -148,10 +179,25 @@ impl Tree {
                 self.offset += delta;
                 self.clamp();
             }
+            Message::Filter(query) => {
+                if self.query != query {
+                    self.filter_collapsed.clear();
+                }
+                self.query = query;
+                self.offset = 0.0;
+                self.rebuild();
+            }
+            Message::ClearFilter => {
+                self.query.clear();
+                self.filter_collapsed.clear();
+                self.rebuild();
+            }
         }
         None
     }
     pub fn focus_kind(&mut self, kind: ResourceKind) {
+        self.query.clear();
+        self.filter_collapsed.clear();
         self.collapsed.remove(&Key::Host);
         self.collapsed.remove(&Key::Folder(kind));
         self.rebuild();
@@ -164,18 +210,70 @@ impl Tree {
             self.clamp();
         }
     }
+    pub(crate) fn reveal(&mut self, id: &ResourceId) {
+        fn path(row: &Row, id: &ResourceId, found: &mut Vec<Key>) -> bool {
+            found.push(row.key.clone());
+            if row.key == Key::Resource(id.clone()) {
+                return true;
+            }
+            for child in &row.children {
+                if path(child, id, found) {
+                    return true;
+                }
+            }
+            found.pop();
+            false
+        }
+        self.query.clear();
+        self.filter_collapsed.clear();
+        if let Some(root) = &self.root {
+            let mut found = Vec::new();
+            if path(root, id, &mut found) {
+                for key in found {
+                    self.collapsed.remove(&key);
+                }
+            }
+        }
+        self.rebuild();
+        if let Some(index) = self
+            .rows
+            .iter()
+            .position(|row| row.key == Key::Resource(id.clone()))
+        {
+            let top = index as f32 * T.sizes.tree_row;
+            let bottom = top + T.sizes.tree_row;
+            let visible_bottom = self.offset + self.viewport.get();
+            if top < self.offset || bottom > visible_bottom {
+                self.offset = top;
+                self.clamp();
+            }
+        }
+    }
     pub(crate) fn view(&self, selected: Option<&ResourceId>) -> Element<'_, Message> {
-        use iced::widget::{column, container, text};
-        let header = container(
+        use iced::widget::{column, container, row, text, text_input};
+        let mut header = row![
             text("Services")
                 .size(T.fonts.ui_size)
                 .color(color(T.text.primary)),
-        )
-        .padding([0, (T.sizes.unit * 3.0) as u16])
-        .height(T.sizes.panel_header)
-        .center_y(T.sizes.panel_header)
-        .width(Length::Fill)
-        .style(|_| container::Style::default().background(color(T.bg.panel)));
+            iced::widget::Space::new().width(T.sizes.unit * 2.0),
+            text_input("Filter by name or status", &self.query)
+                .on_input(Message::Filter)
+                .padding(T.sizes.unit)
+                .style(crate::filter_style)
+                .size(T.fonts.log_size)
+                .width(Length::Fill),
+        ]
+        .spacing(T.sizes.unit)
+        .align_y(iced::alignment::Vertical::Center);
+        if !self.query.is_empty() {
+            header = header.push(crate::clear_filter(Message::ClearFilter));
+        }
+        let header = container(header)
+            .padding([0, (T.sizes.unit * 3.0) as u16])
+            .height(T.sizes.panel_header)
+            .center_y(T.sizes.panel_header)
+            .width(Length::Fill)
+            .style(|_| container::Style::default().background(color(T.bg.panel)));
         column![
             header,
             TreeWidget {
@@ -334,6 +432,24 @@ impl Widget<Message, iced::Theme, iced::Renderer> for TreeWidget<'_> {
                 },
                 color(T.bg.panel),
             );
+            if self.tree.rows.is_empty() && !self.tree.query.is_empty() {
+                r.fill_text(
+                    text::Text {
+                        content: "No matching resources".into(),
+                        bounds: Size::new(b.width, rh * 2.0),
+                        size: Pixels(T.fonts.log_size),
+                        line_height: text::LineHeight::Absolute(Pixels(rh)),
+                        font: iced::Font::with_name(T.fonts.ui_family),
+                        align_x: text::Alignment::Center,
+                        align_y: alignment::Vertical::Center,
+                        shaping: text::Shaping::Advanced,
+                        wrapping: text::Wrapping::None,
+                    },
+                    Point::new(b.x + b.width / 2.0, b.y + rh),
+                    color(T.text.muted),
+                    b,
+                );
+            }
             for i in first..last {
                 let row = &self.tree.rows[i];
                 let y = b.y + i as f32 * rh - offset;
@@ -382,7 +498,13 @@ impl Widget<Message, iced::Theme, iced::Renderer> for TreeWidget<'_> {
                 if !row.children.is_empty() {
                     draw_text(
                         r,
-                        if self.tree.collapsed.contains(&row.key) {
+                        if (if self.tree.query.trim().is_empty() {
+                            &self.tree.collapsed
+                        } else {
+                            &self.tree.filter_collapsed
+                        })
+                        .contains(&row.key)
+                        {
                             "▸"
                         } else {
                             "▾"
@@ -518,5 +640,51 @@ mod tests {
                 .iter()
                 .any(|r| r.key == Key::Folder(ResourceKind::Image))
         );
+    }
+
+    #[test]
+    fn filtering_preserves_collapse_and_reveal_expands_to_target() {
+        let store = Store::new(StoreConfig::default());
+        let backend = BackendId("docker:local".into());
+        let project = ResourceId::new(&backend, ResourceKind::ComposeProject, "stack");
+        let service = ResourceId::new(&backend, ResourceKind::ComposeService, "stack/api");
+        let container = ResourceId::new(&backend, ResourceKind::Container, "abc");
+        for (id, name, parent) in [
+            (project.clone(), "stack", None),
+            (service.clone(), "api", Some(project.clone())),
+            (container.clone(), "api-container", Some(service)),
+        ] {
+            store.apply(BackendEvent::Upsert(ResourceSnapshot {
+                name: name.into(),
+                id,
+                parent,
+                health: Health::Healthy,
+                labels: BTreeMap::new(),
+                detail: serde_json::Value::Null,
+            }));
+        }
+        let mut tree = Tree::default();
+        tree.refresh(&store, &backend);
+        let project_row = tree
+            .rows
+            .iter()
+            .position(|row| row.key == Key::Resource(project.clone()))
+            .unwrap();
+        tree.update(Message::Toggle(project_row));
+        assert!(!tree.rows.iter().any(|row| row.label == "api-container"));
+
+        tree.update(Message::Filter("api".into()));
+        assert!(tree.rows.iter().any(|row| row.label == "stack"));
+        assert!(tree.rows.iter().any(|row| row.label == "api-container"));
+        tree.update(Message::Filter("no-such-resource".into()));
+        assert!(tree.rows.is_empty());
+        tree.update(Message::ClearFilter);
+        assert!(!tree.rows.iter().any(|row| row.label == "api-container"));
+
+        tree.update(Message::Filter("still filtered".into()));
+        tree.reveal(&container);
+        assert!(tree.query.is_empty());
+        assert!(tree.rows.iter().any(|row| row.label == "api-container"));
+        assert!(!tree.collapsed.contains(&Key::Resource(project)));
     }
 }

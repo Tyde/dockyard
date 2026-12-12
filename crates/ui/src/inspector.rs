@@ -7,7 +7,7 @@ use dockyard_core::{
 };
 use iced::{
     Alignment, Element, Length,
-    widget::{column, container, progress_bar, row, scrollable, text},
+    widget::{button, column, container, progress_bar, row, scrollable, text},
 };
 use serde_json::Value;
 
@@ -16,6 +16,8 @@ use serde_json::Value;
 pub(crate) fn view<'a, M: Clone + 'a>(
     store: &Store,
     selected: Option<&ResourceId>,
+    wide: bool,
+    navigate: impl Fn(ResourceId) -> M + 'a,
     actions: impl FnOnce(&dockyard_core::ResourceSnapshot) -> Option<Element<'a, M>>,
 ) -> Element<'a, M> {
     let Some(snapshot) = selected.and_then(|id| store.get(id)) else {
@@ -50,7 +52,9 @@ pub(crate) fn view<'a, M: Clone + 'a>(
             .color(color(T.text.muted)),
         text(snapshot.name.clone())
             .size(T.fonts.ui_size + unit(1.5))
-            .color(color(T.text.primary)),
+            .color(color(T.text.primary))
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .width(Length::Fill),
         row![
             text("●").size(T.fonts.ui_size).color(color(status_color)),
             text(state)
@@ -68,22 +72,11 @@ pub(crate) fn view<'a, M: Clone + 'a>(
             if let Some(controls) = controls {
                 body = body.push(controls);
             }
-            body = body.push(section("CONTAINER DETAILS"));
             body = body.push(field("Image", string(&detail, "image")));
-            body = body.push(field("Digest", string(&detail, "image_digest")));
             body = body.push(field("Ports", ports(&detail)));
-            body = body.push(field("Network", string(&detail, "network")));
-            body = body.push(field("Restart policy", string(&detail, "restart")));
-            body = body.push(field("Container ID", snapshot.id.key.clone()));
             body = body.push(separator());
             body = body.push(section("RESOURCE USAGE"));
             if let Some(s) = stats {
-                body = body.push(metric(
-                    "CPU",
-                    format!("{:.1}%", s.cpu_percent),
-                    s.cpu_percent / 100.0,
-                    T.status.ok,
-                ));
                 let limit = s
                     .mem_limit_bytes
                     .or_else(|| number(&detail, "mem_limit_bytes"));
@@ -91,11 +84,14 @@ pub(crate) fn view<'a, M: Clone + 'a>(
                     .filter(|v| *v > 0)
                     .map(|v| s.mem_bytes as f32 / v as f32)
                     .unwrap_or(0.0);
-                body = body.push(metric(
+                let cpu = s.cpu_percent;
+                let memory = s.mem_bytes;
+                let cpu = metric("CPU", format!("{cpu:.1}%"), cpu / 100.0, T.status.ok);
+                let memory = metric(
                     "Memory",
                     format!(
                         "{} / {}",
-                        bytes(s.mem_bytes),
+                        bytes(memory),
                         limit.map(bytes).unwrap_or_else(|| "—".into())
                     ),
                     pct,
@@ -104,7 +100,13 @@ pub(crate) fn view<'a, M: Clone + 'a>(
                     } else {
                         T.status.ok
                     },
-                ));
+                );
+                let metrics: Element<'a, M> = if wide {
+                    row![cpu, memory].spacing(unit(4.0)).into()
+                } else {
+                    column![cpu, memory].spacing(unit(2.0)).into()
+                };
+                body = body.push(metrics);
                 body = body.push(field(
                     "Network I/O",
                     format!("↓ {}   ↑ {}", bytes(s.net_rx_bytes), bytes(s.net_tx_bytes)),
@@ -113,6 +115,22 @@ pub(crate) fn view<'a, M: Clone + 'a>(
                 body = body.push(field("CPU", "No samples yet"));
                 body = body.push(field("Memory", "No samples yet"));
             }
+            body = body.push(separator()).push(section("CONTAINER DETAILS"));
+            let settings = column![
+                field("Network", string(&detail, "network")),
+                field("Restart policy", string(&detail, "restart")),
+            ]
+            .spacing(unit(2.));
+            let identifiers = column![
+                field("Container ID", snapshot.id.key.clone()),
+                field("Digest", string(&detail, "image_digest")),
+            ]
+            .spacing(unit(2.));
+            body = if wide {
+                body.push(row![settings, identifiers].spacing(unit(4.)))
+            } else {
+                body.push(settings).push(identifiers)
+            };
         }
         ResourceKind::ComposeProject => {
             let children = store.children(&snapshot.id);
@@ -144,7 +162,12 @@ pub(crate) fn view<'a, M: Clone + 'a>(
                 .filter(|id| id.kind == ResourceKind::ComposeService)
             {
                 if let Some(service) = store.get(id) {
-                    body = body.push(field(service.name, health_label(&service.health)));
+                    body = body.push(navigate_row(
+                        service.id.clone(),
+                        service.name.clone(),
+                        &service.health,
+                        &navigate,
+                    ));
                 }
             }
         }
@@ -156,7 +179,12 @@ pub(crate) fn view<'a, M: Clone + 'a>(
             body = body.push(field("Containers", children.len().to_string()));
             for id in children {
                 if let Some(child) = store.get(&id) {
-                    body = body.push(field(child.name, health_label(&child.health)));
+                    body = body.push(navigate_row(
+                        child.id.clone(),
+                        child.name.clone(),
+                        &child.health,
+                        &navigate,
+                    ));
                 }
             }
         }
@@ -221,20 +249,21 @@ pub(crate) fn view<'a, M: Clone + 'a>(
             .spacing(unit(1.)),
         );
     }
-    container(
-        scrollable(body)
-            .spacing(unit(2.))
-            .width(Length::Fill)
-            .height(Length::Fill),
-    )
-    .padding(unit(4.0))
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(|_| container::Style {
-        background: Some(color(T.bg.panel).into()),
-        ..Default::default()
-    })
-    .into()
+    // Key the scroll state by store insertion so a newly selected resource starts at the top.
+    let key = store.first_seen_version(&snapshot.id);
+    let scroll = scrollable(body)
+        .spacing(unit(2.))
+        .width(Length::Fill)
+        .height(Length::Fill);
+    container(iced::widget::keyed_column([(key, scroll.into())]).height(Length::Fill))
+        .padding(unit(4.0))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(color(T.bg.panel).into()),
+            ..Default::default()
+        })
+        .into()
 }
 
 fn unit(n: f32) -> f32 {
@@ -270,6 +299,47 @@ fn field<'a, M: 'a>(label: impl Into<String>, value: impl Into<String>) -> Eleme
             .width(Length::FillPortion(3))
     ]
     .spacing(unit(2.0))
+    .into()
+}
+fn navigate_row<'a, M: Clone + 'a>(
+    id: ResourceId,
+    name: String,
+    health: &dockyard_core::health::Health,
+    navigate: &impl Fn(ResourceId) -> M,
+) -> Element<'a, M> {
+    let tint = health_color(health);
+    button(
+        row![
+            text("●").size(T.fonts.log_size).color(color(tint)),
+            text(name)
+                .size(T.fonts.ui_size)
+                .color(color(T.text.secondary))
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .width(Length::Fill),
+            text(health_label(health))
+                .size(T.fonts.log_size)
+                .color(color(T.text.secondary))
+                .wrapping(text::Wrapping::WordOrGlyph),
+        ]
+        .spacing(unit(1.5))
+        .align_y(Alignment::Center),
+    )
+    .padding([unit(1.0), 0.0])
+    .width(Length::Fill)
+    .style(|_, status| iced::widget::button::Style {
+        background: Some(
+            color(if status == button::Status::Hovered {
+                T.bg.hover
+            } else {
+                T.bg.panel
+            })
+            .into(),
+        ),
+        text_color: color(T.text.secondary),
+        border: iced::Border::default().rounded(unit(0.5)),
+        ..button::Style::default()
+    })
+    .on_press(navigate(id))
     .into()
 }
 fn metric<'a, M: 'a>(

@@ -11,7 +11,7 @@ workflow of a JetBrains IDE (New UI, dark theme). Working name: **Dockyard**.
 - `design/mockup.html`: the reference screen (open it in a browser). Match it.
 
 ## Current phase
-**Phase 2, Docker usability and read-only remote Compose previews.** Keep Kubernetes on hold until the Docker workflow is usable. Local Compose files link to service status, the inspector and logs on either backend. The FakeBackend editor supports YAML and Dockerfile tabs, syntax highlighting, undo/redo and YAML breadcrumbs. The Compose example has service navigation, inline status and an undoable memory-limit fix. An optional external YAML language server provides validation and completion. Edits stay in memory. Live changes require confirmation for container Start, Stop and Restart or Compose Up and Down.
+**Phase 2, Docker navigation, responsive panels and read-only remote Compose previews.** Keep Kubernetes on hold until the Docker workflow is usable. Local Compose files link to service status, the inspector and logs on either backend. The FakeBackend editor supports YAML and Dockerfile tabs, syntax highlighting, undo/redo and YAML breadcrumbs. The Compose example has service navigation, inline status and an undoable memory-limit fix. An optional external YAML language server provides validation and completion. Edits stay in memory. Live changes require confirmation for container Start, Stop and Restart or Compose Up and Down.
 Update this line when the phase changes.
 
 ## Ground rules
@@ -38,8 +38,11 @@ Update this line when the phase changes.
   Use an existing trusted host with non-interactive authentication and remote Docker CLI access.
   `--host` overrides `DOCKER_HOST` and the Docker context. Compose uses the same destination.
 - On SSH connections, select a Compose project, service or container to view its remote YAML.
-  Select the project again to reload. Dockyard can read host files via SSH and Dockhand stack
+  Choose Reload YAML or select the project again to reload. Dockyard can read host files via SSH and Dockhand stack
   files via the Docker archive API. Pass `--compose` to use an explicit local file instead.
+- Filter Services by name or status. Click a status bar count to cycle through matching
+  containers and show their logs. On narrow windows, switch between the editor and inspector
+  with the toolbar button.
 - Select a container in Services for Start, Stop and Restart. Confirm the container and host in the inspector.
   Use `--fake` to simulate these actions.
 - Select a running container and choose Exec shell to open an attached `/bin/sh` on that host.
