@@ -12,9 +12,10 @@ workflow of a JetBrains IDE (New UI, dark theme). Working name: **Dockyard**.
 
 ## Current phase
 **Phase 2 is active. Focus on Docker and Compose usability. Kubernetes is deferred.**
-The latest implementation milestone adds conflict-checked local `--compose` saving (`Save`,
-Cmd/Ctrl+S) and confirmed single-service `Recreate <service>` alongside timestamped Docker
-lifecycle events and concurrent SSH YAML fetches.
+The latest implementation milestone adds bidirectional Compose jump-to-definition (Services
+double-click and inspector "Show in Compose" across local, demo and SSH Compose tabs),
+conflict-checked local `--compose` saving, confirmed single-service recreate and timestamped
+Docker lifecycle events.
 See [the handoff](docs/WORKPLAN.md#session-handoff) for the next suggested work and known limits.
 [Current UI behavior](docs/UI-SPEC.md#current-docker-ui) takes precedence over future mockup features.
 Update this section and the work plan when a development step finishes.

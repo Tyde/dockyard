@@ -164,6 +164,14 @@ impl Tab {
         });
     }
 
+    fn jump_line(&mut self, line: usize) {
+        let line = line.min(self.content.line_count().saturating_sub(1));
+        self.content.move_to(text_editor::Cursor {
+            position: text_editor::Position { line, column: 0 },
+            selection: None,
+        });
+    }
+
     fn reveal(&mut self) -> Task<Message> {
         let pos = self.content.cursor().position;
         let size = self.viewport.get();
@@ -174,12 +182,19 @@ impl Tab {
             .unwrap_or(0);
         let x = GUTTER + column as f32 * CELL;
         let y = PAD + pos.line as f32 * ROW;
-        self.scroll.x = self.scroll.x.min(x - GUTTER).max(x + PAD * 2. - size.width);
-        self.scroll.y = self
-            .scroll
-            .y
-            .min(y - PAD)
-            .max(y + ROW + PAD * 2. - size.height);
+        self.scroll.x = if size.width > GUTTER + PAD * 2. {
+            self.scroll.x.min(x - GUTTER).max(x + PAD * 2. - size.width)
+        } else {
+            (x - GUTTER).max(0.)
+        };
+        self.scroll.y = if size.height > ROW + PAD * 2. {
+            self.scroll
+                .y
+                .min(y - PAD)
+                .max(y + ROW + PAD * 2. - size.height)
+        } else {
+            (y - PAD).max(0.)
+        };
         operation::scroll_to(SCROLL_ID, self.scroll)
     }
 
@@ -386,6 +401,38 @@ impl Editor {
         Some(self.update(Message::Problem(index), store, backend))
     }
 
+    fn find_definition(&self, target: &ResourceId) -> Option<(usize, usize)> {
+        let search = |index: usize| {
+            self.tabs[index]
+                .decorations
+                .gutters
+                .iter()
+                .find(|g| &g.target == target)
+                .map(|g| (index, g.line))
+        };
+        search(self.active).or_else(|| {
+            (0..self.tabs.len())
+                .filter(|&i| i != self.active)
+                .find_map(search)
+        })
+    }
+
+    pub fn has_definition(&self, target: &ResourceId) -> bool {
+        self.find_definition(target).is_some()
+    }
+
+    /// Switch to the tab defining `target` and move the caret to its Compose line.
+    pub fn focus_definition(&mut self, target: &ResourceId) -> Option<Task<Message>> {
+        let (index, line) = self.find_definition(target)?;
+        self.yaml.dismiss();
+        self.active = index;
+        self.tabs[index].jump_line(line);
+        Some(Task::batch([
+            self.tabs[index].reveal(),
+            operation::focus(INPUT_ID),
+        ]))
+    }
+
     /// The active local tab's name and its diagnostics as (1-based line, message).
     /// Read-only previews have none.
     pub fn issues(&self) -> Option<(String, Vec<(usize, String)>)> {
@@ -419,23 +466,24 @@ impl Editor {
     }
 
     pub fn refresh(&mut self, store: &Store, backend: &BackendId) {
-        let tab = &mut self.tabs[self.active];
-        let doc = Document {
-            source: &tab.source,
-            mappings: &tab.mappings,
-            store,
-            backend,
-        };
-        tab.decorations = Decorations::collect(&doc, self.providers.iter().map(Arc::as_ref));
-        if self.active == 0 {
-            tab.decorations
-                .diagnostics
-                .extend(self.yaml.diagnostics.iter().cloned());
-            tab.decorations.diagnostics.sort_by_key(|d| d.range.start);
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            let doc = Document {
+                source: &tab.source,
+                mappings: &tab.mappings,
+                store,
+                backend,
+            };
+            tab.decorations = Decorations::collect(&doc, self.providers.iter().map(Arc::as_ref));
+            if index == 0 {
+                tab.decorations
+                    .diagnostics
+                    .extend(self.yaml.diagnostics.iter().cloned());
+                tab.decorations.diagnostics.sort_by_key(|d| d.range.start);
+            }
+            tab.problem = tab
+                .problem
+                .min(tab.decorations.diagnostics.len().saturating_sub(1));
         }
-        tab.problem = tab
-            .problem
-            .min(tab.decorations.diagnostics.len().saturating_sub(1));
     }
 
     pub fn update(
@@ -949,5 +997,41 @@ mod tests {
         assert_eq!(editor.tabs[0].content.cursor(), cursor);
         let _ = editor.update(Message::Select(1), &store, &backend);
         assert_eq!(editor.tabs[1].name, "/cluster/other.yaml");
+    }
+
+    #[test]
+    fn focus_definition_switches_tab_and_jumps_to_service_line() {
+        use dockyard_core::{Backend, BackendEvent, FakeBackend, ResourceKind};
+        let fake = FakeBackend::mockup(Default::default()).remove(0);
+        let store = Store::new(Default::default());
+        let backend = fake.id();
+        for resource in &fake.data().resources {
+            store.apply(BackendEvent::Upsert(resource.clone()));
+        }
+        let mut editor = Editor::examples(vec![Arc::new(dockyard_compose::DemoServices)]);
+        editor.refresh(&store, &backend);
+        let _ = editor.update(Message::Select(1), &store, &backend);
+        assert_eq!(editor.active_tab(), 1);
+
+        let redis = ResourceId::new(&backend, ResourceKind::ComposeService, "dev-stack/redis");
+        assert!(editor.has_definition(&redis));
+        assert!(editor.focus_definition(&redis).is_some());
+        assert_eq!(editor.active_tab(), 0);
+        let line = editor.tabs[0].content.cursor().position.line;
+        assert_eq!(editor.tabs[0].scroll.x, 0.0);
+        assert_eq!(editor.tabs[0].scroll.y, line as f32 * ROW);
+        assert!(
+            editor.tabs[0]
+                .source
+                .lines()
+                .nth(line)
+                .unwrap()
+                .trim_start()
+                .starts_with("redis:")
+        );
+
+        let missing = ResourceId::new(&backend, ResourceKind::Image, "sha256:nope");
+        assert!(!editor.has_definition(&missing));
+        assert!(editor.focus_definition(&missing).is_none());
     }
 }

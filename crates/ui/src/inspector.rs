@@ -12,6 +12,12 @@ use iced::{
 };
 use serde_json::Value;
 
+pub(crate) struct Links<N, F, D> {
+    pub navigate: N,
+    pub show_fix: F,
+    pub show_definition: D,
+}
+
 /// Render details for a selection. The inspector owns the snapshot and strings it displays,
 /// so the returned element does not borrow from the store.
 pub(crate) fn view<'a, M: Clone + 'a>(
@@ -19,8 +25,11 @@ pub(crate) fn view<'a, M: Clone + 'a>(
     diagnostics: &Diagnostics,
     selected: Option<&ResourceId>,
     wide: bool,
-    navigate: impl Fn(ResourceId) -> M + 'a,
-    show_fix: impl Fn(&str) -> Option<M>,
+    links: Links<
+        impl Fn(ResourceId) -> M + 'a,
+        impl Fn(&str) -> Option<M>,
+        impl Fn(&ResourceId) -> Option<M>,
+    >,
     actions: impl FnOnce(&dockyard_core::ResourceSnapshot) -> Option<Element<'a, M>>,
 ) -> Element<'a, M> {
     let Some(snapshot) = selected.and_then(|id| store.get(id)) else {
@@ -58,18 +67,41 @@ pub(crate) fn view<'a, M: Clone + 'a>(
             .color(color(T.text.primary))
             .wrapping(text::Wrapping::WordOrGlyph)
             .width(Length::Fill),
-        row![
-            text("●").size(T.fonts.ui_size).color(color(status_color)),
-            text(state)
-                .size(T.fonts.ui_size)
-                .color(color(T.text.secondary))
-        ]
-        .spacing(unit(2.0))
-        .align_y(Alignment::Center),
+        {
+            let mut status_row = row![
+                text("●").size(T.fonts.ui_size).color(color(status_color)),
+                text(state)
+                    .size(T.fonts.ui_size)
+                    .color(color(T.text.secondary)),
+            ]
+            .spacing(unit(2.0))
+            .align_y(Alignment::Center);
+            if let Some(msg) = (links.show_definition)(&snapshot.id) {
+                status_row = status_row
+                    .push(iced::widget::Space::new().width(Length::Fill))
+                    .push(
+                        button(
+                            text("Show in Compose")
+                                .size(T.fonts.log_size)
+                                .color(color(T.text.link_on_panel)),
+                        )
+                        .padding(0)
+                        .style(button::text)
+                        .on_press(msg),
+                    );
+            }
+            status_row
+        },
         separator(),
     ]
     .spacing(unit(3.0));
-    for card in finding_cards(store, diagnostics, &snapshot.id, &navigate, &show_fix) {
+    for card in finding_cards(
+        store,
+        diagnostics,
+        &snapshot.id,
+        &links.navigate,
+        &links.show_fix,
+    ) {
         body = body.push(card);
     }
 
@@ -172,7 +204,7 @@ pub(crate) fn view<'a, M: Clone + 'a>(
                         service.id.clone(),
                         service.name.clone(),
                         &service.health,
-                        &navigate,
+                        &links.navigate,
                     ));
                 }
             }
@@ -189,7 +221,7 @@ pub(crate) fn view<'a, M: Clone + 'a>(
                         child.id.clone(),
                         child.name.clone(),
                         &child.health,
-                        &navigate,
+                        &links.navigate,
                     ));
                 }
             }

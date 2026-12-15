@@ -27,11 +27,13 @@ The sections below this summary describe the target design. Use the Phase 2 chec
   `compose.yaml · stack`. Read only and Keep open sit at the right end; × closes the stack.
   An explicit local `--compose` file replaces the preview. Narrow windows have a toolbar
   switch between the editor and inspector.
-- Gutter arrows navigate. Compose Save (for live `--compose` files, Cmd/Ctrl+S), Up,
-  `Recreate <service>` (when a service or container in the project is selected) and Down are
-  confirmed lifecycle controls. Demo and `--fake` edits stay in memory; live `--compose` files
-  check for external disk edits before saving. Only the embedded demo Compose tab can use the
-  optional YAML language server.
+- Gutter arrows navigate from Compose files to Services; double-clicking a Compose project,
+  service or container in Services (or choosing "Show in Compose" in the inspector) jumps back to
+  its definition in the open local, demo or remote Compose tab. Compose Save (for live
+  `--compose` files, Cmd/Ctrl+S), Up, `Recreate <service>` (when a service or container in the
+  project is selected) and Down are confirmed lifecycle controls. Demo and `--fake` edits stay in
+  memory; live `--compose` files check for external disk edits before saving. Only the embedded
+  demo Compose tab can use the optional YAML language server.
 - Container Start, Stop and Restart require confirmation. Exec shell attaches an interactive
   `/bin/sh`. Logs support service chips, text filtering and pause or resume of automatic following.
   Docker log levels come from the line text (Postgres, logfmt, JSON including Pino numeric levels,

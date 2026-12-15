@@ -11,6 +11,13 @@ use iced::widget::canvas;
 use iced::{Element, Event, Length, Pixels, Point, Rectangle, Size, alignment};
 
 const U: f32 = T.sizes.unit;
+const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Action {
+    Select(ResourceId),
+    Open(ResourceId),
+}
 
 fn heading() -> iced::Font {
     iced::Font {
@@ -74,6 +81,7 @@ pub(crate) struct Tree {
     offset: f32,
     viewport: Rc<Cell<f32>>,
     query: String,
+    last_click: Option<(ResourceId, std::time::Instant)>,
 }
 impl Default for Tree {
     fn default() -> Self {
@@ -91,6 +99,7 @@ impl Default for Tree {
             offset: 0.0,
             viewport: Rc::new(Cell::new(T.sizes.tree_row * 10.0)),
             query: String::new(),
+            last_click: None,
         }
     }
 }
@@ -198,9 +207,10 @@ impl Tree {
             (self.rows.len() as f32 * T.sizes.tree_row - self.viewport.get()).max(0.0),
         );
     }
-    pub(crate) fn update(&mut self, msg: Message) -> Option<ResourceId> {
+    pub(crate) fn update(&mut self, msg: Message) -> Option<Action> {
         match msg {
             Message::CollapseProjects(collapse) => {
+                self.last_click = None;
                 if let Some(root) = &self.root {
                     self.collapsed.remove(&Key::Host);
                     for row in root.children.iter().filter(|row| row.project()) {
@@ -215,6 +225,7 @@ impl Tree {
                 }
             }
             Message::Toggle(i) => {
+                self.last_click = None;
                 if let Some(row) = self.rows.get(i)
                     && !row.children.is_empty()
                 {
@@ -236,14 +247,24 @@ impl Tree {
                     ..
                 }) = self.rows.get(i)
                 {
-                    return Some(id.clone());
+                    let now = std::time::Instant::now();
+                    if self.last_click.as_ref().is_some_and(|(prev, at)| {
+                        prev == id && now.duration_since(*at) < DOUBLE_CLICK
+                    }) {
+                        self.last_click = None;
+                        return Some(Action::Open(id.clone()));
+                    }
+                    self.last_click = Some((id.clone(), now));
+                    return Some(Action::Select(id.clone()));
                 }
+                self.last_click = None;
             }
             Message::Scroll(delta) => {
                 self.offset += delta;
                 self.clamp();
             }
             Message::Filter(query) => {
+                self.last_click = None;
                 if self.query != query {
                     self.filter_collapsed.clear();
                 }
@@ -252,6 +273,7 @@ impl Tree {
                 self.rebuild();
             }
             Message::ClearFilter => {
+                self.last_click = None;
                 self.query.clear();
                 self.filter_collapsed.clear();
                 self.rebuild();
@@ -805,7 +827,10 @@ mod tests {
             .position(|r| r.key == Key::Resource(container.clone()))
             .unwrap();
         assert_eq!(tree.rows[service_index].label, "api");
-        assert_eq!(tree.update(Message::Select(service_index)), Some(container));
+        assert_eq!(
+            tree.update(Message::Select(service_index)),
+            Some(Action::Select(container))
+        );
         let i = tree
             .rows
             .iter()
@@ -994,6 +1019,60 @@ mod tests {
             tree.rows
                 .iter()
                 .any(|row| row.represents(&container("worker-1")))
+        );
+    }
+
+    #[test]
+    fn double_click_row_opens_while_single_click_selects() {
+        let store = Store::new(StoreConfig::default());
+        let backend = BackendId("docker:local".into());
+        let project = ResourceId::new(&backend, ResourceKind::ComposeProject, "stack");
+        let service = ResourceId::new(&backend, ResourceKind::ComposeService, "stack/api");
+        let container = ResourceId::new(&backend, ResourceKind::Container, "abc");
+        for (id, name, parent) in [
+            (project.clone(), "stack", None),
+            (service, "api", Some(project.clone())),
+            (container.clone(), "api-1", None),
+        ] {
+            store.apply(BackendEvent::Upsert(ResourceSnapshot {
+                name: name.into(),
+                id,
+                parent,
+                health: Health::Healthy,
+                labels: BTreeMap::new(),
+                detail: serde_json::Value::Null,
+            }));
+        }
+        let mut tree = Tree::default();
+        tree.refresh(&store, &backend, &Diagnostics::default());
+        let p_idx = tree
+            .rows
+            .iter()
+            .position(|r| r.key == Key::Resource(project.clone()))
+            .unwrap();
+        let c_idx = tree
+            .rows
+            .iter()
+            .position(|r| r.key == Key::Resource(container.clone()))
+            .unwrap();
+
+        assert_eq!(
+            tree.update(Message::Select(c_idx)),
+            Some(Action::Select(container.clone()))
+        );
+        assert_eq!(
+            tree.update(Message::Select(c_idx)),
+            Some(Action::Open(container.clone()))
+        );
+        // Third click starts a fresh single-click selection.
+        assert_eq!(
+            tree.update(Message::Select(c_idx)),
+            Some(Action::Select(container))
+        );
+        // Selecting a different row resets double-click tracking.
+        assert_eq!(
+            tree.update(Message::Select(p_idx)),
+            Some(Action::Select(project))
         );
     }
 }

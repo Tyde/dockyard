@@ -215,6 +215,7 @@ enum Message {
     Remote(remote::Message),
     /// Show the editor diagnostic whose message starts with this prefix.
     ShowFix(String),
+    ShowDefinition(ResourceId),
     Save,
     Compose(compose::Message),
     Lifecycle(lifecycle::Message),
@@ -394,6 +395,48 @@ impl Shell {
         self.logs.select(&self.store, Some(&id));
         self.selected = Some(id);
         self.focus_target = None;
+    }
+
+    fn definition_target(&self, id: &ResourceId) -> Option<ResourceId> {
+        match id.kind {
+            ResourceKind::ComposeProject | ResourceKind::ComposeService => Some(id.clone()),
+            ResourceKind::Container => self
+                .store
+                .get(id)?
+                .parent
+                .filter(|p| p.kind == ResourceKind::ComposeService),
+            _ => None,
+        }
+    }
+
+    fn has_definition(&self, id: &ResourceId) -> bool {
+        let Some(target) = self.definition_target(id) else {
+            return false;
+        };
+        self.editor
+            .as_ref()
+            .is_some_and(|e| e.has_definition(&target))
+            || self
+                .remote
+                .as_ref()
+                .is_some_and(|r| r.has_definition(&target))
+    }
+
+    fn jump_to_definition(&mut self, id: &ResourceId) -> Option<Task<Message>> {
+        let target = self.definition_target(id)?;
+        let task = self
+            .editor
+            .as_mut()
+            .and_then(|e| e.focus_definition(&target))
+            .map(|t| t.map(Message::Editor))
+            .or_else(|| {
+                self.remote
+                    .as_mut()
+                    .and_then(|r| r.focus_definition(&target))
+                    .map(|t| t.map(Message::Remote))
+            })?;
+        self.prefer_inspector = false;
+        Some(task)
     }
 
     fn selected_compose_service(&self) -> Option<String> {
@@ -634,6 +677,11 @@ impl Shell {
                     return task.map(Message::Editor);
                 }
             }
+            Message::ShowDefinition(id) => {
+                if let Some(task) = self.jump_to_definition(&id) {
+                    return task;
+                }
+            }
             Message::Editor(msg) => {
                 if let Some(editor) = &mut self.editor {
                     return editor
@@ -641,15 +689,26 @@ impl Shell {
                         .map(Message::Editor);
                 }
             }
-            Message::Tree(msg) => {
-                if let Some(id) = self.tree.update(msg) {
+            Message::Tree(msg) => match self.tree.update(msg) {
+                Some(tree::Action::Select(id)) => {
                     self.prefer_inspector = !matches!(
                         id.kind,
                         ResourceKind::ComposeProject | ResourceKind::ComposeService
                     );
                     self.select(id, false);
                 }
-            }
+                Some(tree::Action::Open(id)) => {
+                    self.select(id.clone(), false);
+                    if let Some(task) = self.jump_to_definition(&id) {
+                        return task;
+                    }
+                    self.prefer_inspector = !matches!(
+                        id.kind,
+                        ResourceKind::ComposeProject | ResourceKind::ComposeService
+                    );
+                }
+                None => {}
+            },
             Message::Logs(msg) => self.logs.update(msg),
             Message::All => {
                 if let Some(tabs) = &mut self.terminals {
@@ -911,13 +970,19 @@ impl Shell {
                     || (self.editor.is_none()
                         && !self.remote.as_ref().is_some_and(remote::Preview::visible)))
                     && self.width > T.sizes.tree_width * 3.,
-                Message::Navigate,
-                |service| {
-                    let prefix = format!("{service} · ");
-                    self.editor
-                        .as_ref()
-                        .is_some_and(|editor| editor.fix_index(&prefix).is_some())
-                        .then_some(Message::ShowFix(prefix))
+                inspector::Links {
+                    navigate: Message::Navigate,
+                    show_fix: |service: &str| {
+                        let prefix = format!("{service} · ");
+                        self.editor
+                            .as_ref()
+                            .is_some_and(|editor| editor.fix_index(&prefix).is_some())
+                            .then_some(Message::ShowFix(prefix))
+                    },
+                    show_definition: |id: &ResourceId| {
+                        self.has_definition(id)
+                            .then(|| Message::ShowDefinition(id.clone()))
+                    },
                 },
                 |snapshot| {
                     self.lifecycle.as_ref().map(|controls| {
@@ -1437,5 +1502,66 @@ mod tests {
         )));
         assert_eq!(shell.selected, Some(id));
         assert!(shell.prefer_inspector);
+    }
+
+    #[test]
+    fn double_click_and_show_definition_jump_to_compose_service() {
+        let store = Store::new(Default::default());
+        let backend = FakeBackend::mockup(Default::default()).remove(0);
+        for snapshot in &backend.data().resources {
+            store.apply(BackendEvent::Upsert(snapshot.clone()));
+        }
+        let (mut shell, _) = Shell::boot(
+            store.clone(),
+            backend.id(),
+            Some(Workspace::Examples(
+                vec![Arc::new(dockyard_compose::DemoServices)],
+                None,
+            )),
+            None,
+        );
+        let _ = shell.update(Message::Refresh {
+            resources: true,
+            logs: false,
+            stats: false,
+        });
+        let redis = store
+            .by_kind(&backend.id(), ResourceKind::Container)
+            .into_iter()
+            .find(|id| store.get(id).is_some_and(|s| s.name == "dev-stack-redis-1"))
+            .unwrap();
+        let image = store
+            .by_kind(&backend.id(), ResourceKind::Image)
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(shell.has_definition(&redis));
+        assert!(!shell.has_definition(&image));
+
+        // Switch away to Dockerfile tab and show inspector on compact pane, then jump via ShowDefinition.
+        let _ = shell.update(Message::Editor(editor::Message::Select(1)));
+        assert_eq!(shell.editor.as_ref().unwrap().active_tab(), 1);
+        shell.prefer_inspector = true;
+        let _ = shell.update(Message::ShowDefinition(redis.clone()));
+        assert!(!shell.prefer_inspector);
+        assert_eq!(shell.editor.as_ref().unwrap().active_tab(), 0);
+
+        // Double-click the redis row in Services tree while viewing tab 1.
+        let _ = shell.update(Message::Editor(editor::Message::Select(1)));
+        shell.prefer_inspector = true;
+        let _ = shell.update(Message::Tree(tree::Message::Filter("redis".into())));
+        assert_eq!(shell.tree.update(tree::Message::Select(0)), None);
+        // Locate the redis row index in the unfiltered tree.
+        let _ = shell.update(Message::Tree(tree::Message::ClearFilter));
+        let redis_idx = (0..20)
+            .find(|&i| matches!(shell.tree.update(tree::Message::Select(i)), Some(tree::Action::Select(ref id)) if id == &redis))
+            .unwrap();
+        // Reset last_click so the next two clicks simulate a clean double-click.
+        let _ = shell.update(Message::Tree(tree::Message::ClearFilter));
+        let _ = shell.update(Message::Tree(tree::Message::Select(redis_idx)));
+        assert!(shell.prefer_inspector);
+        let _ = shell.update(Message::Tree(tree::Message::Select(redis_idx)));
+        assert!(!shell.prefer_inspector);
+        assert_eq!(shell.editor.as_ref().unwrap().active_tab(), 0);
     }
 }

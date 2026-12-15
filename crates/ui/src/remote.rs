@@ -98,6 +98,34 @@ impl Preview {
         })
     }
 
+    fn find_definition_tab(&self, target: &ResourceId) -> Option<usize> {
+        let matches = |index: usize| {
+            self.tabs[index]
+                .editor
+                .as_ref()
+                .is_some_and(|e| e.has_definition(target))
+        };
+        if let Some(active) = self.active
+            && matches(active)
+        {
+            return Some(active);
+        }
+        (0..self.tabs.len()).find(|&i| Some(i) != self.active && matches(i))
+    }
+
+    pub fn has_definition(&self, target: &ResourceId) -> bool {
+        self.find_definition_tab(target).is_some()
+    }
+
+    pub fn focus_definition(&mut self, target: &ResourceId) -> Option<Task<Message>> {
+        let index = self.find_definition_tab(target)?;
+        self.activate(index);
+        let p = &mut self.tabs[index];
+        let request = p.request;
+        let task = p.editor.as_mut()?.focus_definition(target)?;
+        Some(task.map(move |m| Message::Editor(request, m)))
+    }
+
     pub fn reload(&mut self, store: &Store) {
         if self.can_reload(store)
             && let Some(index) = self.active
@@ -911,5 +939,44 @@ mod tests {
         assert!(!f.preview.tabs[1].pending);
         assert!(f.preview.tabs[1].errors.is_empty());
         assert!(f.preview.tabs[1].editor.is_some());
+    }
+
+    #[test]
+    fn focus_definition_activates_stack_file_and_jumps_to_service() {
+        let mut f = fixture();
+        let other = f.add_project("other");
+        f.preview.select(&f.store, &f.project.clone());
+        let req_main = f.rx.try_recv().unwrap().id;
+        f.store.apply(BackendEvent::ComposeFiles(
+            req_main,
+            vec![
+                ComposeFile {
+                    path: "/app/compose.yml".into(),
+                    source: Ok("services:\n  api: {}\n".into()),
+                },
+                ComposeFile {
+                    path: "/app/override.yml".into(),
+                    source: Ok("services:\n  postgres:\n    image: postgres\n".into()),
+                },
+            ],
+        ));
+        f.store.apply(BackendEvent::CommandDone(req_main, Ok(())));
+        f.preview.refresh(&f.store, false);
+        f.send(Message::Pin(0));
+
+        f.preview.select(&f.store, &other);
+        let req_other = f.rx.try_recv().unwrap().id;
+        f.answer(req_other);
+        assert_eq!(f.preview.active, Some(1));
+
+        let postgres = ResourceId::new(
+            &f.backend,
+            ResourceKind::ComposeService,
+            "dev-stack/postgres",
+        );
+        assert!(f.preview.has_definition(&postgres));
+        assert!(f.preview.focus_definition(&postgres).is_some());
+        assert_eq!(f.preview.active, Some(0));
+        assert_eq!(f.preview.tabs[0].editor.as_ref().unwrap().active_tab(), 1);
     }
 }

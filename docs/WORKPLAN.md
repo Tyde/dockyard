@@ -105,6 +105,8 @@ The other workstreams below remain longer-term goals.
       10-minute lookback, child-process OOM findings and immediate restart-loop detection.
 - [x] Conflict-checked atomic Save (Cmd/Ctrl+S) and confirmed single-service `Recreate` for
       local `--compose` files, completing the OOM → `mem_limit` fix → save → recreate flow.
+- [x] Bidirectional Compose jump-to-definition from Services double-click and inspector "Show in
+      Compose" across local, demo and multi-file SSH Compose preview tabs.
 
 ## Phase 3: features that cross workstreams
 Inline status, diagnostics with quick fixes, live-vs-file diff, jump to definition. Each is a
