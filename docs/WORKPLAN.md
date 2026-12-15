@@ -3,7 +3,7 @@
 ## Session handoff
 
 Phase 1 is complete. Phase 2 continues with Docker and Compose. Keep Kubernetes on hold.
-The latest implementation commit is `ee868c2` on local `main`. Check `git status --short --branch`
+The latest implementation commit is `791362f` on local `main`. Check `git status --short --branch`
 and `git log -5 --oneline` for newer work. The workflow file exists but there is no remote or active CI.
 
 - Start with [CLAUDE.md](../CLAUDE.md), the [current UI](UI-SPEC.md#current-docker-ui) and
