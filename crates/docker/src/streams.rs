@@ -219,30 +219,43 @@ fn detect_level(text: &str) -> Option<(LogLevel, Option<&'static str>)> {
             let at = from + found;
             from = at + key.len();
             let after = &lower[from..];
-            let value = if key != "severity"
+            if key != "severity"
                 && at
                     .checked_sub(1)
                     .is_none_or(|i| !bytes[i].is_ascii_alphanumeric())
                 && let Some(v) = after.strip_prefix('=')
             {
-                v
+                let word: String = v.chars().take_while(char::is_ascii_alphabetic).collect();
+                if let Some(level) = word_level(&word) {
+                    consider(at, level, None);
+                    break;
+                }
             } else if at > 0
                 && bytes[at - 1] == b'"'
                 && let Some(v) = after.strip_prefix('"')
                 && let Some(v) = v.trim_start().strip_prefix(':')
-                && let Some(v) = v.trim_start().strip_prefix('"')
             {
-                v
-            } else {
-                continue;
-            };
-            let word: String = value
-                .chars()
-                .take_while(char::is_ascii_alphabetic)
-                .collect();
-            if let Some(level) = word_level(&word) {
-                consider(at, level, None);
-                break;
+                let v = v.trim_start();
+                if let Some(quoted) = v.strip_prefix('"') {
+                    let word: String = quoted
+                        .chars()
+                        .take_while(char::is_ascii_alphabetic)
+                        .collect();
+                    if let Some(level) = word_level(&word) {
+                        consider(at, level, None);
+                        break;
+                    }
+                } else if key != "severity" {
+                    let digits: String = v.chars().take_while(char::is_ascii_digit).collect();
+                    let next = v.as_bytes().get(digits.len()).copied();
+                    if !digits.is_empty()
+                        && next.is_none_or(|b| matches!(b, b',' | b'}' | b' ' | b'\t'))
+                        && let Some(level) = pino_level(&digits)
+                    {
+                        consider(at, level, None);
+                        break;
+                    }
+                }
             }
         }
     }
@@ -290,13 +303,26 @@ fn detect_level(text: &str) -> Option<(LogLevel, Option<&'static str>)> {
     best.map(|(_, level, tag)| (level, tag))
 }
 
+fn pino_level(digits: &str) -> Option<LogLevel> {
+    Some(match digits {
+        "10" => LogLevel::Trace,
+        "20" => LogLevel::Debug,
+        "30" => LogLevel::Info,
+        "40" => LogLevel::Warn,
+        "50" | "60" => LogLevel::Error,
+        _ => return None,
+    })
+}
+
 fn word_level(word: &str) -> Option<LogLevel> {
     Some(match word {
-        "trace" => LogLevel::Trace,
-        "debug" => LogLevel::Debug,
-        "info" | "notice" => LogLevel::Info,
-        "warn" | "warning" => LogLevel::Warn,
-        "error" | "err" | "fatal" | "critical" | "crit" | "panic" => LogLevel::Error,
+        "trace" | "trc" => LogLevel::Trace,
+        "debug" | "dbg" => LogLevel::Debug,
+        "info" | "inf" | "notice" => LogLevel::Info,
+        "warn" | "wrn" | "warning" => LogLevel::Warn,
+        "error" | "err" | "fatal" | "ftl" | "critical" | "crit" | "panic" | "pnc" => {
+            LogLevel::Error
+        }
         _ => return None,
     })
 }
@@ -395,6 +421,33 @@ mod tests {
         assert_eq!(level("plain text"), (Info, None));
         assert_eq!(level("[info] then ERROR later").0, Info);
         assert_eq!(detect_level("plain text"), None);
+    }
+
+    #[test]
+    fn detects_zerolog_and_pino_numeric_levels() {
+        use LogLevel::*;
+        assert_eq!(
+            level("2026-11-20T16:47:41Z INF Request address=172.20.0.3:35022").0,
+            Info
+        );
+        assert_eq!(level("2026-11-20T16:47:41Z WRN slow query").0, Warn);
+        assert_eq!(level("2026-11-20T16:47:41Z FTL crash").0, Error);
+        assert_eq!(level("2026-11-20T16:47:41Z DBG detail").0, Debug);
+        assert_eq!(level("2026-11-20T16:47:41Z TRC wire").0, Trace);
+
+        assert_eq!(level(r#"{"level":10,"msg":"trc"}"#).0, Trace);
+        assert_eq!(level(r#"{"level":20,"msg":"dbg"}"#).0, Debug);
+        assert_eq!(level(r#"{"level":30,"msg":"ok"}"#).0, Info);
+        assert_eq!(level(r#"{"level":40,"msg":"slow"}"#).0, Warn);
+        assert_eq!(level(r#"{"level":50,"msg":"boom"}"#).0, Error);
+        assert_eq!(level(r#"{"level":60,"msg":"fatal"}"#).0, Error);
+        assert_eq!(detect_level(r#"{"level":35,"msg":"x"}"#), None);
+        // Numeric level near the start wins even when severity appears past LEVEL_WINDOW.
+        let long = format!(
+            r#"{{"level":50,"padding":"{}","severity":"INFO"}}"#,
+            "x".repeat(200)
+        );
+        assert_eq!(level(&long).0, Error);
     }
 
     #[test]
