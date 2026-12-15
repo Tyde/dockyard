@@ -23,7 +23,7 @@ case "$path" in
     */version*) body='{"ApiVersion":"1.47","Version":"27.3.1"}' ;;
     */info*|*/volumes*) body='{}' ;;
     */containers/json*) body='[{"Id":"aaa"}]' ;;
-    */containers/aaa/json*) body='{"Id":"aaa","Name":"/api","State":{"Running":false,"Status":"exited","ExitCode":0}}' ;;
+    */containers/aaa/json*) body='{"Id":"aaa","Name":"/api","RestartCount":0,"State":{"Running":false,"Status":"exited","ExitCode":0}}' ;;
     */networks*|*/images/json*) body='[]' ;;
     */events*|*/logs*) read -r rest; exit 0 ;;
     *) exit 3 ;;
