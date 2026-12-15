@@ -8,10 +8,22 @@ const WORKING_DIR: &str = "com.docker.compose.project.working_dir";
 const MAX_PATHS: usize = 12;
 const MAX_PATH_BYTES: usize = 4096;
 
+pub(super) struct Discovered {
+    pub paths: Vec<String>,
+    pub workdir: String,
+}
+
 pub(super) fn discover(
     project: &ResourceId,
     inventory: &HashMap<ResourceId, ResourceSnapshot>,
 ) -> Result<Vec<String>, BackendError> {
+    discover_project(project, inventory).map(|d| d.paths)
+}
+
+pub(super) fn discover_project(
+    project: &ResourceId,
+    inventory: &HashMap<ResourceId, ResourceSnapshot>,
+) -> Result<Discovered, BackendError> {
     if project.kind != ResourceKind::ComposeProject {
         return Err(BackendError::Failed(format!(
             "expected a Compose project resource, got {:?}",
@@ -38,13 +50,23 @@ pub(super) fn discover(
     }
 
     let mut candidates = Vec::new();
+    let mut workdirs = Vec::new();
     for snapshot in relevant {
+        let workdir = snapshot
+            .labels
+            .get(WORKING_DIR)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        if let Some(dir) = workdir {
+            validate_workdir(dir)?;
+            workdirs.push(dir.to_owned());
+        }
         if let Some(raw) = snapshot
             .labels
             .get(CONFIG_FILES)
             .filter(|s| !s.trim().is_empty())
         {
-            candidates.push(parse_list(raw, snapshot.labels.get(WORKING_DIR))?);
+            candidates.push(parse_list(raw, workdir)?);
         }
     }
     let Some(paths) = candidates.first() else {
@@ -59,7 +81,31 @@ pub(super) fn discover(
             project.key
         )));
     }
-    Ok(paths.clone())
+    let workdir = match workdirs.first() {
+        Some(dir) => {
+            if workdirs.iter().skip(1).any(|other| other != dir) {
+                return Err(BackendError::Failed(format!(
+                    "Compose project {} has conflicting {WORKING_DIR} labels",
+                    project.key
+                )));
+            }
+            dir.clone()
+        }
+        None => Path::new(&paths[0])
+            .parent()
+            .filter(|p| p.is_absolute())
+            .map(|p| p.to_string_lossy().into_owned())
+            .ok_or_else(|| {
+                BackendError::Failed(format!(
+                    "Compose project {} has no {WORKING_DIR} label",
+                    project.key
+                ))
+            })?,
+    };
+    Ok(Discovered {
+        paths: paths.clone(),
+        workdir,
+    })
 }
 
 fn belongs_to_project(
@@ -81,7 +127,22 @@ fn belongs_to_project(
     false
 }
 
-fn parse_list(raw: &str, working_dir: Option<&String>) -> Result<Vec<String>, BackendError> {
+fn validate_workdir(dir: &str) -> Result<(), BackendError> {
+    if dir.len() > MAX_PATH_BYTES {
+        return Err(invalid("working directory exceeds 4096 bytes"));
+    }
+    if dir.chars().any(char::is_control)
+        || !Path::new(dir).is_absolute()
+        || has_parent_traversal(Path::new(dir))
+    {
+        return Err(invalid(
+            "working directory must be an absolute path without traversal",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_list(raw: &str, working_dir: Option<&str>) -> Result<Vec<String>, BackendError> {
     if raw.chars().any(char::is_control) {
         return Err(invalid("contains a control character"));
     }
@@ -116,14 +177,7 @@ fn parse_list(raw: &str, working_dir: Option<&String>) -> Result<Vec<String>, Ba
                     "relative path {item:?} has no {WORKING_DIR} label"
                 ))
             })?;
-            if dir.chars().any(char::is_control)
-                || !Path::new(dir).is_absolute()
-                || has_parent_traversal(Path::new(dir))
-            {
-                return Err(invalid(
-                    "working directory must be an absolute path without traversal",
-                ));
-            }
+            validate_workdir(dir)?;
             PathBuf::from(dir).join(path)
         };
         let resolved = resolved.to_string_lossy().into_owned();
@@ -281,5 +335,28 @@ mod tests {
             discover(&missing, &inventory),
             Err(BackendError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn discover_project_resolves_workdir_and_rejects_conflicts() {
+        let (project, inventory) = fixture("/stacks/demo/compose.yaml", "");
+        let d = discover_project(&project, &inventory).unwrap();
+        assert_eq!(d.paths, ["/stacks/demo/compose.yaml"]);
+        assert_eq!(d.workdir, "/stacks/demo");
+
+        let (project, mut inventory) = fixture("compose.yaml", "/work/a");
+        let d = discover_project(&project, &inventory).unwrap();
+        assert_eq!(d.workdir, "/work/a");
+
+        let other = id(ResourceKind::ComposeService, "demo/db");
+        inventory.insert(
+            other.clone(),
+            row(
+                other,
+                Some(project.clone()),
+                &[(CONFIG_FILES, "compose.yaml"), (WORKING_DIR, "/work/b")],
+            ),
+        );
+        assert!(discover_project(&project, &inventory).is_err());
     }
 }

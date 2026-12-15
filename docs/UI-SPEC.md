@@ -17,17 +17,20 @@ The sections below this summary describe the target design. Use the Phase 2 chec
 - A running or healthy container can show its first published host port. Clean exits have
   a neutral ring, failures a red ring and warnings amber text. Status counts cycle through
   matching containers and open their logs. All logs returns to the combined stream.
-- On SSH, select a stack or one of its descendants to request read-only YAML in a preview
-  tab; loading another stack no longer interrupts an in-flight fetch for a kept tab. Selecting
-  images, standalone containers or hosts leaves the tabs alone. The next stack replaces the
-  preview tab unless it was kept open (double-click the tab or Keep open). At most 10 tabs stay
-  open, the least recently used kept one is closed first. Selecting an open stack
-  only activates its tab, and Reload YAML is the only way to fetch again. When a stack
+- On SSH, select a stack or one of its descendants to open its YAML in a preview tab; loading
+  another stack no longer interrupts an in-flight fetch for a kept tab. Selecting images,
+  standalone containers or hosts leaves the tabs alone. The next stack replaces the preview tab
+  unless it was kept open (double-click the tab, Keep open, or editing any file in the stack).
+  At most 10 tabs stay open, the least recently used kept one is closed first. Selecting an open
+  stack only activates its tab, and Reload YAML is the only way to fetch again. When a stack
   disappears, the host disconnects or the stack changes, the tab stays with a warning line.
   Remote files share one tab row in the editor tab style, one tab per file labelled
-  `compose.yaml · stack`. Read only and Keep open sit at the right end; × closes the stack.
-  An explicit local `--compose` file replaces the preview. Narrow windows have a toolbar
-  switch between the editor and inspector.
+  `compose.yaml · stack` (with `•` when unsaved). `Live diff · N` (when drift exists), `▲ N`
+  (when diagnostics exist), and Keep open sit at the right end of that single row; × closes the
+  stack. Saving (`Cmd/Ctrl+S` or toolbar Save) verifies the remote file matches its loaded
+  baseline before writing, and confirmed Up, `Recreate <service>` and Down apply changes on the
+  remote host. An explicit local `--compose` file replaces the SSH workspace. Narrow windows
+  have a toolbar switch between the editor and inspector.
 - Gutter arrows navigate from Compose files to Services; double-clicking a Compose project,
   service or container in Services (or choosing "Show in Compose" in the inspector) jumps back to
   its definition in the open local, demo or remote Compose tab. Compose Save (for live
@@ -60,9 +63,9 @@ The sections below this summary describe the target design. Use the Phase 2 chec
   running short-syntax `ports`) and non-optional undeployed services against deployed containers.
   Drifted fields get editor wavy warnings with "Use deployed value" quick fixes, service inlays
   show `N diff(s)` and upgrade healthy services to amber, and the inspector shows an
-  "Unapplied Compose changes" card with a "View live diff" link. Click `Live diff` in the editor
-  tab bar (or `Toggle Live Diff` in Search Everywhere) to open a grouped `- live` / `+ file` view
-  with line jumps and `Use deployed` revert buttons on editable tabs.
+  "Unapplied Compose changes" card with a "View live diff" link. Click `Live diff · N` (shown on
+  the tab row when drift exists, or use `Toggle Live Diff` in Search Everywhere) to open a grouped
+  `- live` / `+ file` view with line jumps and `Use deployed` revert buttons.
 - Right-clicking a container, Compose service, Compose project, image, volume or network in
   Services opens a clamped context menu with state-appropriate actions (`Exec shell`,
   `Start`/`Restart`/`Stop` routed through inspector confirmation, `Show logs`, `Show in Compose`,

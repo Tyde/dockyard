@@ -12,12 +12,12 @@ workflow of a JetBrains IDE (New UI, dark theme). Working name: **Dockyard**.
 
 ## Current phase
 **Phase 2–3 is active. Focus on Docker and Compose usability. Kubernetes is deferred.**
-The latest implementation milestone adds the live-vs-file Compose diff (inline drift warnings,
-the `Live diff` view with deployed-value revert on editable tabs, and inspector unapplied-changes
-cards), Services tree right-click context menus (routing lifecycle and Compose actions through
-confirmations), Search Everywhere (`Cmd/Ctrl+K`), bidirectional Compose jump-to-definition,
-conflict-checked local `--compose` saving, confirmed single-service recreate and timestamped
-Docker lifecycle events.
+The latest implementation milestone fixes the SSH tab bar (keeping one tab row with inline
+`Live diff · N` and `▲ N` indicators only when non-zero) and adds conflict-checked editing,
+saving (`Command::WriteCompose`), and confirmed Compose `Up` / `Recreate` / `Down`
+(`Command::RemoteCompose`) for remote SSH stacks (both host paths and Dockhand `/app/data/stacks/`
+containers), alongside the live-vs-file Compose diff, Services tree context menus, Search
+Everywhere (`Cmd/Ctrl+K`), and bidirectional Compose jump-to-definition.
 See [the handoff](docs/WORKPLAN.md#session-handoff) for the next suggested work and known limits.
 [Current UI behavior](docs/UI-SPEC.md#current-docker-ui) takes precedence over future mockup features.
 Update this section and the work plan when a development step finishes.
@@ -60,11 +60,15 @@ There is no git remote. The GitHub Actions workflow has not run.
 - `cargo run -p app -- --host ssh://rocky` connects over OpenSSH on macOS and Linux.
   Use an existing trusted host with non-interactive authentication and remote Docker CLI access.
   `--host` cannot be combined with `--fake`. It overrides `DOCKER_HOST` and the Docker context. Compose uses the same destination.
-- On SSH connections, select a Compose project, service or container to view its remote YAML
+- On SSH connections, select a Compose project, service or container to open its remote YAML
   in a preview tab that the next stack replaces; concurrent YAML fetches do not interrupt each
-  other. Double-click the tab or choose Keep open to keep it. Other selections leave the tabs
-  alone. Choose Reload YAML to reload. Dockyard can read host files via SSH and Dockhand stack
-  files via the Docker archive API. Pass `--compose` to use an explicit local file instead.
+  other. Double-click the tab, choose Keep open, or edit the YAML to keep it open. Other
+  selections leave the tabs alone. Choose Reload YAML to reload. Save (`Cmd/Ctrl+S` or toolbar
+  Save) conflict-checks against the loaded baseline and writes atomically over SSH (or via the
+  Docker archive API for Dockhand `/app/data/stacks/` stacks), then enables confirmed Up,
+  `Recreate <service>` and Down on the remote host. Dockyard keeps remote YAML on a single tab
+  row, showing `Live diff · N` and `▲ N` inline only when issues or drift exist. Pass `--compose`
+  to use an explicit local file instead.
 - Single-container Compose services use one tree row. Select it for the container inspector, or
   double-click a Compose project, service or container (or click "Show in Compose" in the
   inspector) to jump to its line in the open Compose tab. Expand a replicated service to inspect

@@ -16,7 +16,10 @@ pub mod ids;
 pub mod store;
 
 pub use backend::Backend;
-pub use command::{Command, CommandEnvelope, ExecOpts, LogOpts, ManifestRef, ProjectRef};
+pub use command::{
+    Command, CommandEnvelope, ComposeWrite, ExecOpts, LogOpts, ManifestRef, ProjectRef,
+    RemoteComposeAction,
+};
 pub use event::{
     BackendError, BackendEvent, ComposeFile, ConnState, EventSink, LifecycleEvent, LifecycleKind,
     LogLevel, LogLine, LogStream, ResourceSnapshot, SinkClosed, StatsSample,

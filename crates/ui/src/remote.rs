@@ -1,11 +1,11 @@
-//! SSH stack previews are separate from the editable local Compose workspace.
-//! They behave like preview tabs: one replaceable tab, any number of pinned ones.
+//! SSH stack editors are separate from the local `--compose` workspace.
+//! They behave like preview tabs until pinned or edited: one replaceable tab, any number of pinned ones.
 use crate::{
-    T, color, editor, ghost_button_style, h_divider, link_button_style, shell::DockerActions,
-    tooltip_box,
+    T, color, compose, editor, font_ui_medium, ghost_button_style, h_divider, link_button_style,
+    shell::DockerActions, tooltip_box,
 };
 use dockyard_core::{
-    Command, CommandEnvelope, CommandId, ConnState, ResourceId, ResourceKind, Store,
+    Command, CommandEnvelope, CommandId, ComposeWrite, ConnState, ResourceId, ResourceKind, Store,
 };
 use dockyard_editor::Provider;
 use iced::{
@@ -44,6 +44,12 @@ pub(crate) struct Preview {
     clock: u64,
     last_click: Option<(CommandId, std::time::Instant)>,
 }
+struct PendingSave {
+    request: CommandId,
+    file: usize,
+    content: String,
+}
+
 struct Project {
     id: ResourceId,
     version: u64,
@@ -57,6 +63,9 @@ struct Project {
     activated: u64,
     errors: Vec<String>,
     editor: Option<editor::Editor>,
+    baselines: Vec<String>,
+    saving: Option<PendingSave>,
+    controls: compose::Controls,
 }
 
 fn project(store: &Store, selected: &ResourceId) -> Option<ResourceId> {
@@ -97,8 +106,126 @@ impl Preview {
     }
     pub fn can_reload(&self, store: &Store) -> bool {
         self.current().is_some_and(|p| {
-            !p.pending && connected(store, &p.id) && store.first_seen_version(&p.id).is_some()
+            !p.pending
+                && p.saving.is_none()
+                && !p.controls.busy()
+                && connected(store, &p.id)
+                && store.first_seen_version(&p.id).is_some()
         })
+    }
+
+    pub fn active_controls(&self) -> Option<&compose::Controls> {
+        let p = self.current()?;
+        p.editor.as_ref().map(|_| &p.controls)
+    }
+
+    pub fn active_dirty(&self) -> bool {
+        self.current()
+            .and_then(|p| p.editor.as_ref())
+            .is_some_and(editor::Editor::active_dirty)
+    }
+
+    pub fn any_dirty(&self) -> bool {
+        self.current()
+            .and_then(|p| p.editor.as_ref())
+            .is_some_and(editor::Editor::any_dirty)
+    }
+
+    pub fn busy(&self) -> bool {
+        self.current()
+            .is_some_and(|p| p.saving.is_some() || p.controls.busy())
+    }
+
+    pub fn can_save(&self, store: &Store) -> bool {
+        self.current().is_some_and(|p| {
+            !p.pending
+                && p.saving.is_none()
+                && !p.controls.busy()
+                && connected(store, &p.id)
+                && store.first_seen_version(&p.id).is_some()
+                && p.editor.as_ref().is_some_and(editor::Editor::active_dirty)
+        })
+    }
+
+    pub fn save_active(&mut self, store: &Store) {
+        if !self.can_save(store) {
+            return;
+        }
+        let Some(index) = self.active else {
+            return;
+        };
+        let p = &mut self.tabs[index];
+        let Some(editor) = &p.editor else {
+            return;
+        };
+        let file = editor.active_tab();
+        let Some(expected) = p.baselines.get(file).cloned() else {
+            return;
+        };
+        let path = editor.active_name().to_owned();
+        let content = editor.active_text().to_owned();
+        let request = crate::next_command_id();
+        let short = path.rsplit('/').next().unwrap_or(&path).to_owned();
+        match self.docker.commands.try_send(CommandEnvelope {
+            id: request,
+            cmd: Command::WriteCompose(ComposeWrite {
+                project: p.id.clone(),
+                path,
+                expected,
+                content: content.clone(),
+            }),
+        }) {
+            Ok(()) => {
+                p.saving = Some(PendingSave {
+                    request,
+                    file,
+                    content,
+                });
+                p.controls.saving(&short);
+            }
+            Err(err) => {
+                p.controls
+                    .save_failed(format!("Could not send request · {err}"));
+            }
+        }
+    }
+
+    pub fn update_controls(&mut self, msg: compose::Message, enabled: bool) {
+        if let Some(index) = self.active
+            && let Some(p) = self.tabs.get_mut(index)
+        {
+            p.controls.update(msg, enabled);
+        }
+    }
+
+    pub fn issues(&self) -> Option<(String, Vec<(usize, String)>)> {
+        self.current()?.editor.as_ref()?.issues()
+    }
+
+    pub fn fix_index(&self, prefix: &str) -> Option<usize> {
+        self.current()?.editor.as_ref()?.fix_index(prefix)
+    }
+
+    pub fn focus_diagnostic(&mut self, prefix: &str, store: &Store) -> Option<Task<Message>> {
+        let index = self.active?;
+        let p = self.tabs.get_mut(index)?;
+        let request = p.request;
+        let task = p
+            .editor
+            .as_mut()?
+            .focus_diagnostic(prefix, store, &p.id.backend)?;
+        Some(task.map(move |m| Message::Editor(request, m)))
+    }
+
+    pub fn focus_problem(&mut self, problem: usize, store: &Store) -> Option<Task<Message>> {
+        let index = self.active?;
+        let p = self.tabs.get_mut(index)?;
+        let request = p.request;
+        let task =
+            p.editor
+                .as_mut()?
+                .update(editor::Message::Problem(problem), store, &p.id.backend);
+        Some(task.map(move |m| Message::Editor(request, m)))
     }
 
     fn find_definition_tab(&self, target: &ResourceId) -> Option<usize> {
@@ -286,7 +413,7 @@ impl Preview {
             return;
         }
         let tab = Project {
-            id,
+            id: id.clone(),
             version: 0,
             request: crate::next_command_id(),
             pending: false,
@@ -296,6 +423,13 @@ impl Preview {
             activated: 0,
             errors: vec![],
             editor: None,
+            baselines: Vec::new(),
+            saving: None,
+            controls: compose::Controls::new_remote(
+                id.clone(),
+                id.key.clone(),
+                self.docker.commands.clone(),
+            ),
         };
         let index = if let Some(i) = self.tabs.iter().position(|p| !p.pinned) {
             store.forget_compose(self.tabs[i].request);
@@ -320,8 +454,34 @@ impl Preview {
         }
     }
 
-    pub fn refresh(&mut self, store: &Store, resources: bool) {
-        for p in &mut self.tabs {
+    pub fn refresh(&mut self, store: &Store, resources: bool) -> Option<compose::Focus> {
+        let mut focus = None;
+        for (idx, p) in self.tabs.iter_mut().enumerate() {
+            if let Some(save) = &p.saving
+                && let Some(result) = store.command_result(save.request)
+            {
+                let save = p.saving.take().unwrap();
+                match result {
+                    Ok(()) => {
+                        if let Some(slot) = p.baselines.get_mut(save.file) {
+                            *slot = save.content;
+                        }
+                        if let Some(editor) = &mut p.editor {
+                            editor.mark_tab_saved(save.file);
+                            editor.refresh(store, &p.id.backend);
+                        }
+                        p.controls.saved();
+                    }
+                    Err(err) => {
+                        p.controls.save_failed(err.to_string());
+                    }
+                }
+            }
+            let tab_focus = p.controls.refresh(store);
+            if Some(idx) == self.active && tab_focus.is_some() {
+                focus = tab_focus;
+            }
+
             let present = store.first_seen_version(&p.id);
             let online = connected(store, &p.id);
             if present.is_none() || !online {
@@ -353,6 +513,7 @@ impl Preview {
                     }
                 }
                 if !sources.is_empty() {
+                    p.baselines = sources.iter().map(|(_, s)| s.clone()).collect();
                     let mut editor =
                         editor::Editor::remote(sources, vec![(self.provider)(p.id.key.clone())]);
                     editor.refresh(store, &p.id.backend);
@@ -364,6 +525,7 @@ impl Preview {
                 editor.refresh(store, &p.id.backend);
             }
         }
+        focus
     }
 
     pub fn update(&mut self, msg: Message, store: &Store) -> (Option<ResourceId>, Task<Message>) {
@@ -389,6 +551,11 @@ impl Preview {
                     p.pinned = true;
                 }
             }
+            Message::Editor(id, editor::Message::Save) => {
+                if self.tabs.iter().any(|p| p.request == id) {
+                    self.save_active(store);
+                }
+            }
             Message::Editor(id, msg) => {
                 if let Some(p) = self.tabs.iter_mut().find(|p| p.request == id)
                     && let Some(editor) = &mut p.editor
@@ -396,12 +563,13 @@ impl Preview {
                     if let editor::Message::Inspect(target) = msg {
                         return (Some(target), Task::none());
                     }
-                    return (
-                        None,
-                        editor
-                            .update(msg, store, &p.id.backend)
-                            .map(move |m| Message::Editor(id, m)),
-                    );
+                    let task = editor
+                        .update(msg, store, &p.id.backend)
+                        .map(move |m| Message::Editor(id, m));
+                    if editor.any_dirty() {
+                        p.pinned = true;
+                    }
+                    return (None, task);
                 }
             }
         }
@@ -439,8 +607,13 @@ impl Preview {
                 }
                 label = label.push(file_text);
                 if name.is_some() {
+                    let dirty_mark = if p.editor.as_ref().is_some_and(|e| e.tab_dirty(file)) {
+                        "  •"
+                    } else {
+                        ""
+                    };
                     label = label.push(
-                        text(format!(" · {}", shorten(&p.id.key, MAX_STACK)))
+                        text(format!(" · {}{dirty_mark}", shorten(&p.id.key, MAX_STACK)))
                             .size(T.fonts.ui_size)
                             .color(color(if active {
                                 T.text.secondary
@@ -503,22 +676,66 @@ impl Preview {
                 );
             }
         }
-        let mut controls = row![
-            text("Read only")
-                .size(T.fonts.log_size)
-                .color(color(T.text.muted))
-        ]
-        .spacing(U * 2.)
-        .align_y(iced::Alignment::Center);
-        if let (Some(index), Some(p)) = (self.active, self.current())
-            && !p.pinned
-        {
-            controls = controls.push(
-                button(text("Keep open").size(T.fonts.log_size))
-                    .padding([U, U * 2.])
-                    .style(link_button_style(T.text.link_on_panel))
-                    .on_press(Message::Pin(index)),
-            );
+        let mut controls = row![].spacing(U * 1.5).align_y(iced::Alignment::Center);
+        if let (Some(index), Some(p)) = (self.active, self.current()) {
+            if let Some(editor) = &p.editor {
+                let diff_count = editor.diff_count();
+                let showing_diff = editor.showing_diff();
+                if diff_count > 0 || showing_diff {
+                    let diff_label = if diff_count > 0 {
+                        format!("Live diff · {diff_count}")
+                    } else {
+                        "Live diff".to_owned()
+                    };
+                    let diff_color = if showing_diff {
+                        T.text.on_accent
+                    } else if diff_count > 0 {
+                        T.status.warn
+                    } else {
+                        T.text.secondary
+                    };
+                    controls = controls.push(tooltip(
+                        button(
+                            text(diff_label)
+                                .size(T.fonts.log_size)
+                                .font(font_ui_medium())
+                                .color(color(diff_color)),
+                        )
+                        .padding([U, U * 2.])
+                        .style(ghost_button_style(showing_diff))
+                        .on_press(Message::Editor(p.request, editor::Message::ToggleDiff)),
+                        tooltip_box("Compare Compose file against deployed containers"),
+                        tooltip::Position::Bottom,
+                    ));
+                }
+                let diag_count = editor.diagnostics_count();
+                if diag_count > 0 {
+                    controls = controls.push(tooltip(
+                        button(
+                            text(format!("▲ {diag_count}"))
+                                .size(T.fonts.log_size)
+                                .font(font_ui_medium())
+                                .color(color(T.status.warn)),
+                        )
+                        .padding([U, U * 2.])
+                        .style(ghost_button_style(false))
+                        .on_press(Message::Editor(
+                            p.request,
+                            editor::Message::Problem(editor.problem_index()),
+                        )),
+                        tooltip_box("Jump to next issue"),
+                        tooltip::Position::Bottom,
+                    ));
+                }
+            }
+            if !p.pinned {
+                controls = controls.push(
+                    button(text("Keep open").size(T.fonts.log_size))
+                        .padding([U, U * 2.])
+                        .style(link_button_style(T.text.link_on_panel))
+                        .on_press(Message::Pin(index)),
+                );
+            }
         }
         column![
             row![
@@ -1059,5 +1276,90 @@ mod tests {
         assert!(f.preview.focus_definition(&postgres).is_some());
         assert_eq!(f.preview.active, Some(0));
         assert_eq!(f.preview.tabs[0].editor.as_ref().unwrap().active_tab(), 1);
+    }
+
+    #[test]
+    fn editing_remote_tab_auto_pins_saves_with_baseline_and_runs_compose() {
+        use iced::widget::text_editor::{Action, Edit};
+        let mut f = fixture();
+        f.preview.select(&f.store, &f.project.clone());
+        let req = f.rx.try_recv().unwrap().id;
+        let initial = "services:\n  api:\n    image: shop/api:1.14.2\n".to_owned();
+        f.store.apply(BackendEvent::ComposeFiles(
+            req,
+            vec![ComposeFile {
+                path: "/app/compose.yml".into(),
+                source: Ok(initial.clone()),
+            }],
+        ));
+        f.store.apply(BackendEvent::CommandDone(req, Ok(())));
+        f.preview.refresh(&f.store, false);
+        assert!(!f.preview.tabs[0].pinned);
+        assert!(!f.preview.active_dirty());
+
+        // Editing auto-pins the tab and marks it dirty.
+        f.send(Message::Editor(
+            req,
+            editor::Message::Action(Action::Edit(Edit::Paste(Arc::new("# edited\n".into())))),
+        ));
+        assert!(f.preview.tabs[0].pinned);
+        assert!(f.preview.active_dirty());
+        assert!(f.preview.can_save(&f.store));
+
+        // Saving dispatches WriteCompose with exact baseline and clears dirty on Ok(()).
+        f.preview.save_active(&f.store);
+        let save_cmd = f.rx.try_recv().unwrap();
+        let edited = format!("# edited\n{initial}");
+        assert_eq!(
+            save_cmd.cmd,
+            Command::WriteCompose(ComposeWrite {
+                project: f.project.clone(),
+                path: "/app/compose.yml".into(),
+                expected: initial,
+                content: edited.clone(),
+            })
+        );
+        assert!(f.preview.busy());
+        f.store
+            .apply(BackendEvent::CommandDone(save_cmd.id, Ok(())));
+        f.preview.refresh(&f.store, false);
+        assert!(!f.preview.busy());
+        assert!(!f.preview.active_dirty());
+        assert_eq!(f.preview.tabs[0].baselines[0], edited);
+
+        // Failed save preserves dirty state so edits are never lost.
+        f.send(Message::Editor(
+            req,
+            editor::Message::Action(Action::Edit(Edit::Paste(Arc::new("# v2\n".into())))),
+        ));
+        f.preview.save_active(&f.store);
+        let fail_cmd = f.rx.try_recv().unwrap();
+        f.store.apply(BackendEvent::CommandDone(
+            fail_cmd.id,
+            Err(dockyard_core::BackendError::Failed("conflict".into())),
+        ));
+        f.preview.refresh(&f.store, false);
+        assert!(f.preview.active_dirty());
+        f.send(Message::Editor(req, editor::Message::Undo));
+        assert!(!f.preview.active_dirty());
+
+        // Remote Compose Recreate confirms and dispatches Command::RemoteCompose.
+        f.preview
+            .update_controls(compose::Message::Recreate("api".into()), true);
+        f.preview.update_controls(compose::Message::Confirm, true);
+        let compose_cmd = f.rx.try_recv().unwrap();
+        assert_eq!(
+            compose_cmd.cmd,
+            Command::RemoteCompose(
+                f.project.clone(),
+                dockyard_core::RemoteComposeAction::Recreate("api".into()),
+            )
+        );
+        f.store
+            .apply(BackendEvent::CommandDone(compose_cmd.id, Ok(())));
+        assert_eq!(
+            f.preview.refresh(&f.store, false),
+            Some(compose::Focus::Service("dev-stack".into(), "api".into()))
+        );
     }
 }

@@ -43,6 +43,33 @@ pub struct ManifestRef {
     pub namespace: Option<String>,
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposeWrite {
+    pub project: ResourceId,
+    pub path: String,
+    pub expected: String,
+    pub content: String,
+}
+
+impl std::fmt::Debug for ComposeWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ComposeWrite")
+            .field("project", &self.project)
+            .field("path", &self.path)
+            .field("expected_bytes", &self.expected.len())
+            .field("content_bytes", &self.content.len())
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", content = "service", rename_all = "snake_case")]
+pub enum RemoteComposeAction {
+    Up,
+    Recreate(String),
+    Down,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "args", rename_all = "snake_case")]
 pub enum Command {
@@ -58,6 +85,8 @@ pub enum Command {
     FollowLogs(ResourceId, LogOpts),
     UnfollowLogs(ResourceId),
     ReadCompose(ResourceId),
+    WriteCompose(ComposeWrite),
+    RemoteCompose(ResourceId, RemoteComposeAction),
     ComposeUp(ProjectRef, Vec<String>),
     ComposeDown(ProjectRef),
     Apply(ManifestRef),
@@ -74,6 +103,7 @@ impl Command {
             | Command::Stop(id)
             | Command::Restart(id)
             | Command::ReadCompose(id)
+            | Command::RemoteCompose(id, _)
             | Command::Remove(id)
             | Command::Exec(id, _)
             | Command::FollowLogs(id, _)
@@ -81,6 +111,7 @@ impl Command {
             | Command::Scale(id, _)
             | Command::RolloutRestart(id)
             | Command::RolloutUndo(id) => Some(id),
+            Command::WriteCompose(write) => Some(&write.project),
             Command::ExecInput(..)
             | Command::ExecResize(..)
             | Command::ExecClose(_)
@@ -135,5 +166,38 @@ mod tests {
         };
         let json = serde_json::to_string(&env).unwrap();
         assert_eq!(serde_json::from_str::<CommandEnvelope>(&json).unwrap(), env);
+    }
+
+    #[test]
+    fn write_compose_redacts_source_in_debug_and_roundtrips() {
+        let project = ResourceId::new(
+            &BackendId("docker:ssh://rocky".into()),
+            ResourceKind::ComposeProject,
+            "immich",
+        );
+        let write = ComposeWrite {
+            project: project.clone(),
+            path: "/app/data/stacks/immich/compose.yaml".into(),
+            expected: "SECRET_EXPECTED_TOKEN=abc".into(),
+            content: "SECRET_NEW_TOKEN=xyz".into(),
+        };
+        let dbg = format!("{write:?}");
+        assert!(!dbg.contains("SECRET_EXPECTED_TOKEN"));
+        assert!(!dbg.contains("SECRET_NEW_TOKEN"));
+        assert!(dbg.contains("expected_bytes"));
+        assert!(dbg.contains("content_bytes"));
+
+        let write_cmd = Command::WriteCompose(write);
+        assert_eq!(write_cmd.target(), Some(&project));
+        let json = serde_json::to_string(&write_cmd).unwrap();
+        assert_eq!(serde_json::from_str::<Command>(&json).unwrap(), write_cmd);
+
+        let remote_cmd = Command::RemoteCompose(
+            project.clone(),
+            RemoteComposeAction::Recreate("redis".into()),
+        );
+        assert_eq!(remote_cmd.target(), Some(&project));
+        let json = serde_json::to_string(&remote_cmd).unwrap();
+        assert_eq!(serde_json::from_str::<Command>(&json).unwrap(), remote_cmd);
     }
 }

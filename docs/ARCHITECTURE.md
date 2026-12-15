@@ -246,6 +246,17 @@ If the server is absent or exits, the editor keeps local highlighting and diagno
   `restart_count`, `restart_max_retries`, `exit_code`, `oom_killed`, `finished_at`,
   `state_error`, `health_status`, `health_failing_streak` and `health_last_output` (at most
   512 bytes).
+- Phase 2–3 editable SSH Compose stacks add `WriteCompose(ComposeWrite)` (carrying `project`,
+  `path`, `expected`, and `content`, with custom `Debug` redacting both YAML strings) and
+  `RemoteCompose(ResourceId, RemoteComposeAction)` (`Up`, `Recreate(service)`, `Down`).
+  `DockerBackend` serializes writes and Compose runs under a single-permit semaphore and answers
+  every command with `CommandDone` (or `Disconnected` on drop). `WriteRequest` verifies `path`
+  is in `compose_paths::discover`, enforces the 1 MiB limit, and either conflict-checks with POSIX
+  `cksum` and atomically replaces the file via a fixed SSH `WRITE_SCRIPT` over stdin, or
+  downloads, byte-compares, and uploads a single regular GNU tar member via Docker’s archive API
+  for Dockhand `/app/data/stacks/` paths. `ComposeRequest` validates project/service names and
+  `working_dir` (`compose_paths::discover_project`), then runs `docker compose` via a fixed SSH
+  `COMPOSE_SCRIPT` or non-TTY Docker exec in Dockhand.
 - Phase 2 SSH Compose previews add `ReadCompose(ResourceId)` for a Compose project and
   `ComposeFiles(CommandId, Vec<ComposeFile>)` before `CommandDone`. Each file carries its
   path and either UTF-8 source or an error. The store keeps a per-command Compose inbox keyed

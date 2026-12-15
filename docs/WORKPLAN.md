@@ -4,7 +4,7 @@
 
 Phase 1 is complete. Phase 2 continues with Docker and Compose, and Phase 3 cross-workstream
 features have started. Keep Kubernetes on hold.
-The latest commit before this milestone is `f6cccc7` on local `main`. Check `git status --short --branch`
+The latest commit before this milestone is `f975a4a` on local `main`. Check `git status --short --branch`
 and `git log -5 --oneline` for newer work. The workflow file exists but there is no remote or active CI.
 
 - Start with [CLAUDE.md](../CLAUDE.md), the [current UI](UI-SPEC.md#current-docker-ui) and
@@ -23,9 +23,14 @@ and `git log -5 --oneline` for newer work. The workflow file exists but there is
   Problems lists container findings (errors first) and the open local Compose tab's issues
   with file and line. Rows select the container or jump to the issue. The Problems header does
   not list shell tabs; use Logs or the Terminal strip icon to return to a shell.
-- **SSH YAML tabs** follow the JetBrains preview-tab model: one preview tab, pinned tabs up to
-  ten, staleness banners instead of closing. `Store` now keeps a per-command Compose inbox
-  (with concurrent backend reads) so loading one SSH YAML tab no longer interrupts another.
+- **SSH YAML tabs & remote Compose workflow** follow the JetBrains preview-tab model on a
+  single tab row: one preview tab, pinned tabs up to ten, staleness banners instead of closing.
+  Editing any file auto-pins the tab; `Store` keeps a per-command Compose inbox (with concurrent
+  backend reads) so loading one SSH YAML tab never interrupts another. Conflict-checked atomic
+  Save (`Command::WriteCompose` via SSH `cksum` + temp-file rename or Dockhand archive upload)
+  and confirmed remote `Up` / `Recreate <service>` / `Down` (`Command::RemoteCompose`) work
+  against ordinary SSH hosts and Dockhand `/app/data/stacks/` containers. `Live diff · N` and
+  `▲ N` appear inline on the single remote tab row only when drift or issues exist.
 - **Local Compose workflow & bidirectional jump are complete.** Live `--compose` files support
   conflict-checked atomic Save (Cmd/Ctrl+S or toolbar Save, backed by `TrackedFile`) and confirmed
   single-service `Recreate <service>` (`docker compose up --detach <service>`). Double-clicking a
@@ -36,9 +41,9 @@ and `git log -5 --oneline` for newer work. The workflow file exists but there is
   containers (skipping interpolation, non-comparable forms and ports on stopped containers),
   while `crates/compose` flags non-optional undeployed services and emits `DiffEntry` items,
   `Use deployed value` quick fixes and `N diff(s)` service inlays. The editor adds a `Live diff`
-  tab view with grouped `- live` / `+ file` cards, line jumps and `Use deployed` revert (read-only
-  on SSH previews); the inspector shows an "Unapplied Compose changes" card, and Search Everywhere
-  adds `Toggle Live Diff`. Right-clicking resource rows in Services opens a clamped context menu
+  tab view with grouped `- live` / `+ file` cards, line jumps and `Use deployed` revert;
+  the inspector shows an "Unapplied Compose changes" card, and Search Everywhere adds
+  `Toggle Live Diff`. Right-clicking resource rows in Services opens a clamped context menu
   whose destructive actions route through existing inspector/Compose confirmations.
 - **Suggested next steps, pending user direction**: (1) manual native-window visual check on
   `ssh://rocky` and `--fake` for Search Everywhere, Live diff, tree context menus, single remote
@@ -52,16 +57,17 @@ and `git log -5 --oneline` for newer work. The workflow file exists but there is
   exited containers); zerolog 3-letter (`INF`/`WRN`/…) and Pino numeric (`"level":30`/…) log
   levels observed there were added to `crates/docker`. `--fake` shifts fixture start, finish and
   lifecycle times to launch time so demo exits stay recent.
-- **Current limits** — no saving in `--fake`/demo mode or remote Compose writes from SSH
-  previews, no container file browser, image build or push, or Kubernetes backend. A local
-  `--compose` file supports conflict-checked Save and single-service Recreate and can target a
-  remote Engine. Exec opens a real shell immediately on a live container.
-- At this milestone the local build, formatting, strict Clippy and 229 workspace tests passed
+- **Current limits** — no saving in `--fake`/demo mode, no container file browser, image build
+  or push, or Kubernetes backend. Both local `--compose` files and SSH Compose stacks support
+  conflict-checked Save and confirmed Up / Recreate / Down (with local `--compose` able to target
+  a remote Engine). Exec opens a real shell immediately on a live container.
+- At this milestone the local build, formatting, strict Clippy and 237 workspace tests passed
   (1 opt-in language server test ignored). All 5 Docker stand-in integration tests (`replay`,
-  `lifecycle`, `exec`) and `sh crates/docker/tests/ssh-replay.sh` passed. The read-only Rocky
-  `integration` and `compose_files` suites passed earlier at `91ace26`. Lifecycle writes and
-  interactive exec were exercised only in simulation and local stand-ins, and Search Everywhere,
-  Live diff and context menus have not had a native-window visual pass yet.
+  `lifecycle`, `exec`), the Dockhand archive/exec stand-in test, and `sh crates/docker/tests/ssh-replay.sh`
+  passed. The read-only Rocky `integration` and `compose_files` suites passed earlier at `91ace26`.
+  Lifecycle writes, remote Compose saves/applies, and interactive exec were exercised only in
+  simulation and local stand-ins, and Search Everywhere, Live diff, remote Compose editing, and
+  context menus have not had a native-window visual pass yet.
 
 ## Phase 0: contracts + framework spike (1–2 weeks)
 - [x] Cargo workspace with empty crates (see ARCHITECTURE.md § Workspace layout)
@@ -147,6 +153,10 @@ joint ticket with one named owner.
 - [x] Services tree right-click context menus (`crates/ui/src/menu.rs` + `tree.rs` + `shell.rs`)
       mirroring inspector and Compose actions with confirmation routing and keyboard navigation.
       Covered by unit tests; no native-window visual pass yet.
+- [x] Single-row SSH tab bar fix (`Live diff · N` and `▲ N` inline only when non-zero) plus
+      editable remote SSH Compose stacks (`Command::WriteCompose` and `Command::RemoteCompose`
+      over SSH and Dockhand archive/exec) with auto-pin on edit, conflict-checked Save, and
+      confirmed Up / Recreate / Down. Covered by unit and stand-in tests; no native-window pass yet.
 
 ## Phase 4: hardening
 Large clusters, slow connections, credential plugins, Windows pipes, Podman, accessibility,

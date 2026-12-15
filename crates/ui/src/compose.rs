@@ -4,7 +4,9 @@ use crate::{
     T, color, danger_button_style, font_ui_medium, font_ui_semibold, ghost_button_style, h_divider,
     primary_button_style, secondary_button_style, tooltip_box,
 };
-use dockyard_core::{Command, CommandEnvelope, CommandId, ProjectRef, Store};
+use dockyard_core::{
+    Command, CommandEnvelope, CommandId, ProjectRef, RemoteComposeAction, ResourceId, Store,
+};
 use iced::{
     Alignment, Element, Length,
     widget::{Space, button, column, container, row, text, text_input, tooltip},
@@ -46,15 +48,30 @@ enum Status {
     Error { summary: String, detail: String },
 }
 
+enum Target {
+    Local(ProjectRef),
+    Remote { id: ResourceId, name: String },
+}
+
+impl Target {
+    fn name(&self) -> &str {
+        match self {
+            Target::Local(project) => &project.name,
+            Target::Remote { name, .. } => name,
+        }
+    }
+}
+
 /// Safe, confirmation-gated Compose controls for a single project.
 pub struct Controls {
-    project: ProjectRef,
+    target: Target,
     commands: mpsc::Sender<CommandEnvelope>,
     fake: bool,
     confirmation: Option<Intent>,
     typed_project: String,
     pending: Option<CommandId>,
     pending_intent: Option<Intent>,
+    saving: bool,
     status: Status,
     just_saved: bool,
 }
@@ -62,20 +79,40 @@ pub struct Controls {
 impl Controls {
     pub fn new(project: ProjectRef, commands: mpsc::Sender<CommandEnvelope>, fake: bool) -> Self {
         Self {
-            project,
+            target: Target::Local(project),
             commands,
             fake,
             confirmation: None,
             typed_project: String::new(),
             pending: None,
             pending_intent: None,
+            saving: false,
+            status: Status::Idle,
+            just_saved: false,
+        }
+    }
+
+    pub fn new_remote(
+        id: ResourceId,
+        name: String,
+        commands: mpsc::Sender<CommandEnvelope>,
+    ) -> Self {
+        Self {
+            target: Target::Remote { id, name },
+            commands,
+            fake: false,
+            confirmation: None,
+            typed_project: String::new(),
+            pending: None,
+            pending_intent: None,
+            saving: false,
             status: Status::Idle,
             just_saved: false,
         }
     }
 
     pub fn busy(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.saving
     }
 
     pub fn has_confirmation(&self) -> bool {
@@ -83,18 +120,31 @@ impl Controls {
     }
 
     pub fn project_name(&self) -> &str {
-        &self.project.name
+        self.target.name()
+    }
+
+    pub fn saving(&mut self, file: &str) {
+        self.saving = true;
+        self.just_saved = false;
+        self.confirmation = None;
+        self.typed_project.clear();
+        self.status = Status::Pending {
+            summary: format!("Saving {file}…"),
+            detail: format!("Writing changes for project {}…", self.project_name()),
+        };
     }
 
     pub fn saved(&mut self) {
+        self.saving = false;
         self.just_saved = true;
         self.status = Status::Success {
             summary: "Saved Compose file".into(),
-            detail: format!("Saved changes for project {}.", self.project.name),
+            detail: format!("Saved changes for project {}.", self.project_name()),
         };
     }
 
     pub fn save_failed(&mut self, detail: String) {
+        self.saving = false;
         self.just_saved = false;
         self.status = Status::Error {
             summary: "Could not save Compose file".into(),
@@ -109,10 +159,10 @@ impl Controls {
         can_save: bool,
         service: Option<&str>,
     ) -> Element<'_, Message> {
-        let busy = self.pending.is_some();
+        let busy = self.busy();
         let project_pill = container(
             row![
-                text(&self.project.name)
+                text(self.project_name())
                     .size(T.fonts.log_size)
                     .font(font_ui_medium())
                     .color(color(T.text.primary)),
@@ -227,12 +277,12 @@ impl Controls {
     }
 
     pub fn banner(&self, enabled: bool, service: Option<&str>) -> Option<Element<'_, Message>> {
-        let busy = self.pending.is_some();
+        let busy = self.busy();
         if let Some(intent) = &self.confirmation {
             let is_down = matches!(intent, Intent::Down);
             let (title, impact) = match intent {
                 Intent::Up => (
-                    format!("Start project {}?", self.project.name),
+                    format!("Start project {}?", self.project_name()),
                     "Creates or recreates the project's service containers.",
                 ),
                 Intent::Recreate(service) => (
@@ -244,7 +294,7 @@ impl Controls {
                     },
                 ),
                 Intent::Down => (
-                    format!("Take down project {}?", self.project.name),
+                    format!("Take down project {}?", self.project_name()),
                     "Stops and removes the project's containers and networks. Named volumes are kept.",
                 ),
             };
@@ -305,8 +355,10 @@ impl Controls {
                     .padding([U * 1.5, U * 3.])
                     .style(confirm_style)
                     .on_press_maybe(
-                        (enabled && !busy && (!is_down || self.typed_project == self.project.name))
-                            .then_some(Message::Confirm),
+                        (enabled
+                            && !busy
+                            && (!is_down || self.typed_project == self.project_name()))
+                        .then_some(Message::Confirm),
                     ),
                 )
                 .push(
@@ -412,19 +464,17 @@ impl Controls {
     pub fn update(&mut self, msg: Message, enabled: bool) {
         match msg {
             Message::Save => {}
-            Message::Up if enabled && self.pending.is_none() => {
+            Message::Up if enabled && !self.busy() => {
                 self.confirmation = Some(Intent::Up);
                 self.status = Status::Idle;
                 self.just_saved = false;
             }
-            Message::Recreate(service)
-                if enabled && self.pending.is_none() && !service.is_empty() =>
-            {
+            Message::Recreate(service) if enabled && !self.busy() && !service.is_empty() => {
                 self.confirmation = Some(Intent::Recreate(service));
                 self.status = Status::Idle;
                 self.just_saved = false;
             }
-            Message::Down if enabled && self.pending.is_none() => {
+            Message::Down if enabled && !self.busy() => {
                 self.confirmation = Some(Intent::Down);
                 self.typed_project.clear();
                 self.status = Status::Idle;
@@ -438,16 +488,16 @@ impl Controls {
                 self.typed_project.clear();
             }
             Message::DismissStatus => {
-                if self.pending.is_none() {
+                if !self.busy() {
                     self.status = Status::Idle;
                     self.just_saved = false;
                 }
             }
-            Message::Confirm if enabled && self.pending.is_none() => {
+            Message::Confirm if enabled && !self.busy() => {
                 let Some(intent) = self.confirmation.clone() else {
                     return;
                 };
-                if matches!(intent, Intent::Down) && self.typed_project != self.project.name {
+                if matches!(intent, Intent::Down) && self.typed_project != self.project_name() {
                     return;
                 }
                 self.send(intent);
@@ -458,31 +508,34 @@ impl Controls {
 
     fn send(&mut self, intent: Intent) {
         let id = crate::next_command_id();
-        let command = match &intent {
-            Intent::Up => Command::ComposeUp(self.project.clone(), Vec::new()),
-            Intent::Recreate(service) => {
-                Command::ComposeUp(self.project.clone(), vec![service.clone()])
+        let command = match (&self.target, &intent) {
+            (Target::Local(project), Intent::Up) => Command::ComposeUp(project.clone(), Vec::new()),
+            (Target::Local(project), Intent::Recreate(service)) => {
+                Command::ComposeUp(project.clone(), vec![service.clone()])
             }
-            Intent::Down => Command::ComposeDown(self.project.clone()),
+            (Target::Local(project), Intent::Down) => Command::ComposeDown(project.clone()),
+            (Target::Remote { id, .. }, Intent::Up) => {
+                Command::RemoteCompose(id.clone(), RemoteComposeAction::Up)
+            }
+            (Target::Remote { id, .. }, Intent::Recreate(service)) => {
+                Command::RemoteCompose(id.clone(), RemoteComposeAction::Recreate(service.clone()))
+            }
+            (Target::Remote { id, .. }, Intent::Down) => {
+                Command::RemoteCompose(id.clone(), RemoteComposeAction::Down)
+            }
         };
+        let project_name = self.project_name().to_owned();
         let summary = match &intent {
-            Intent::Up => format!("Starting {}…", self.project.name),
+            Intent::Up => format!("Starting {project_name}…"),
             Intent::Recreate(service) => format!("Recreating {service}…"),
-            Intent::Down => format!("Taking down {}…", self.project.name),
+            Intent::Down => format!("Taking down {project_name}…"),
         };
         let detail = match &intent {
-            Intent::Up => format!(
-                "Waiting for Compose up to complete for {}.",
-                self.project.name
-            ),
-            Intent::Recreate(service) => format!(
-                "Waiting for Compose up to recreate {service} in {}.",
-                self.project.name
-            ),
-            Intent::Down => format!(
-                "Waiting for Compose down to complete for {}.",
-                self.project.name
-            ),
+            Intent::Up => format!("Waiting for Compose up to complete for {project_name}."),
+            Intent::Recreate(service) => {
+                format!("Waiting for Compose up to recreate {service} in {project_name}.")
+            }
+            Intent::Down => format!("Waiting for Compose down to complete for {project_name}."),
         };
         match self.commands.try_send(CommandEnvelope { id, cmd: command }) {
             Ok(()) => {
@@ -513,34 +566,26 @@ impl Controls {
         let intent = self.pending_intent.take();
         self.pending = None;
         self.just_saved = false;
+        let project_name = self.project_name().to_owned();
         let focus = match (&result, &intent) {
-            (Ok(()), Some(Intent::Up)) => Some(Focus::Project(self.project.name.clone())),
+            (Ok(()), Some(Intent::Up)) => Some(Focus::Project(project_name.clone())),
             (Ok(()), Some(Intent::Recreate(service))) => {
-                Some(Focus::Service(self.project.name.clone(), service.clone()))
+                Some(Focus::Service(project_name.clone(), service.clone()))
             }
             _ => None,
         };
         self.status = match (result, intent) {
             (Ok(()), Some(Intent::Recreate(service))) => Status::Success {
                 summary: format!("Recreated {service}"),
-                detail: format!(
-                    "Compose up completed for service {service} in {}.",
-                    self.project.name
-                ),
+                detail: format!("Compose up completed for service {service} in {project_name}."),
             },
             (Ok(()), Some(Intent::Up)) => Status::Success {
                 summary: "Compose up completed".into(),
-                detail: format!(
-                    "Compose up completed successfully for project {}.",
-                    self.project.name
-                ),
+                detail: format!("Compose up completed successfully for project {project_name}."),
             },
             (Ok(()), _) => Status::Success {
                 summary: "Compose down completed".into(),
-                detail: format!(
-                    "Compose down completed successfully for project {}.",
-                    self.project.name
-                ),
+                detail: format!("Compose down completed successfully for project {project_name}."),
             },
             (Err(error), _) => Status::Error {
                 summary: "Compose command failed".into(),
@@ -668,5 +713,46 @@ mod tests {
         ));
         controls.update(Message::DismissStatus, true);
         assert_eq!(controls.status, Status::Idle);
+    }
+
+    #[tokio::test]
+    async fn remote_controls_dispatch_remote_compose_and_track_saving() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let id = ResourceId::new(
+            &dockyard_core::BackendId("docker:ssh://rocky".into()),
+            dockyard_core::ResourceKind::ComposeProject,
+            "immich",
+        );
+        let mut controls = Controls::new_remote(id.clone(), "immich".into(), tx);
+        controls.saving("compose.yaml");
+        assert!(controls.busy());
+        controls.update(Message::Up, true);
+        assert!(controls.confirmation.is_none());
+        controls.saved();
+        assert!(!controls.busy());
+        assert!(controls.just_saved);
+
+        controls.update(Message::Recreate("redis".into()), true);
+        controls.update(Message::Confirm, true);
+        let cmd = rx.recv().await.unwrap();
+        assert_eq!(
+            cmd.cmd,
+            Command::RemoteCompose(id.clone(), RemoteComposeAction::Recreate("redis".into()))
+        );
+        let store = Store::new(Default::default());
+        store.apply(BackendEvent::CommandDone(cmd.id, Ok(())));
+        assert_eq!(
+            controls.refresh(&store),
+            Some(Focus::Service("immich".into(), "redis".into()))
+        );
+
+        controls.update(Message::Down, true);
+        controls.update(Message::TypeProject("immich".into()), true);
+        controls.update(Message::Confirm, true);
+        let cmd = rx.recv().await.unwrap();
+        assert_eq!(
+            cmd.cmd,
+            Command::RemoteCompose(id, RemoteComposeAction::Down)
+        );
     }
 }

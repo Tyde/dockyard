@@ -1,11 +1,17 @@
 use std::process::Stdio;
 use std::time::Duration;
 
+use dockyard_core::RemoteComposeAction;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::time::timeout;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
+const UP_TIMEOUT: Duration = Duration::from_secs(300);
+const DOWN_TIMEOUT: Duration = Duration::from_secs(120);
+const STDERR_CAP: usize = 8 * 1024;
+const MAX_COMPOSE_FILES: usize = 12;
+
 // Paths and limits arrive as data on stdin. The remote shell parses only this fixed script.
 const REMOTE_SCRIPT: &str = r#"sh -c '
 IFS= read -r path || exit 20
@@ -16,19 +22,68 @@ case "$limit" in ""|*[!0-9]*) exit 20 ;; esac
 exec head -c "$((limit + 1))" "$path"
 '"#;
 
-pub(super) async fn read(host: &str, path: &str, limit: usize) -> Result<Vec<u8>, String> {
+const WRITE_SCRIPT: &str = r#"sh -c '
+IFS= read -r path || exit 20
+IFS= read -r expected_crc || exit 20
+IFS= read -r expected_len || exit 20
+IFS= read -r new_len || exit 20
+case "$path" in /*) ;; *) exit 20 ;; esac
+case "$expected_crc" in ""|*[!0-9]*) exit 20 ;; esac
+case "$expected_len" in ""|*[!0-9]*) exit 20 ;; esac
+case "$new_len" in ""|*[!0-9]*) exit 20 ;; esac
+[ -f "$path" ] && [ ! -L "$path" ] && [ -r "$path" ] && [ -w "$path" ] || exit 21
+set -- $(cksum < "$path") || exit 21
+[ "$1" = "$expected_crc" ] && [ "$2" = "$expected_len" ] || exit 23
+dir=$(dirname "$path")
+tmp=$(mktemp "$dir/.dockyard-tmp.XXXXXX") || exit 22
+trap '\''rm -f "$tmp"'\'' EXIT
+cp -p "$path" "$tmp" 2>/dev/null || true
+cat > "$tmp" || exit 22
+actual=$(wc -c < "$tmp" | tr -d " ")
+[ "$actual" = "$new_len" ] || exit 24
+set -- $(cksum < "$path") || exit 21
+[ "$1" = "$expected_crc" ] && [ "$2" = "$expected_len" ] || exit 23
+mv -f "$tmp" "$path" || exit 25
+'"#;
+
+const COMPOSE_SCRIPT: &str = r#"sh -c '
+IFS= read -r project || exit 20
+IFS= read -r workdir || exit 20
+IFS= read -r action || exit 20
+IFS= read -r service || exit 20
+IFS= read -r count || exit 20
+case "$workdir" in /*) ;; *) exit 20 ;; esac
+case "$count" in ""|*[!0-9]*) exit 20 ;; esac
+[ "$count" -ge 1 ] && [ "$count" -le 12 ] || exit 20
+[ -d "$workdir" ] || exit 21
+set -- compose --project-name "$project"
+i=0
+while [ "$i" -lt "$count" ]; do
+  IFS= read -r file || exit 20
+  case "$file" in /*) ;; *) exit 20 ;; esac
+  [ -f "$file" ] && [ ! -L "$file" ] || exit 21
+  set -- "$@" -f "$file"
+  i=$((i + 1))
+done
+case "$action" in
+  up) set -- "$@" up --detach ;;
+  recreate)
+    [ -n "$service" ] || exit 20
+    set -- "$@" up --detach "$service"
+    ;;
+  down) set -- "$@" down ;;
+  *) exit 20 ;;
+esac
+cd "$workdir" || exit 21
+exec docker "$@"
+'"#;
+
+fn ssh_command(host: &str, remote_script: &str, need_stderr: bool) -> Result<Command, String> {
     crate::endpoint::validate(host.to_owned())?;
     let url = url::Url::parse(host).map_err(|_| "Invalid SSH endpoint".to_owned())?;
     if url.scheme() != "ssh" {
-        return Err("Compose file reads require an SSH endpoint".into());
+        return Err("Compose file access requires an SSH endpoint".into());
     }
-    if !path.starts_with('/') || path.chars().any(char::is_control) {
-        return Err("Compose file path must be absolute and contain no control characters".into());
-    }
-    let cap = limit
-        .checked_add(1)
-        .ok_or_else(|| "Compose file size limit is invalid".to_owned())?;
-
     let hostname = url
         .host_str()
         .ok_or_else(|| "Invalid SSH endpoint".to_owned())?;
@@ -48,12 +103,66 @@ pub(super) async fn read(host: &str, path: &str, limit: usize) -> Result<Vec<u8>
     }
     command
         .arg(destination)
-        .arg(REMOTE_SCRIPT)
+        .arg(remote_script)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(if need_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .kill_on_drop(true);
+    Ok(command)
+}
 
+pub(super) fn validate_name(label: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() || value.len() > 128 {
+        return Err(format!("Compose {label} name is invalid"));
+    }
+    if value.starts_with('-')
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!("Compose {label} name {value:?} is invalid"));
+    }
+    Ok(())
+}
+
+/// POSIX `cksum` CRC-32 (polynomial `0x04C11DB7`, MSB-first, length appended in LE octets).
+pub(super) fn posix_cksum(bytes: &[u8]) -> u32 {
+    const POLY: u32 = 0x04C1_1DB7;
+    let mut crc: u32 = 0;
+    let step = |crc: &mut u32, byte: u8| {
+        *crc ^= (byte as u32) << 24;
+        for _ in 0..8 {
+            if (*crc & 0x8000_0000) != 0 {
+                *crc = (*crc << 1) ^ POLY;
+            } else {
+                *crc <<= 1;
+            }
+        }
+    };
+    for &b in bytes {
+        step(&mut crc, b);
+    }
+    let mut n = bytes.len() as u64;
+    while n > 0 {
+        step(&mut crc, (n & 0xff) as u8);
+        n >>= 8;
+    }
+    !crc
+}
+
+pub(super) async fn read(host: &str, path: &str, limit: usize) -> Result<Vec<u8>, String> {
+    if !path.starts_with('/') || path.chars().any(char::is_control) {
+        return Err("Compose file path must be absolute and contain no control characters".into());
+    }
+    let cap = limit
+        .checked_add(1)
+        .ok_or_else(|| "Compose file size limit is invalid".to_owned())?;
+
+    let mut command = ssh_command(host, REMOTE_SCRIPT, false)?;
     let mut child = command
         .spawn()
         .map_err(|_| "Could not start the SSH client".to_owned())?;
@@ -102,6 +211,182 @@ pub(super) async fn read(host: &str, path: &str, limit: usize) -> Result<Vec<u8>
     timeout(TIMEOUT, operation)
         .await
         .map_err(|_| "SSH Compose file read timed out".to_owned())?
+}
+
+pub(super) async fn write(
+    host: &str,
+    path: &str,
+    expected: &[u8],
+    content: &[u8],
+    limit: usize,
+) -> Result<(), String> {
+    if !path.starts_with('/') || path.chars().any(char::is_control) {
+        return Err("Compose file path must be absolute and contain no control characters".into());
+    }
+    if expected.len() > limit || content.len() > limit {
+        return Err("Compose file exceeds the configured size limit".into());
+    }
+    let expected_crc = posix_cksum(expected);
+    let header = format!(
+        "{path}\n{expected_crc}\n{}\n{}\n",
+        expected.len(),
+        content.len()
+    );
+
+    let mut command = ssh_command(host, WRITE_SCRIPT, false)?;
+    let mut child = command
+        .spawn()
+        .map_err(|_| "Could not start the SSH client".to_owned())?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Could not open SSH input".to_owned())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Could not read SSH output".to_owned())?;
+
+    let operation = async {
+        stdin
+            .write_all(header.as_bytes())
+            .await
+            .map_err(|_| "Could not send Compose save header".to_owned())?;
+        stdin
+            .write_all(content)
+            .await
+            .map_err(|_| "Could not send Compose file contents".to_owned())?;
+        drop(stdin);
+        let mut sink = tokio::io::sink();
+        let _ = tokio::io::copy(&mut stdout.take(1024), &mut sink).await;
+        let status = child
+            .wait()
+            .await
+            .map_err(|_| "SSH file write failed".to_owned())?;
+        match status.code() {
+            Some(0) => Ok(()),
+            Some(21) => {
+                Err("File is missing, unwritable or not a regular file on this SSH host".into())
+            }
+            Some(23) => Err("Compose file changed on the host. Reload YAML before saving.".into()),
+            Some(24) => Err("Incomplete write while saving Compose file on SSH host".into()),
+            _ => Err(
+                "SSH could not save the Compose file (check host key and remote permissions)"
+                    .into(),
+            ),
+        }
+    };
+    timeout(TIMEOUT, operation)
+        .await
+        .map_err(|_| "SSH Compose file save timed out".to_owned())?
+}
+
+pub(super) async fn compose(
+    host: &str,
+    project: &str,
+    workdir: &str,
+    files: &[String],
+    action: &RemoteComposeAction,
+) -> Result<(), String> {
+    validate_name("project", project)?;
+    if !workdir.starts_with('/') || workdir.chars().any(char::is_control) {
+        return Err("Compose working directory must be absolute".into());
+    }
+    if files.is_empty() || files.len() > MAX_COMPOSE_FILES {
+        return Err("Compose project has an invalid file count".into());
+    }
+    for file in files {
+        if !file.starts_with('/') || file.chars().any(char::is_control) {
+            return Err(
+                "Compose file path must be absolute and contain no control characters".into(),
+            );
+        }
+    }
+    let (action_str, service_str, op_timeout) = match action {
+        RemoteComposeAction::Up => ("up", "", UP_TIMEOUT),
+        RemoteComposeAction::Recreate(service) => {
+            validate_name("service", service)?;
+            ("recreate", service.as_str(), UP_TIMEOUT)
+        }
+        RemoteComposeAction::Down => ("down", "", DOWN_TIMEOUT),
+    };
+    let mut input = format!(
+        "{project}\n{workdir}\n{action_str}\n{service_str}\n{}\n",
+        files.len()
+    );
+    for file in files {
+        input.push_str(file);
+        input.push('\n');
+    }
+
+    let mut command = ssh_command(host, COMPOSE_SCRIPT, true)?;
+    let mut child = command
+        .spawn()
+        .map_err(|_| "Could not start the SSH client".to_owned())?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Could not open SSH input".to_owned())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Could not read SSH output".to_owned())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Could not read SSH error output".to_owned())?;
+
+    let operation = async {
+        stdin
+            .write_all(input.as_bytes())
+            .await
+            .map_err(|_| "Could not send Compose command".to_owned())?;
+        drop(stdin);
+        let drain_out = tokio::spawn(async move {
+            let mut out = stdout;
+            let mut sink = tokio::io::sink();
+            let _ = tokio::io::copy(&mut out, &mut sink).await;
+        });
+        let read_err = tokio::spawn(async move { drain_tail(stderr, STDERR_CAP).await });
+        let status = child
+            .wait()
+            .await
+            .map_err(|_| "SSH Compose command failed".to_owned())?;
+        let _ = drain_out.await;
+        let err_tail = read_err.await.unwrap_or_default();
+        if status.success() {
+            return Ok(());
+        }
+        if status.code() == Some(21) {
+            return Err("Compose directory or file is missing on this SSH host".into());
+        }
+        let detail = String::from_utf8_lossy(&err_tail).trim().to_owned();
+        if detail.is_empty() {
+            Err(format!("Remote docker compose failed ({status})"))
+        } else {
+            Err(detail)
+        }
+    };
+    timeout(op_timeout, operation)
+        .await
+        .map_err(|_| "Remote docker compose timed out".to_owned())?
+}
+
+async fn drain_tail(mut reader: impl AsyncReadExt + Unpin, cap: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > cap {
+                    let drop_n = buf.len() - cap;
+                    buf.drain(..drop_n);
+                }
+            }
+        }
+    }
+    buf
 }
 
 fn user_prefix(url: &url::Url) -> String {
@@ -168,5 +453,155 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn posix_cksum_matches_system_cksum_and_write_script_checks_conflicts() {
+        for sample in [
+            &b""[..],
+            &b"services:\n  api: {}\n"[..],
+            "café 🚀\n".as_bytes(),
+        ] {
+            let mut child = Command::new("cksum")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(sample).await.unwrap();
+            let out = child.wait_with_output().await.unwrap();
+            assert!(out.status.success());
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            let mut parts = stdout.split_whitespace();
+            let expected_crc: u32 = parts.next().unwrap().parse().unwrap();
+            let expected_len: usize = parts.next().unwrap().parse().unwrap();
+            assert_eq!(posix_cksum(sample), expected_crc);
+            assert_eq!(sample.len(), expected_len);
+        }
+
+        let dir = std::env::temp_dir().join(format!("dockyard-ssh-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("compose.yaml");
+        let initial = b"services:\n  api: {}\n";
+        std::fs::write(&file, initial).unwrap();
+
+        let run_write = |path: &std::path::Path, expected: &[u8], content: &[u8]| {
+            let path = path.to_path_buf();
+            let expected = expected.to_vec();
+            let content = content.to_vec();
+            async move {
+                let mut child = Command::new("sh")
+                    .arg("-c")
+                    .arg(WRITE_SCRIPT)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let header = format!(
+                    "{}\n{}\n{}\n{}\n",
+                    path.display(),
+                    posix_cksum(&expected),
+                    expected.len(),
+                    content.len()
+                );
+                let mut stdin = child.stdin.take().unwrap();
+                stdin.write_all(header.as_bytes()).await.unwrap();
+                stdin.write_all(&content).await.unwrap();
+                drop(stdin);
+                child.wait_with_output().await.unwrap().status.code()
+            }
+        };
+
+        // Conflict when baseline mismatches.
+        assert_eq!(run_write(&file, b"stale", b"new").await, Some(23));
+        assert_eq!(std::fs::read(&file).unwrap(), initial);
+
+        // Matching baseline saves atomically.
+        let updated = b"services:\n  api:\n    mem_limit: 128m\n";
+        assert_eq!(run_write(&file, initial, updated).await, Some(0));
+        assert_eq!(std::fs::read(&file).unwrap(), updated);
+
+        // Symlinks are rejected.
+        let link = dir.join("link.yaml");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert_eq!(run_write(&link, updated, initial).await, Some(21));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn compose_script_builds_expected_docker_compose_argv() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("dockyard-ssh-compose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        let stack = dir.join("stack");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&stack).unwrap();
+        let file = stack.join("compose.yaml");
+        std::fs::write(&file, "services:\n  api: {}\n").unwrap();
+        let log = dir.join("args.log");
+        let fake_docker = bin.join("docker");
+        std::fs::write(
+            &fake_docker,
+            format!(
+                "#!/bin/sh\npwd > {}\nprintf '%s\\n' \"$@\" >> {}\n",
+                log.display(),
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path_env = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(COMPOSE_SCRIPT)
+            .env("PATH", &path_env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = format!(
+            "immich\n{}\nrecreate\nredis\n1\n{}\n",
+            stack.display(),
+            file.display()
+        );
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .await
+            .unwrap();
+        let out = child.wait_with_output().await.unwrap();
+        assert!(out.status.success());
+        let recorded = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<_> = recorded.lines().collect();
+        assert_eq!(
+            std::path::Path::new(lines[0]).canonicalize().unwrap(),
+            stack.canonicalize().unwrap()
+        );
+        assert_eq!(
+            &lines[1..],
+            [
+                "compose",
+                "--project-name",
+                "immich",
+                "-f",
+                file.to_str().unwrap(),
+                "up",
+                "--detach",
+                "redis"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

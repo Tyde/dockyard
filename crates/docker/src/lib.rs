@@ -122,6 +122,8 @@ impl DockerBackend {
         let (finished, mut exits) = mpsc::channel::<exec::Finished>(32);
         let mut reads = tokio::task::JoinSet::new();
         let read_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_READS));
+        let mut ops = tokio::task::JoinSet::new();
+        let op_permits = Arc::new(tokio::sync::Semaphore::new(1));
         state.connected_at = Some(tokio::time::Instant::now());
         loop {
             tokio::select! {
@@ -152,25 +154,78 @@ impl DockerBackend {
                         .await
                         .map_err(reason)?;
                 }
+                Some(response) = ops.join_next_with_id() => {
+                    let (task_id, result) = match response {
+                        Ok((task_id, res)) => (task_id, res),
+                        Err(err) => (
+                            err.id(),
+                            Err(BackendError::Failed("Remote Compose worker stopped".into())),
+                        ),
+                    };
+                    let Some(id) = state.ops.remove(&task_id) else {
+                        continue;
+                    };
+                    sink.send(BackendEvent::CommandDone(id, result))
+                        .await
+                        .map_err(reason)?;
+                }
                 envelope = commands.recv() => {
                     let Some(envelope) = envelope else { return Ok(()) };
-                    let result = if let Command::ReadCompose(project) = envelope.cmd {
-                        let host = self.host().unwrap_or_default();
-                        match compose_files::Request::new(host, &project, &state.inventory) {
-                            Ok(request) => {
-                                let permits = Arc::clone(&read_permits);
-                                let client = docker.clone();
-                                let handle = reads.spawn(async move {
-                                    let _permit = permits.acquire_owned().await.ok();
-                                    request.read(client).await
-                                });
-                                state.reads.insert(handle.id(), envelope.id);
-                                continue;
+                    let result = match envelope.cmd {
+                        Command::ReadCompose(project) => {
+                            let host = self.host().unwrap_or_default();
+                            match compose_files::Request::new(host, &project, &state.inventory) {
+                                Ok(request) => {
+                                    let permits = Arc::clone(&read_permits);
+                                    let client = docker.clone();
+                                    let handle = reads.spawn(async move {
+                                        let _permit = permits.acquire_owned().await.ok();
+                                        request.read(client).await
+                                    });
+                                    state.reads.insert(handle.id(), envelope.id);
+                                    continue;
+                                }
+                                Err(error) => Err(error),
                             }
-                            Err(error) => Err(error),
                         }
-                    } else {
-                        state.command(&docker, sink, envelope.cmd, &finished).await
+                        Command::WriteCompose(write) => {
+                            let host = self.host().unwrap_or_default();
+                            match compose_files::WriteRequest::new(host, write, &state.inventory) {
+                                Ok(request) => {
+                                    let permits = Arc::clone(&op_permits);
+                                    let client = docker.clone();
+                                    let handle = ops.spawn(async move {
+                                        let _permit = permits.acquire_owned().await.ok();
+                                        request.execute(client).await
+                                    });
+                                    state.ops.insert(handle.id(), envelope.id);
+                                    continue;
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }
+                        Command::RemoteCompose(project, action) => {
+                            let host = self.host().unwrap_or_default();
+                            match compose_files::ComposeRequest::new(
+                                host,
+                                project,
+                                action,
+                                &state.inventory,
+                            ) {
+                                Ok(request) => {
+                                    let permits = Arc::clone(&op_permits);
+                                    let client = docker.clone();
+                                    let handle = ops.spawn(async move {
+                                        let _permit = permits.acquire_owned().await.ok();
+                                        request.execute(client).await
+                                    });
+                                    state.ops.insert(handle.id(), envelope.id);
+                                    continue;
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }
+                        cmd => state.command(&docker, sink, cmd, &finished).await,
                     };
                     sink.send(BackendEvent::CommandDone(envelope.id, result)).await.map_err(reason)?;
                 }
@@ -303,7 +358,7 @@ impl Backend for DockerBackend {
             {
                 delay = Duration::from_secs(1);
             }
-            for (_, id) in state.reads.drain() {
+            for (_, id) in state.reads.drain().chain(state.ops.drain()) {
                 if sink
                     .send(BackendEvent::CommandDone(
                         id,
@@ -471,6 +526,7 @@ impl Drop for Worker {
 #[derive(Default)]
 struct Session {
     reads: HashMap<tokio::task::Id, dockyard_core::CommandId>,
+    ops: HashMap<tokio::task::Id, dockyard_core::CommandId>,
     connected_at: Option<tokio::time::Instant>,
     inventory: HashMap<ResourceId, ResourceSnapshot>,
     stats: HashMap<ResourceId, Worker>,

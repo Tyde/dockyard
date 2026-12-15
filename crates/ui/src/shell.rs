@@ -423,6 +423,25 @@ impl Shell {
             self.store.connection(&self.backend),
             Some(ConnState::Connected { .. })
         ) && !self.controls.as_ref().is_some_and(compose::Controls::busy)
+            && !self.remote.as_ref().is_some_and(remote::Preview::busy)
+    }
+    fn active_compose_controls(&self) -> Option<&compose::Controls> {
+        self.controls.as_ref().or_else(|| {
+            self.remote
+                .as_ref()
+                .and_then(remote::Preview::active_controls)
+        })
+    }
+    fn active_compose_dirty(&self) -> bool {
+        self.editor.as_ref().is_some_and(editor::Editor::dirty)
+            || self.remote.as_ref().is_some_and(remote::Preview::any_dirty)
+    }
+    fn active_save_dirty(&self) -> bool {
+        self.editor.as_ref().is_some_and(editor::Editor::dirty)
+            || self
+                .remote
+                .as_ref()
+                .is_some_and(remote::Preview::active_dirty)
     }
     fn actions_enabled(&self) -> bool {
         matches!(
@@ -432,7 +451,12 @@ impl Shell {
             .lifecycle
             .as_ref()
             .is_some_and(lifecycle::Controls::busy)
-            && self.editor.as_ref().is_some_and(|editor| !editor.dirty())
+            && !self.active_compose_dirty()
+            && (self.editor.is_some()
+                || self
+                    .remote
+                    .as_ref()
+                    .is_some_and(|r| r.active_controls().is_some()))
     }
 
     fn compact(&self) -> bool {
@@ -477,11 +501,19 @@ impl Shell {
             .map(editor::Editor::tab_names)
             .unwrap_or_default();
         let dirty = self.editor.as_ref().is_some_and(editor::Editor::dirty);
-        let busy = self.controls.as_ref().is_some_and(compose::Controls::busy);
+        let busy = self
+            .active_compose_controls()
+            .is_some_and(compose::Controls::busy);
         search::Context {
             editor_tabs,
-            can_save: self.save.is_some() && dirty && !busy,
-            can_compose: self.controls.is_some() && self.actions_enabled() && !busy,
+            can_save: (self.save.is_some() && dirty && !busy)
+                || self
+                    .remote
+                    .as_ref()
+                    .is_some_and(|r| r.can_save(&self.store)),
+            can_compose: self.active_compose_controls().is_some()
+                && self.actions_enabled()
+                && !busy,
             can_reload: self
                 .remote
                 .as_ref()
@@ -625,7 +657,7 @@ impl Shell {
     }
 
     fn compose_service_for(&self, id: &ResourceId) -> Option<String> {
-        let project = self.controls.as_ref()?.project_name();
+        let project = self.active_compose_controls()?.project_name();
         let service_id = match id.kind {
             ResourceKind::ComposeService => id.clone(),
             ResourceKind::Container => self
@@ -667,8 +699,10 @@ impl Shell {
         let Some(snap) = self.store.get(&id) else {
             return;
         };
-        let dirty = self.editor.as_ref().is_some_and(editor::Editor::dirty);
-        let compose_busy = self.controls.as_ref().is_some_and(compose::Controls::busy);
+        let dirty = self.active_compose_dirty();
+        let compose_busy = self
+            .active_compose_controls()
+            .is_some_and(compose::Controls::busy);
         let actions_enabled = self.actions_enabled();
         let lifecycle_busy = self
             .lifecycle
@@ -853,8 +887,7 @@ impl Shell {
                     });
                 }
                 if self
-                    .controls
-                    .as_ref()
+                    .active_compose_controls()
                     .is_some_and(|c| c.project_name() == snap.name)
                 {
                     raw.push(menu::Entry::Separator);
@@ -983,31 +1016,37 @@ impl Shell {
     }
 
     fn save_compose(&mut self) {
-        if self.controls.as_ref().is_some_and(compose::Controls::busy) {
+        if self
+            .active_compose_controls()
+            .is_some_and(compose::Controls::busy)
+        {
             return;
         }
-        let (Some(save), Some(editor)) = (&self.save, &mut self.editor) else {
-            return;
-        };
-        if !editor.dirty() {
+        if let (Some(save), Some(editor)) = (&self.save, &mut self.editor) {
+            if !editor.dirty() {
+                return;
+            }
+            match save(editor.text()) {
+                Ok(()) => {
+                    editor.mark_saved();
+                    editor.refresh(&self.store, &self.backend);
+                    self.save_error = None;
+                    if let Some(controls) = &mut self.controls {
+                        controls.saved();
+                    }
+                }
+                Err(error) => {
+                    if let Some(controls) = &mut self.controls {
+                        controls.save_failed(error);
+                    } else {
+                        self.save_error = Some(error);
+                    }
+                }
+            }
             return;
         }
-        match save(editor.text()) {
-            Ok(()) => {
-                editor.mark_saved();
-                editor.refresh(&self.store, &self.backend);
-                self.save_error = None;
-                if let Some(controls) = &mut self.controls {
-                    controls.saved();
-                }
-            }
-            Err(error) => {
-                if let Some(controls) = &mut self.controls {
-                    controls.save_failed(error);
-                } else {
-                    self.save_error = Some(error);
-                }
-            }
+        if let Some(remote) = &mut self.remote {
+            remote.save_active(&self.store);
         }
     }
 
@@ -1057,6 +1096,12 @@ impl Shell {
                     self.prefer_inspector = false;
                     return self.update(Message::Editor(editor::Message::Problem(index)));
                 }
+                if let Some(remote) = &mut self.remote
+                    && let Some(task) = remote.focus_problem(index, &self.store)
+                {
+                    self.prefer_inspector = false;
+                    return task.map(Message::Remote);
+                }
             }
 
             Message::Terminal(msg) => {
@@ -1086,6 +1131,8 @@ impl Shell {
                 let enabled = self.actions_enabled();
                 if let Some(controls) = &mut self.controls {
                     controls.update(msg, enabled);
+                } else if let Some(remote) = &mut self.remote {
+                    remote.update_controls(msg, enabled);
                 }
             }
             Message::Refresh {
@@ -1093,8 +1140,10 @@ impl Shell {
                 logs,
                 stats,
             } => {
-                if let Some(remote) = &mut self.remote {
-                    remote.refresh(&self.store, resources);
+                if let Some(remote) = &mut self.remote
+                    && let Some(focus) = remote.refresh(&self.store, resources)
+                {
+                    self.focus_target = Some(focus);
                 }
                 if let Some(tabs) = &mut self.terminals {
                     tabs.refresh(&self.store);
@@ -1221,6 +1270,12 @@ impl Shell {
                 {
                     self.prefer_inspector = false;
                     return task.map(Message::Editor);
+                }
+                if let Some(remote) = &mut self.remote
+                    && let Some(task) = remote.focus_diagnostic(&prefix, &self.store)
+                {
+                    self.prefer_inspector = false;
+                    return task.map(Message::Remote);
                 }
             }
             Message::ShowDefinition(id) => {
@@ -1392,8 +1447,7 @@ impl Shell {
                 }
                 if key == Key::Named(Named::Escape) && !captured {
                     if self
-                        .controls
-                        .as_ref()
+                        .active_compose_controls()
                         .is_some_and(compose::Controls::has_confirmation)
                     {
                         return self.update(Message::Compose(compose::Message::Cancel));
@@ -1485,7 +1539,11 @@ impl Shell {
     }
 
     fn problem_rows(&self) -> Vec<problems::Row> {
-        let file = self.editor.as_ref().and_then(editor::Editor::issues);
+        let file = self
+            .editor
+            .as_ref()
+            .and_then(editor::Editor::issues)
+            .or_else(|| self.remote.as_ref().and_then(remote::Preview::issues));
         problems::rows(
             &self.store,
             &self.backend,
@@ -1555,27 +1613,27 @@ impl Shell {
                 tooltip::Position::Bottom,
             )
         });
-        let dirty = self.editor.as_ref().is_some_and(editor::Editor::dirty);
+        let active_controls = self.active_compose_controls();
+        let compose_dirty = self.active_compose_dirty();
+        let save_dirty = self.active_save_dirty();
+        let can_save = self.save.is_some()
+            || self
+                .remote
+                .as_ref()
+                .is_some_and(|r| r.visible() && r.active_controls().is_some());
         let service = self.selected_compose_service();
         let actions_enabled = self.actions_enabled();
-        let compose_controls: Option<Element<'_, Message>> = self.controls.as_ref().map(|c| {
+        let compose_controls: Option<Element<'_, Message>> = active_controls.map(|c| {
             row![
-                c.toolbar_items(
-                    actions_enabled,
-                    dirty,
-                    self.save.is_some(),
-                    service.as_deref()
-                )
-                .map(Message::Compose),
+                c.toolbar_items(actions_enabled, save_dirty, can_save, service.as_deref())
+                    .map(Message::Compose),
                 v_divider(20.0),
             ]
             .spacing(U * 2.)
             .align_y(Center)
             .into()
         });
-        let compose_banner: Option<Element<'_, Message>> = self
-            .controls
-            .as_ref()
+        let compose_banner: Option<Element<'_, Message>> = active_controls
             .and_then(|c| c.banner(actions_enabled, service.as_deref()))
             .map(|b| b.map(Message::Compose));
         let compact = self.compact();
@@ -1585,17 +1643,21 @@ impl Shell {
             self.show_inspector
         };
         let show_editor = !compact || !self.prefer_inspector;
-        let toolbar_note = if self.controls.is_none()
+        let toolbar_note = if active_controls.is_none()
             && let Some(err) = &self.save_error
         {
             err.as_str()
-        } else if self.controls.is_some() && dirty {
-            if self.save.is_some() {
+        } else if active_controls.is_some() && compose_dirty {
+            if can_save {
                 "Unsaved edits · save to run Compose"
             } else {
                 "Undo Compose edits to run"
             }
-        } else if self.save.is_some() || self.fake || self.lifecycle.is_some() {
+        } else if self.save.is_some()
+            || self.fake
+            || self.lifecycle.is_some()
+            || self.remote.as_ref().is_some_and(remote::Preview::visible)
+        {
             ""
         } else if self.editor.is_some() {
             "Edits in memory only"
@@ -1621,15 +1683,15 @@ impl Shell {
                 ))
             }),
             compose_controls,
-            (self.controls.is_none() && self.save.is_some()).then(|| {
-                let style = if dirty {
+            (active_controls.is_none() && self.save.is_some()).then(|| {
+                let style = if save_dirty {
                     primary_button_style
                 } else {
                     secondary_button_style
                 };
                 button(text("Save").size(T.fonts.log_size).font(font_ui_medium()))
                     .padding([U * 1.25, U * 2.5])
-                    .on_press_maybe(dirty.then_some(Message::Save))
+                    .on_press_maybe(save_dirty.then_some(Message::Save))
                     .style(style)
             }),
             self.remote
@@ -1872,10 +1934,15 @@ impl Shell {
                         navigate: Message::Navigate,
                         show_fix: |service: &str| {
                             let prefix = format!("{service} · ");
-                            self.editor
+                            let has_fix = self
+                                .editor
                                 .as_ref()
                                 .is_some_and(|editor| editor.fix_index(&prefix).is_some())
-                                .then_some(Message::ShowFix(prefix))
+                                || self
+                                    .remote
+                                    .as_ref()
+                                    .is_some_and(|remote| remote.fix_index(&prefix).is_some());
+                            has_fix.then_some(Message::ShowFix(prefix))
                         },
                         show_definition: |id: &ResourceId| {
                             self.has_definition(id)
@@ -2957,5 +3024,110 @@ mod tests {
 
         let _ = shell.update(Message::Editor(editor::Message::RevertDiff(0)));
         assert!(shell.service_diffs(&redis).is_empty());
+    }
+
+    #[test]
+    fn remote_ssh_compose_edit_save_and_recreate_round_trips_through_shell() {
+        use dockyard_core::{Command, ComposeFile, ComposeWrite, RemoteComposeAction};
+        use iced::widget::text_editor::{Action, Edit};
+
+        let store = Store::new(Default::default());
+        let backend = FakeBackend::mockup(Default::default()).remove(0);
+        store.apply(BackendEvent::Connection(
+            backend.id(),
+            backend.data().connection.clone(),
+        ));
+        for snapshot in &backend.data().resources {
+            store.apply(BackendEvent::Upsert(snapshot.clone()));
+        }
+        let project = store
+            .by_kind(&backend.id(), ResourceKind::ComposeProject)
+            .into_iter()
+            .next()
+            .unwrap();
+        let redis = store
+            .by_kind(&backend.id(), ResourceKind::Container)
+            .into_iter()
+            .find(|id| store.get(id).is_some_and(|s| s.name == "dev-stack-redis-1"))
+            .unwrap();
+
+        let (commands, mut rx) = tokio::sync::mpsc::channel(8);
+        let (mut shell, _) = Shell::boot(
+            store.clone(),
+            backend.id(),
+            Some(Workspace::Remote(|name| {
+                Arc::new(dockyard_compose::Services::new(Some(name), None))
+            })),
+            Some(DockerActions {
+                commands,
+                endpoint: "ssh://rocky".into(),
+                fake: false,
+            }),
+        );
+        let _ = shell.update(Message::Refresh {
+            resources: true,
+            logs: false,
+            stats: false,
+        });
+
+        shell.select(redis.clone(), false);
+        let read_cmd = rx.try_recv().unwrap();
+        let initial = "services:\n  redis:\n    image: redis:7.4\n    mem_limit: 64m\n".to_owned();
+        store.apply(BackendEvent::ComposeFiles(
+            read_cmd.id,
+            vec![ComposeFile {
+                path: "/app/data/stacks/dev-stack/compose.yaml".into(),
+                source: Ok(initial.clone()),
+            }],
+        ));
+        store.apply(BackendEvent::CommandDone(read_cmd.id, Ok(())));
+        let _ = shell.update(Message::Refresh {
+            resources: false,
+            logs: false,
+            stats: false,
+        });
+        assert!(shell.actions_enabled());
+
+        // Edit via remote editor message -> dirty blocks Compose actions until saved.
+        let _ = shell.update(Message::Remote(remote::Message::Editor(
+            read_cmd.id,
+            editor::Message::Action(Action::Edit(Edit::Paste(Arc::new("# edited\n".into())))),
+        )));
+        assert!(!shell.actions_enabled());
+
+        // Cmd/Ctrl+S outside the editor triggers remote save.
+        let _ = shell.update(Message::Key {
+            key: Key::Character("s".into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyS),
+            modifiers: Modifiers::COMMAND,
+            captured: false,
+        });
+        let write_cmd = rx.try_recv().unwrap();
+        let expected_content = format!("# edited\n{initial}");
+        assert_eq!(
+            write_cmd.cmd,
+            Command::WriteCompose(ComposeWrite {
+                project: project.clone(),
+                path: "/app/data/stacks/dev-stack/compose.yaml".into(),
+                expected: initial,
+                content: expected_content,
+            })
+        );
+        store.apply(BackendEvent::CommandDone(write_cmd.id, Ok(())));
+        let _ = shell.update(Message::Refresh {
+            resources: false,
+            logs: false,
+            stats: false,
+        });
+        assert!(shell.actions_enabled());
+
+        // Confirm Recreate redis -> dispatches RemoteCompose.
+        let _ = shell.update(Message::Compose(compose::Message::Recreate("redis".into())));
+        let _ = shell.update(Message::Compose(compose::Message::Confirm));
+        let compose_cmd = rx.try_recv().unwrap();
+        assert_eq!(
+            compose_cmd.cmd,
+            Command::RemoteCompose(project, RemoteComposeAction::Recreate("redis".into()))
+        );
     }
 }

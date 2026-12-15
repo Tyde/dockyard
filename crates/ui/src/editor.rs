@@ -262,6 +262,7 @@ pub struct Editor {
     providers: Vec<Arc<dyn Provider>>,
     yaml: yaml::Yaml,
     read_only: bool,
+    external_tabs: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -333,6 +334,7 @@ impl Editor {
             providers,
             yaml: Default::default(),
             read_only: false,
+            external_tabs: false,
         }
     }
 
@@ -343,10 +345,11 @@ impl Editor {
             providers,
             yaml: Default::default(),
             read_only: false,
+            external_tabs: false,
         }
     }
 
-    /// Builds a multi-file editor for remote files that can be inspected but not changed.
+    /// Builds a multi-file editor whose tabs are rendered by the outer host strip.
     pub fn remote(files: Vec<(String, String)>, providers: Vec<Arc<dyn Provider>>) -> Self {
         assert!(
             !files.is_empty(),
@@ -360,7 +363,8 @@ impl Editor {
             active: 0,
             providers,
             yaml: Default::default(),
-            read_only: true,
+            read_only: false,
+            external_tabs: true,
         }
     }
 
@@ -377,12 +381,54 @@ impl Editor {
         self.tabs[0].history.is_dirty()
     }
 
+    pub fn active_dirty(&self) -> bool {
+        self.tabs[self.active].history.is_dirty()
+    }
+
+    pub fn any_dirty(&self) -> bool {
+        self.tabs.iter().any(|t| t.history.is_dirty())
+    }
+
+    pub fn tab_dirty(&self, index: usize) -> bool {
+        self.tabs.get(index).is_some_and(|t| t.history.is_dirty())
+    }
+
     pub fn text(&self) -> &str {
         &self.tabs[0].source
     }
 
+    pub fn active_name(&self) -> &str {
+        &self.tabs[self.active].name
+    }
+
+    pub fn active_text(&self) -> &str {
+        &self.tabs[self.active].source
+    }
+
     pub fn mark_saved(&mut self) {
         self.tabs[0].history.mark_saved();
+    }
+
+    pub fn mark_tab_saved(&mut self, index: usize) {
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.history.mark_saved();
+        }
+    }
+
+    pub fn diagnostics_count(&self) -> usize {
+        self.tabs[self.active].decorations.diagnostics.len()
+    }
+
+    pub fn diff_count(&self) -> usize {
+        self.tabs[self.active].decorations.diffs.len()
+    }
+
+    pub fn showing_diff(&self) -> bool {
+        self.tabs[self.active].show_diff
+    }
+
+    pub fn problem_index(&self) -> usize {
+        self.tabs[self.active].problem
     }
 
     /// Index of the active tab's diagnostic that carries a quick fix and whose
@@ -547,7 +593,7 @@ impl Editor {
     }
 
     pub fn start_yaml(&mut self) -> Task<Message> {
-        if self.read_only {
+        if self.read_only || self.external_tabs {
             return Task::none();
         }
         self.yaml.start(self.tabs[0].source.clone())
@@ -604,7 +650,7 @@ impl Editor {
                 return Task::none();
             }
             Message::Complete => {
-                return if self.active == 0 {
+                return if !self.external_tabs && self.active == 0 {
                     self.yaml.request(tab)
                 } else {
                     Task::none()
@@ -755,17 +801,18 @@ impl Editor {
         }
         let tab = &self.tabs[self.active];
         let diagnostics = &tab.decorations.diagnostics;
-        let has_diff = !tab.decorations.gutters.is_empty() || !tab.decorations.diffs.is_empty();
         let diff_count = tab.decorations.diffs.len();
-        if !self.read_only || has_diff || !diagnostics.is_empty() {
+        let show_diff_btn = diff_count > 0 || tab.show_diff;
+        if !self.read_only {
             tabs = tabs.push(Space::new().width(Fill));
         }
-        let yaml = !self.read_only && self.active == 0 && self.yaml.started();
+        let yaml =
+            !self.read_only && !self.external_tabs && self.active == 0 && self.yaml.started();
         let completing = yaml && self.yaml.active();
         if yaml {
             tabs = tabs.push(self.yaml.control());
         }
-        if has_diff {
+        if show_diff_btn {
             let diff_label = if diff_count > 0 {
                 format!("Live diff · {diff_count}")
             } else {
@@ -807,22 +854,12 @@ impl Editor {
                 tooltip::Position::Bottom,
             ));
         }
-        if !self.read_only || !diagnostics.is_empty() || has_diff {
+        if !self.read_only {
             tabs = tabs.push(Space::new().width(U * 2.));
         }
-        let tabs: Element<'_, Message> = if self.read_only {
-            // Remote files are listed in the stack tab strip, so only diff/issues show here.
-            if diagnostics.is_empty() && !has_diff {
-                Space::new().height(0).into()
-            } else {
-                column![
-                    scrollable(tabs)
-                        .direction(scrollable::Direction::Horizontal(Default::default()))
-                        .width(Fill),
-                    h_divider(),
-                ]
-                .into()
-            }
+        let tabs: Element<'_, Message> = if self.external_tabs || self.read_only {
+            // Remote files keep one outer stack tab row; never add a second bar here.
+            Space::new().height(0).into()
         } else {
             column![tabs, h_divider()].into()
         };
@@ -1389,7 +1426,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_files_keep_selection_and_reject_all_edit_paths() {
+    fn remote_files_keep_selection_support_edits_and_never_start_lsp() {
         let files = vec![
             (
                 "/cluster/very/long/path/config.yaml".into(),
@@ -1401,19 +1438,24 @@ mod tests {
         let store = Store::new(Default::default());
         let backend = BackendId("remote".into());
         let original = editor.tabs[0].source.clone();
+        let _ = editor.start_yaml();
+        assert!(!editor.yaml.started());
         let _ = editor.update(Message::Action(Action::SelectAll), &store, &backend);
-        let cursor = editor.tabs[0].content.cursor();
         let _ = editor.update(
             Message::Action(Action::Edit(Edit::Paste(Arc::new("changed".into())))),
             &store,
             &backend,
         );
+        assert_eq!(editor.active_text(), "changed");
+        assert!(editor.tab_dirty(0));
+        assert!(editor.any_dirty());
+        editor.mark_tab_saved(0);
+        assert!(!editor.tab_dirty(0));
         let _ = editor.update(Message::Undo, &store, &backend);
-        let _ = editor.update(Message::Redo, &store, &backend);
-        let _ = editor.update(Message::Apply(0), &store, &backend);
-        let _ = editor.update(Message::Complete, &store, &backend);
         assert_eq!(editor.tabs[0].source, original);
-        assert_eq!(editor.tabs[0].content.cursor(), cursor);
+        assert!(editor.tab_dirty(0));
+        let _ = editor.update(Message::Redo, &store, &backend);
+        assert_eq!(editor.tabs[0].source, "changed");
         let _ = editor.update(Message::Select(1), &store, &backend);
         assert_eq!(editor.tabs[1].name, "/cluster/other.yaml");
     }
@@ -1455,7 +1497,7 @@ mod tests {
     }
 
     #[test]
-    fn toggle_diff_reverts_field_and_read_only_blocks_revert() {
+    fn toggle_diff_reverts_field_on_local_and_remote_editors() {
         use dockyard_core::{Backend, BackendEvent, FakeBackend};
         let fake = FakeBackend::mockup(Default::default()).remove(0);
         let store = Store::new(Default::default());
@@ -1488,6 +1530,8 @@ mod tests {
         let _ = remote.update(Message::ToggleDiff, &store, &backend);
         assert!(remote.tabs[0].show_diff);
         let _ = remote.update(Message::RevertDiff(0), &store, &backend);
+        assert!(remote.tabs[0].decorations.diffs.is_empty());
+        let _ = remote.update(Message::Undo, &store, &backend);
         assert_eq!(remote.tabs[0].decorations.diffs.len(), 1);
         let _ = remote.update(Message::JumpLine(2), &store, &backend);
         assert!(!remote.tabs[0].show_diff);
