@@ -36,7 +36,7 @@ dockyard/
 │  ├─ k8s/           # placeholder for deferred Kubernetes work
 │  ├─ editor/        # Ropey history, tree-sitter highlighting, LSP client, extension hooks
 │  ├─ terminal/      # Alacritty emulator wrapper, with rendering in ui and exec transport in docker
-│  └─ diagnostics/   # container findings (OOM, restart loops, memory pressure, health) and the Compose memory limit rule
+│  └─ diagnostics/   # container findings (OOM, restart loops, memory pressure, health), Compose memory limit rule and live-vs-file drift
 ├─ spikes/           # Phase 0 only: standalone workspaces (gpui, iced, spike-data), excluded from root
 └─ assets/fonts/     # Inter + JetBrains Mono (SIL OFL)
 ```
@@ -113,7 +113,9 @@ and Compose providers. The optional language server is scoped to the embedded Co
 The demo registers `dockyard_compose::DemoServices` through `dockyard_ui::run_simulation`.
 Each `dockyard_editor::Provider` receives the current source, YAML mappings, store and backend.
 Gutter and inlay lines are zero-based. Diagnostics and their optional replacements use absolute
-UTF-8 byte ranges. Providers run synchronously on edits and store refreshes, so keep them local
+UTF-8 byte ranges, and `Decorations::diffs` (`DiffEntry`) carries structured live-vs-file Compose
+diffs with optional revert ranges validated by `Decorations::collect`. Providers run synchronously on
+edits and store refreshes, so keep them local
 and free of blocking I/O. The demo binds the example to the fixture project `dev-stack`.
 Gutter arrows select resources, double-clicking a Compose resource in Services or clicking "Show in
 Compose" in the inspector jumps back to its line across local, demo and multi-file remote tabs,

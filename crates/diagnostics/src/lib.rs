@@ -1,6 +1,7 @@
 //! Small, framework independent diagnostic helpers.
 
 pub mod container;
+pub mod drift;
 
 pub use container::{
     Finding, FindingKind, RestartHistory, Severity, container_findings, exit_phrase,

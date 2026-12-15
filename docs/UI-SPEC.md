@@ -53,15 +53,28 @@ The sections below this summary describe the target design. Use the Phase 2 chec
 - Search Everywhere (Cmd/Ctrl+K or the toolbar magnifier) opens a centred palette over the
   window. It lists problems first, then containers, services, projects, images, volumes and
   networks, open editor tabs and the actions that currently apply (toggle panels, show all logs,
-  Show in Compose, Save, Compose Up/Down, Reload YAML). Whitespace-separated words must all
+  Show in Compose, Save, Compose Up/Down, Reload YAML, Toggle Live Diff). Whitespace-separated words must all
   match. Arrow keys move, Enter opens, Esc or a click outside closes. Compose Up/Down still go
   through their confirmation.
+- Live vs. file Compose diff compares comparable service fields (`image`, `mem_limit`, `restart`,
+  running short-syntax `ports`) and non-optional undeployed services against deployed containers.
+  Drifted fields get editor wavy warnings with "Use deployed value" quick fixes, service inlays
+  show `N diff(s)` and upgrade healthy services to amber, and the inspector shows an
+  "Unapplied Compose changes" card with a "View live diff" link. Click `Live diff` in the editor
+  tab bar (or `Toggle Live Diff` in Search Everywhere) to open a grouped `- live` / `+ file` view
+  with line jumps and `Use deployed` revert buttons on editable tabs.
+- Right-clicking a container, Compose service, Compose project, image, volume or network in
+  Services opens a clamped context menu with state-appropriate actions (`Exec shell`,
+  `Start`/`Restart`/`Stop` routed through inspector confirmation, `Show logs`, `Show in Compose`,
+  `View live diff`, `Recreate <service>`, `Compose Up`/`Down` through confirmation, `Reload remote YAML`,
+  `Expand`/`Collapse`, `Inspect` and `Copy …`). Arrow keys move, Enter activates, Esc or a click
+  outside closes.
 - Cmd/Ctrl+1, 4, 6 and 7 toggle Services, Logs, Problems and the inspector. The Services
   header adds All / Running / Issues status chips; the tree supports arrow-key navigation
   (Left/Right collapse and expand, Enter opens). Logs add an All / Warn / Error level filter;
   click a line to select it for Copy, double-click it (or Inspect) to open its container. Inspector fields can be
   copied and timestamps show a relative age. Buttons and tooltips share one set of styles.
-- Project and branch menus, host switching inside the window, context menus, Files, image builds and Kubernetes controls remain design goals.
+- Project and branch menus, host switching inside the window, Files, image builds and Kubernetes controls remain design goals.
 
 ## Core rule
 

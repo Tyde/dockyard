@@ -2,12 +2,12 @@
 mod overlay;
 mod yaml;
 use crate::{
-    T, color, font_code, font_ui_medium, ghost_button_style, h_divider, link_button_style,
-    secondary_button_style, tooltip_box,
+    T, color, font_code, font_ui_medium, font_ui_semibold, ghost_button_style, h_divider,
+    link_button_style, secondary_button_style, tooltip_box,
 };
-use dockyard_core::{BackendId, ResourceId, Store};
+use dockyard_core::{BackendId, ResourceId, ResourceKind, Store};
 use dockyard_editor::lsp;
-use dockyard_editor::{Decorations, Document, Mapping, Provider};
+use dockyard_editor::{Decorations, DiffEntry, Document, Mapping, Provider};
 use dockyard_editor::{EXAMPLES, History, Language, Syntax, Token};
 use iced::widget::{canvas, operation, responsive, scrollable, stack};
 use iced::{
@@ -102,6 +102,7 @@ struct Tab {
     scroll: operation::AbsoluteOffset,
     viewport: Cell<Size>,
     problem: usize,
+    show_diff: bool,
 }
 
 impl Tab {
@@ -119,6 +120,7 @@ impl Tab {
             scroll: operation::AbsoluteOffset::default(),
             viewport: Cell::new(Size::ZERO),
             problem: 0,
+            show_diff: false,
             syntax,
             source,
         }
@@ -274,6 +276,9 @@ pub enum Message {
     Scrolled(operation::AbsoluteOffset),
     Problem(usize),
     Apply(usize),
+    ToggleDiff,
+    JumpLine(usize),
+    RevertDiff(usize),
     Action(text_editor::Action),
     Save,
     Undo,
@@ -429,11 +434,91 @@ impl Editor {
         let (index, line) = self.find_definition(target)?;
         self.yaml.dismiss();
         self.active = index;
+        self.tabs[index].show_diff = false;
         self.tabs[index].jump_line(line);
         Some(Task::batch([
             self.tabs[index].reveal(),
             operation::focus(INPUT_ID),
         ]))
+    }
+
+    pub fn has_diff_context(&self) -> bool {
+        let tab = &self.tabs[self.active];
+        !tab.decorations.gutters.is_empty() || !tab.decorations.diffs.is_empty()
+    }
+
+    pub fn diffs_for(&self, target: &ResourceId) -> Vec<DiffEntry> {
+        match target.kind {
+            ResourceKind::ComposeProject => {
+                let mut out = Vec::new();
+                for tab in &self.tabs {
+                    if tab.decorations.gutters.iter().any(|g| &g.target == target) {
+                        out.extend(tab.decorations.diffs.iter().cloned());
+                    }
+                }
+                out
+            }
+            ResourceKind::ComposeService => self
+                .tabs
+                .iter()
+                .flat_map(|tab| tab.decorations.diffs.iter())
+                .filter(|d| d.target.as_ref() == Some(target))
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn open_diff(&mut self, target: Option<&ResourceId>) -> bool {
+        if let Some(target) = target {
+            let matches_diff = |i: usize| {
+                self.tabs[i]
+                    .decorations
+                    .diffs
+                    .iter()
+                    .any(|d| d.target.as_ref() == Some(target))
+            };
+            let matches_gutter = |i: usize| {
+                self.tabs[i]
+                    .decorations
+                    .gutters
+                    .iter()
+                    .any(|g| &g.target == target)
+            };
+            let found = if matches_diff(self.active) || matches_gutter(self.active) {
+                Some(self.active)
+            } else {
+                (0..self.tabs.len())
+                    .find(|&i| i != self.active && matches_diff(i))
+                    .or_else(|| {
+                        (0..self.tabs.len()).find(|&i| i != self.active && matches_gutter(i))
+                    })
+            };
+            if let Some(index) = found {
+                self.yaml.dismiss();
+                self.active = index;
+                self.tabs[index].show_diff = true;
+                return true;
+            }
+            return false;
+        }
+        if self.has_diff_context() {
+            self.yaml.dismiss();
+            self.tabs[self.active].show_diff = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn toggle_diff(&mut self) -> bool {
+        if self.has_diff_context() {
+            self.yaml.dismiss();
+            self.tabs[self.active].show_diff = !self.tabs[self.active].show_diff;
+            true
+        } else {
+            false
+        }
     }
 
     /// The active local tab's name and its diagnostics as (1-based line, message).
@@ -498,7 +583,11 @@ impl Editor {
         if self.read_only {
             match &message {
                 Message::Action(action) if !action.is_edit() => {}
-                Message::Select(_) | Message::Problem(_) | Message::Scrolled(_) => {}
+                Message::Select(_)
+                | Message::Problem(_)
+                | Message::Scrolled(_)
+                | Message::ToggleDiff
+                | Message::JumpLine(_) => {}
                 _ => return Task::none(),
             }
         }
@@ -549,6 +638,7 @@ impl Editor {
             }
             Message::Problem(index) => {
                 if let Some(d) = tab.decorations.diagnostics.get(index) {
+                    tab.show_diff = false;
                     self.yaml.dismiss();
                     tab.problem = index;
                     tab.jump(d.range.start);
@@ -560,6 +650,27 @@ impl Editor {
                     && let Some(fix) = &d.fix
                 {
                     tab.replace(d.range.clone(), &fix.replacement.clone());
+                }
+            }
+            Message::ToggleDiff => {
+                tab.show_diff = !tab.show_diff;
+                self.yaml.dismiss();
+                return Task::none();
+            }
+            Message::JumpLine(line) => {
+                tab.show_diff = false;
+                self.yaml.dismiss();
+                tab.jump_line(line);
+                return Task::batch([tab.reveal(), operation::focus(INPUT_ID)]);
+            }
+            Message::RevertDiff(index) => {
+                if let Some((range, replacement)) = tab
+                    .decorations
+                    .diffs
+                    .get(index)
+                    .and_then(|d| d.revert.clone())
+                {
+                    tab.replace(range, &replacement);
                 }
             }
             Message::Action(action) => tab.perform(action),
@@ -644,13 +755,42 @@ impl Editor {
         }
         let tab = &self.tabs[self.active];
         let diagnostics = &tab.decorations.diagnostics;
-        if !self.read_only {
+        let has_diff = !tab.decorations.gutters.is_empty() || !tab.decorations.diffs.is_empty();
+        let diff_count = tab.decorations.diffs.len();
+        if !self.read_only || has_diff || !diagnostics.is_empty() {
             tabs = tabs.push(Space::new().width(Fill));
         }
         let yaml = !self.read_only && self.active == 0 && self.yaml.started();
         let completing = yaml && self.yaml.active();
         if yaml {
             tabs = tabs.push(self.yaml.control());
+        }
+        if has_diff {
+            let diff_label = if diff_count > 0 {
+                format!("Live diff · {diff_count}")
+            } else {
+                "Live diff".to_owned()
+            };
+            let diff_color = if tab.show_diff {
+                T.text.on_accent
+            } else if diff_count > 0 {
+                T.status.warn
+            } else {
+                T.text.secondary
+            };
+            tabs = tabs.push(tooltip(
+                button(
+                    text(diff_label)
+                        .size(T.fonts.log_size)
+                        .font(font_ui_medium())
+                        .color(color(diff_color)),
+                )
+                .padding([U, U * 2.])
+                .style(ghost_button_style(tab.show_diff))
+                .on_press(Message::ToggleDiff),
+                tooltip_box("Compare Compose file against deployed containers"),
+                tooltip::Position::Bottom,
+            ));
         }
         if !diagnostics.is_empty() {
             tabs = tabs.push(tooltip(
@@ -667,12 +807,12 @@ impl Editor {
                 tooltip::Position::Bottom,
             ));
         }
-        if !self.read_only || !diagnostics.is_empty() {
+        if !self.read_only || !diagnostics.is_empty() || has_diff {
             tabs = tabs.push(Space::new().width(U * 2.));
         }
         let tabs: Element<'_, Message> = if self.read_only {
-            // Remote files are listed in the stack tab strip, so only issues show here.
-            if diagnostics.is_empty() {
+            // Remote files are listed in the stack tab strip, so only diff/issues show here.
+            if diagnostics.is_empty() && !has_diff {
                 Space::new().height(0).into()
             } else {
                 column![
@@ -807,71 +947,270 @@ impl Editor {
         )
         .width(Fill)
         .style(|_| container::Style::default().background(color(T.bg.editor)));
-        let mut body = column![
-            tabs,
-            container(editor)
-                .height(Fill)
-                .width(Fill)
-                .style(|_| container::Style::default().background(color(T.bg.editor)))
-        ];
-        if completing {
-            body = body.push(h_divider()).push(self.yaml.choices());
-        } else if let Some(d) = diagnostics.get(tab.problem) {
-            let mut warning = row![
-                text("▲").size(T.fonts.log_size).color(color(T.status.warn)),
-                button(
-                    text(&d.message)
-                        .size(T.fonts.log_size)
-                        .color(color(T.text.warn_card_text))
-                )
-                .padding(0)
-                .style(link_button_style(T.text.warn_card_text))
-                .on_press(Message::Problem(tab.problem)),
-                Space::new().width(Fill),
-            ]
-            .align_y(Center)
-            .spacing(U * 1.5);
-            if diagnostics.len() > 1 {
-                warning = warning
-                    .push(
-                        text(format!("{}/{}", tab.problem + 1, diagnostics.len()))
-                            .size(T.fonts.log_size)
-                            .color(color(T.text.warn_card_text)),
-                    )
-                    .push(
-                        button(text("Next").size(T.fonts.log_size))
-                            .padding([U * 0.75, U * 2.])
-                            .style(secondary_button_style)
-                            .on_press(Message::Problem((tab.problem + 1) % diagnostics.len())),
-                    );
-            }
-            if !self.read_only
-                && let Some(fix) = &d.fix
-            {
-                warning = warning.push(
+        let mut body = if tab.show_diff {
+            column![tabs, diff_view(tab, self.read_only)]
+        } else {
+            let mut code_body = column![
+                tabs,
+                container(editor)
+                    .height(Fill)
+                    .width(Fill)
+                    .style(|_| container::Style::default().background(color(T.bg.editor)))
+            ];
+            if completing {
+                code_body = code_body.push(h_divider()).push(self.yaml.choices());
+            } else if let Some(d) = diagnostics.get(tab.problem) {
+                let mut warning = row![
+                    text("▲").size(T.fonts.log_size).color(color(T.status.warn)),
                     button(
-                        text(&fix.title)
+                        text(&d.message)
                             .size(T.fonts.log_size)
-                            .font(font_ui_medium()),
+                            .color(color(T.text.warn_card_text))
                     )
-                    .padding([U * 0.75, U * 2.])
-                    .style(link_button_style(T.text.warn_card_title))
-                    .on_press(Message::Apply(tab.problem)),
+                    .padding(0)
+                    .style(link_button_style(T.text.warn_card_text))
+                    .on_press(Message::Problem(tab.problem)),
+                    Space::new().width(Fill),
+                ]
+                .align_y(Center)
+                .spacing(U * 1.5);
+                if diagnostics.len() > 1 {
+                    warning = warning
+                        .push(
+                            text(format!("{}/{}", tab.problem + 1, diagnostics.len()))
+                                .size(T.fonts.log_size)
+                                .color(color(T.text.warn_card_text)),
+                        )
+                        .push(
+                            button(text("Next").size(T.fonts.log_size))
+                                .padding([U * 0.75, U * 2.])
+                                .style(secondary_button_style)
+                                .on_press(Message::Problem((tab.problem + 1) % diagnostics.len())),
+                        );
+                }
+                if !self.read_only
+                    && let Some(fix) = &d.fix
+                {
+                    warning = warning.push(
+                        button(
+                            text(&fix.title)
+                                .size(T.fonts.log_size)
+                                .font(font_ui_medium()),
+                        )
+                        .padding([U * 0.75, U * 2.])
+                        .style(link_button_style(T.text.warn_card_title))
+                        .on_press(Message::Apply(tab.problem)),
+                    );
+                }
+                code_body = code_body.push(h_divider()).push(
+                    container(warning)
+                        .padding([U * 1.5, U * 3.])
+                        .width(Fill)
+                        .style(|_| container::Style::default().background(color(T.bg.warn))),
                 );
             }
-            body = body.push(h_divider()).push(
-                container(warning)
-                    .padding([U * 1.5, U * 3.])
-                    .width(Fill)
-                    .style(|_| container::Style::default().background(color(T.bg.warn))),
-            );
-        }
-        container(body.push(h_divider()).push(footer).height(Fill))
+            code_body
+        };
+        body = body.push(h_divider()).push(footer).height(Fill);
+        container(body)
             .width(Length::FillPortion(2))
             .height(Fill)
             .style(|_| container::Style::default().background(color(T.bg.panel)))
             .into()
     }
+}
+
+fn diff_view<'a>(tab: &'a Tab, read_only: bool) -> Element<'a, Message> {
+    let diffs = &tab.decorations.diffs;
+    let summary = match diffs.len() {
+        0 => "All comparable fields match deployed containers".to_owned(),
+        1 => "1 difference between file and deployed containers".to_owned(),
+        n => format!("{n} differences between file and deployed containers"),
+    };
+    let header = container(
+        row![
+            text("Live vs. file")
+                .size(T.fonts.ui_size)
+                .font(font_ui_semibold())
+                .color(color(T.text.primary)),
+            text(summary)
+                .size(T.fonts.log_size)
+                .color(color(if diffs.is_empty() {
+                    T.text.muted
+                } else {
+                    T.status.warn
+                })),
+            Space::new().width(Fill),
+            button(text("Back to editor").size(T.fonts.log_size))
+                .padding([U * 0.75, U * 2.])
+                .style(secondary_button_style)
+                .on_press(Message::ToggleDiff),
+        ]
+        .spacing(U * 2.)
+        .align_y(Center),
+    )
+    .padding([U * 1.5, U * 3.])
+    .width(Fill)
+    .style(|_| container::Style::default().background(color(T.bg.panel)));
+
+    let content: Element<'a, Message> = if diffs.is_empty() {
+        container(
+            text("No differences found between this Compose file and deployed containers.")
+                .size(T.fonts.log_size)
+                .color(color(T.text.muted)),
+        )
+        .center(Fill)
+        .into()
+    } else {
+        struct ServiceDiffGroup<'a> {
+            service: &'a str,
+            target: Option<&'a ResourceId>,
+            first_line: usize,
+            entries: Vec<(usize, &'a DiffEntry)>,
+        }
+        let mut groups: Vec<ServiceDiffGroup<'a>> = Vec::new();
+        for (idx, entry) in diffs.iter().enumerate() {
+            if let Some(group) = groups.iter_mut().find(|g| g.service == entry.service) {
+                group.entries.push((idx, entry));
+            } else {
+                groups.push(ServiceDiffGroup {
+                    service: entry.service.as_str(),
+                    target: entry.target.as_ref(),
+                    first_line: entry.line,
+                    entries: vec![(idx, entry)],
+                });
+            }
+        }
+        let mut list = column![].spacing(U * 3.).padding(U * 3.).width(Fill);
+        for ServiceDiffGroup {
+            service,
+            target,
+            first_line,
+            entries,
+        } in groups
+        {
+            let mut group_head = row![
+                text(service)
+                    .size(T.fonts.ui_size)
+                    .font(font_ui_semibold())
+                    .color(color(T.text.primary)),
+                Space::new().width(Fill),
+            ]
+            .spacing(U * 2.)
+            .align_y(Center);
+            if let Some(target) = target {
+                group_head = group_head.push(
+                    button(text("Inspect").size(T.fonts.log_size))
+                        .padding([U * 0.5, U * 1.5])
+                        .style(link_button_style(T.text.link_on_panel))
+                        .on_press(Message::Inspect(target.clone())),
+                );
+            }
+            group_head = group_head.push(
+                button(text(format!("Line {} ↗", first_line + 1)).size(T.fonts.log_size))
+                    .padding([U * 0.5, U * 1.5])
+                    .style(link_button_style(T.text.link_on_panel))
+                    .on_press(Message::JumpLine(first_line)),
+            );
+
+            let mut group_col = column![group_head].spacing(U * 1.5).width(Fill);
+            for (idx, entry) in entries {
+                let mut card_head = row![
+                    text(&entry.field)
+                        .size(T.fonts.log_size)
+                        .font(font_code())
+                        .color(color(T.syntax.key)),
+                    Space::new().width(Fill),
+                    button(text(format!("Line {}", entry.line + 1)).size(T.fonts.log_size))
+                        .padding([U * 0.5, U * 1.5])
+                        .style(link_button_style(T.text.secondary))
+                        .on_press(Message::JumpLine(entry.line)),
+                ]
+                .spacing(U * 1.5)
+                .align_y(Center);
+                if !read_only && entry.revert.is_some() {
+                    card_head = card_head.push(
+                        button(text("Use deployed").size(T.fonts.log_size))
+                            .padding([U * 0.75, U * 2.])
+                            .style(secondary_button_style)
+                            .on_press(Message::RevertDiff(idx)),
+                    );
+                }
+                let live_row = container(
+                    row![
+                        text("- live")
+                            .size(T.fonts.log_size)
+                            .font(font_code())
+                            .color(color(T.text.error)),
+                        text(entry.live.as_deref().unwrap_or("not deployed"))
+                            .size(T.fonts.log_size)
+                            .font(font_code())
+                            .color(color(T.text.primary))
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    ]
+                    .spacing(U * 2.)
+                    .align_y(Center),
+                )
+                .padding([U, U * 2.])
+                .width(Fill)
+                .style(|_| container::Style {
+                    background: Some(color(T.bg.error).into()),
+                    border: iced::border::rounded(U),
+                    ..Default::default()
+                });
+                let file_row = container(
+                    row![
+                        text("+ file")
+                            .size(T.fonts.log_size)
+                            .font(font_code())
+                            .color(color(T.status.ok)),
+                        text(&entry.file)
+                            .size(T.fonts.log_size)
+                            .font(font_code())
+                            .color(color(T.text.primary))
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    ]
+                    .spacing(U * 2.)
+                    .align_y(Center),
+                )
+                .padding([U, U * 2.])
+                .width(Fill)
+                .style(|_| container::Style {
+                    background: Some(color(T.bg.ok).into()),
+                    border: iced::border::rounded(U),
+                    ..Default::default()
+                });
+                group_col = group_col.push(
+                    container(column![card_head, live_row, file_row].spacing(U))
+                        .padding(U * 2.)
+                        .width(Fill)
+                        .style(|_| container::Style {
+                            background: Some(color(T.bg.panel).into()),
+                            border: iced::Border {
+                                color: color(T.border.divider),
+                                width: 1.0,
+                                radius: (U * 1.5).into(),
+                            },
+                            ..Default::default()
+                        }),
+                );
+            }
+            list = list.push(group_col);
+        }
+        scrollable(list).height(Fill).width(Fill).into()
+    };
+
+    column![
+        header,
+        h_divider(),
+        container(content)
+            .height(Fill)
+            .width(Fill)
+            .style(|_| container::Style::default().background(color(T.bg.editor))),
+    ]
+    .height(Fill)
+    .width(Fill)
+    .into()
 }
 
 #[cfg(test)]
@@ -987,16 +1326,34 @@ mod tests {
         send(&mut editor, Message::Apply(0));
         let expected = format!("# café\n{original}");
         assert_eq!(editor.tabs[0].source, expected.replace("64m", "256m"));
-        assert!(editor.tabs[0].decorations.diagnostics.is_empty());
+        assert_eq!(editor.tabs[0].decorations.diagnostics.len(), 1);
+        assert!(
+            editor.tabs[0].decorations.diagnostics[0]
+                .message
+                .starts_with("redis drift · ")
+        );
+        assert_eq!(editor.tabs[0].decorations.diffs.len(), 1);
         send(&mut editor, Message::Undo);
         assert_eq!(editor.tabs[0].source, expected);
         assert_eq!(editor.tabs[0].decorations.diagnostics.len(), 1);
+        assert!(
+            editor.tabs[0].decorations.diagnostics[0]
+                .message
+                .starts_with("redis · Docker reported an OOM kill")
+        );
+        assert!(editor.tabs[0].decorations.diffs.is_empty());
         send(&mut editor, Message::Select(1));
         assert!(editor.tabs[1].decorations.gutters.is_empty());
         assert!(editor.tabs[1].decorations.diagnostics.is_empty());
         send(&mut editor, Message::Select(0));
         send(&mut editor, Message::Redo);
-        assert!(editor.tabs[0].decorations.diagnostics.is_empty());
+        assert_eq!(editor.tabs[0].decorations.diagnostics.len(), 1);
+        assert!(
+            editor.tabs[0].decorations.diagnostics[0]
+                .message
+                .starts_with("redis drift · ")
+        );
+        assert_eq!(editor.tabs[0].decorations.diffs.len(), 1);
     }
 
     #[test]
@@ -1095,5 +1452,44 @@ mod tests {
         let missing = ResourceId::new(&backend, ResourceKind::Image, "sha256:nope");
         assert!(!editor.has_definition(&missing));
         assert!(editor.focus_definition(&missing).is_none());
+    }
+
+    #[test]
+    fn toggle_diff_reverts_field_and_read_only_blocks_revert() {
+        use dockyard_core::{Backend, BackendEvent, FakeBackend};
+        let fake = FakeBackend::mockup(Default::default()).remove(0);
+        let store = Store::new(Default::default());
+        let backend = fake.id();
+        for resource in &fake.data().resources {
+            store.apply(BackendEvent::Upsert(resource.clone()));
+        }
+        let mut editor = Editor::examples(vec![Arc::new(dockyard_compose::DemoServices)]);
+        editor.refresh(&store, &backend);
+        assert!(editor.has_diff_context());
+        assert!(editor.tabs[0].decorations.diffs.is_empty());
+
+        let _ = editor.update(Message::Apply(0), &store, &backend);
+        assert_eq!(editor.tabs[0].decorations.diffs.len(), 1);
+        assert!(editor.toggle_diff());
+        assert!(editor.tabs[0].show_diff);
+
+        let _ = editor.update(Message::RevertDiff(0), &store, &backend);
+        assert!(editor.tabs[0].decorations.diffs.is_empty());
+        assert!(editor.tabs[0].show_diff);
+        let _ = editor.update(Message::Undo, &store, &backend);
+        assert_eq!(editor.tabs[0].decorations.diffs.len(), 1);
+
+        let mut remote = Editor::remote(
+            vec![("/app/compose.yml".into(), editor.tabs[0].source.clone())],
+            vec![Arc::new(dockyard_compose::DemoServices)],
+        );
+        remote.refresh(&store, &backend);
+        assert_eq!(remote.tabs[0].decorations.diffs.len(), 1);
+        let _ = remote.update(Message::ToggleDiff, &store, &backend);
+        assert!(remote.tabs[0].show_diff);
+        let _ = remote.update(Message::RevertDiff(0), &store, &backend);
+        assert_eq!(remote.tabs[0].decorations.diffs.len(), 1);
+        let _ = remote.update(Message::JumpLine(2), &store, &backend);
+        assert!(!remote.tabs[0].show_diff);
     }
 }

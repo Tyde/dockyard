@@ -129,6 +129,67 @@ impl Preview {
         Some(task.map(move |m| Message::Editor(request, m)))
     }
 
+    pub fn has_diff_context(&self) -> bool {
+        self.current()
+            .and_then(|p| p.editor.as_ref())
+            .is_some_and(editor::Editor::has_diff_context)
+    }
+
+    pub fn diffs_for(&self, target: &ResourceId) -> Vec<dockyard_editor::DiffEntry> {
+        if let Some(active) = self.active
+            && let Some(editor) = self.tabs.get(active).and_then(|p| p.editor.as_ref())
+        {
+            let found = editor.diffs_for(target);
+            if !found.is_empty() {
+                return found;
+            }
+        }
+        for (i, p) in self.tabs.iter().enumerate() {
+            if Some(i) == self.active {
+                continue;
+            }
+            if let Some(editor) = &p.editor {
+                let found = editor.diffs_for(target);
+                if !found.is_empty() {
+                    return found;
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn open_diff(&mut self, target: Option<&ResourceId>) -> bool {
+        if let Some(active) = self.active
+            && let Some(editor) = self.tabs.get_mut(active).and_then(|p| p.editor.as_mut())
+            && editor.open_diff(target)
+        {
+            return true;
+        }
+        if let Some(target) = target {
+            for index in 0..self.tabs.len() {
+                if Some(index) == self.active {
+                    continue;
+                }
+                if self.tabs[index]
+                    .editor
+                    .as_mut()
+                    .is_some_and(|e| e.open_diff(Some(target)))
+                {
+                    self.activate(index);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn toggle_diff(&mut self) -> bool {
+        self.active
+            .and_then(|i| self.tabs.get_mut(i))
+            .and_then(|p| p.editor.as_mut())
+            .is_some_and(editor::Editor::toggle_diff)
+    }
+
     pub fn reload(&mut self, store: &Store) {
         if self.can_reload(store)
             && let Some(index) = self.active

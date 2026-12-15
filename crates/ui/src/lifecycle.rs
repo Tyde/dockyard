@@ -39,14 +39,14 @@ pub(crate) fn can_exec(s: &ResourceSnapshot) -> bool {
 }
 
 impl Action {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Start => "Start",
             Self::Stop => "Stop",
             Self::Restart => "Restart",
         }
     }
-    fn available(self, s: &ResourceSnapshot) -> bool {
+    pub(crate) fn available(self, s: &ResourceSnapshot) -> bool {
         let Some(running) = running_state(s) else {
             return false;
         };
@@ -63,6 +63,16 @@ impl Action {
             Self::Restart => Command::Restart(id),
         }
     }
+}
+
+pub(crate) fn request(action: Action, store: &Store, s: &ResourceSnapshot) -> Option<Request> {
+    let version = store.first_seen_version(&s.id)?;
+    action.available(s).then(|| Request {
+        action,
+        id: s.id.clone(),
+        name: s.name.clone(),
+        version,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

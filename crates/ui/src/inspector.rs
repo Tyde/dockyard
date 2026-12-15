@@ -18,6 +18,12 @@ use iced::{
 };
 use serde_json::Value;
 
+pub(crate) struct DriftNotice {
+    pub field: String,
+    pub live: String,
+    pub file: String,
+}
+
 pub(crate) struct Links<N, F, D, C, M> {
     pub navigate: N,
     pub show_fix: F,
@@ -37,6 +43,7 @@ pub(crate) fn view<'a, M: Clone + 'a>(
     fill_width: bool,
     labels_expanded: bool,
     copied_label: Option<&str>,
+    drift: (&[DriftNotice], Option<M>),
     links: Links<
         impl Fn(ResourceId) -> M + 'a,
         impl Fn(&str) -> Option<M>,
@@ -167,6 +174,9 @@ pub(crate) fn view<'a, M: Clone + 'a>(
     let mut body = column![resource_header].spacing(unit(3.0));
     for card in own_cards {
         body = body.push(card);
+    }
+    if !drift.0.is_empty() {
+        body = body.push(drift_card(drift.0, drift.1));
     }
 
     match snapshot.id.kind {
@@ -693,6 +703,54 @@ fn card<'a, M: Clone + 'a>(
                 width: if error { 1.0 } else { 0.0 },
                 radius: unit(1.5).into(),
             },
+            ..Default::default()
+        })
+        .into()
+}
+
+fn drift_card<'a, M: Clone + 'a>(entries: &[DriftNotice], show_diff: Option<M>) -> Element<'a, M> {
+    let mut lines = column![
+        text("Unapplied Compose changes")
+            .size(T.fonts.log_size)
+            .font(font_ui_semibold())
+            .color(color(T.text.warn_card_title)),
+    ]
+    .spacing(unit(1.0));
+    for entry in entries.iter().take(4) {
+        lines = lines.push(
+            text(format!("{}: {} → {}", entry.field, entry.live, entry.file))
+                .size(T.fonts.log_size)
+                .font(font_code())
+                .color(color(T.text.warn_card_text))
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .width(Length::Fill),
+        );
+    }
+    if entries.len() > 4 {
+        lines = lines.push(
+            text(format!("+ {} more", entries.len() - 4))
+                .size(T.fonts.log_size)
+                .color(color(T.text.warn_card_text)),
+        );
+    }
+    if let Some(msg) = show_diff {
+        lines = lines.push(
+            button(
+                text("View live diff")
+                    .size(T.fonts.log_size)
+                    .color(color(T.text.warn_card_title)),
+            )
+            .padding([unit(0.75), unit(1.0)])
+            .style(link_button_style(T.text.warn_card_title))
+            .on_press(msg),
+        );
+    }
+    container(lines)
+        .padding(unit(2.5))
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(color(T.bg.warn).into()),
+            border: iced::border::rounded(unit(1.5)),
             ..Default::default()
         })
         .into()

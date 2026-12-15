@@ -17,10 +17,11 @@ use iced::{Element, Event, Length, Pixels, Point, Rectangle, Size, alignment, wi
 const U: f32 = T.sizes.unit;
 const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Action {
     Select(ResourceId),
     Open(ResourceId),
+    ContextMenu(ResourceId, Point),
 }
 
 fn is_group_heading(row: &Row) -> bool {
@@ -54,6 +55,7 @@ pub(crate) enum Message {
     KeyExpand,
     KeyCollapse,
     KeyOpen,
+    ContextMenu(usize, Point),
 }
 #[derive(Clone)]
 struct Row {
@@ -204,6 +206,20 @@ impl Tree {
             collapsed.insert(key);
         }
         self.rebuild();
+    }
+
+    pub(crate) fn is_collapsed(&self, id: &ResourceId) -> Option<bool> {
+        let key = Key::Resource(id.clone());
+        let row = self.rows.iter().find(|r| r.key == key)?;
+        if row.children.is_empty() {
+            return None;
+        }
+        let collapsed = if self.filtering() {
+            &self.filter_collapsed
+        } else {
+            &self.collapsed
+        };
+        Some(collapsed.contains(&key))
     }
 
     fn filtering(&self) -> bool {
@@ -476,6 +492,17 @@ impl Tree {
                     return Some(Action::Open(id.clone()));
                 }
             }
+            Message::ContextMenu(i, pos) => {
+                self.last_click = None;
+                if let Some(Row {
+                    key: Key::Resource(id),
+                    ..
+                }) = self.rows.get(i)
+                {
+                    self.selected = Some(id.clone());
+                    return Some(Action::ContextMenu(id.clone(), pos));
+                }
+            }
         }
         None
     }
@@ -532,7 +559,11 @@ impl Tree {
             }
         }
     }
-    pub(crate) fn view(&self, selected: Option<&ResourceId>) -> Element<'_, Message> {
+    pub(crate) fn view(
+        &self,
+        selected: Option<&ResourceId>,
+        allow_keyboard: bool,
+    ) -> Element<'_, Message> {
         use iced::widget::{Space, button, column, container, row, text, text_input, tooltip};
         let mut header_row = row![
             text("Services")
@@ -622,7 +653,8 @@ impl Tree {
             filter_bar,
             TreeWidget {
                 tree: self,
-                selected: selected.cloned()
+                selected: selected.cloned(),
+                allow_keyboard,
             }
         ]
         .width(T.sizes.tree_width)
@@ -865,6 +897,7 @@ fn draw_mark(frame: &mut canvas::Frame, row: &Row, y: f32, collapsed: bool, high
 struct TreeWidget<'a> {
     tree: &'a Tree,
     selected: Option<ResourceId>,
+    allow_keyboard: bool,
 }
 impl Widget<Message, iced::Theme, iced::Renderer> for TreeWidget<'_> {
     fn tag(&self) -> widget::tree::Tag {
@@ -923,6 +956,24 @@ impl Widget<Message, iced::Theme, iced::Renderer> for TreeWidget<'_> {
                     }
                 }
             }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
+                *focused = cursor.is_over(bounds);
+                if !*focused {
+                    return;
+                }
+                if let (Some(p), Some(global)) = (cursor.position_in(bounds), cursor.position()) {
+                    let i = ((p.y + self.tree.offset) / T.sizes.tree_row) as usize;
+                    if self
+                        .tree
+                        .rows
+                        .get(i)
+                        .is_some_and(|r| matches!(r.key, Key::Resource(_)))
+                    {
+                        shell.publish(Message::ContextMenu(i, global));
+                        shell.capture_event();
+                    }
+                }
+            }
             Event::Window(window::Event::Unfocused) => *focused = false,
             Event::Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(bounds) => {
                 let d = match delta {
@@ -933,7 +984,11 @@ impl Widget<Message, iced::Theme, iced::Renderer> for TreeWidget<'_> {
                 shell.capture_event();
             }
             Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                if *focused && !modifiers.command() && !modifiers.control() && !modifiers.alt() =>
+                if self.allow_keyboard
+                    && *focused
+                    && !modifiers.command()
+                    && !modifiers.control()
+                    && !modifiers.alt() =>
             {
                 let msg = match key {
                     IcedKey::Named(Named::ArrowDown) => Some(Message::KeyMove(1)),

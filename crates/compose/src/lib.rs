@@ -5,8 +5,10 @@ pub use runner::valid_project_name;
 mod worker;
 pub use worker::{Session, TrackedFile, run};
 
-use dockyard_core::{Health, ResourceId, ResourceKind, Store};
-use dockyard_editor::{Decorations, Diagnostic, Document, Gutter, Inlay, Provider, QuickFix};
+use dockyard_core::{Health, HealthClass, ResourceId, ResourceKind, Store};
+use dockyard_editor::{
+    Decorations, Diagnostic, DiffEntry, Document, Gutter, Inlay, Provider, QuickFix,
+};
 use model::Project;
 
 /// Embedded examples only bind to the project named in the document.
@@ -92,18 +94,53 @@ impl Provider for Services {
             if ambiguous.contains(&entry.line) {
                 continue;
             }
-            let name = entry.name;
-            let Some((service_id, health)) = services.get(&name) else {
+            let name = &entry.name;
+            let Some((service_id, health)) = services.get(name) else {
+                if !entry.optional
+                    && let Some(range) = model::key_range(doc.source, entry.line)
+                {
+                    output.diagnostics.push(Diagnostic {
+                        range,
+                        message: format!(
+                            "{name} drift · not deployed; Compose Up creates this service."
+                        ),
+                        fix: None,
+                    });
+                    output.diffs.push(DiffEntry {
+                        service: name.clone(),
+                        target: None,
+                        field: "service".into(),
+                        line: entry.line,
+                        file: "defined in Compose".into(),
+                        live: None,
+                        revert: None,
+                    });
+                }
                 continue;
             };
             output.gutters.push(Gutter {
                 line: entry.line,
                 target: service_id.clone(),
             });
+            let drift_count = drift(doc, name, service_id, &entry, output);
+            let mut label = service_label(doc.store, service_id, health);
+            if drift_count > 0 {
+                let suffix = if drift_count == 1 {
+                    "1 diff".to_owned()
+                } else {
+                    format!("{drift_count} diffs")
+                };
+                label = format!("{label} · {suffix}");
+            }
+            let inlay_health = if drift_count > 0 && health.class() == HealthClass::Ok {
+                HealthClass::Warn
+            } else {
+                health.class()
+            };
             output.inlays.push(Inlay {
                 line: entry.line,
-                text: service_label(doc.store, service_id, health),
-                health: health.class(),
+                text: label,
+                health: inlay_health,
             });
             let Some(value_range) = entry.memory_limit else {
                 continue;
@@ -146,6 +183,90 @@ impl Provider for Services {
             });
         }
     }
+}
+
+fn drift(
+    doc: &Document<'_>,
+    name: &str,
+    service: &ResourceId,
+    entry: &model::Service,
+    output: &mut Decorations,
+) -> usize {
+    use dockyard_diagnostics::drift::{DriftField, ServiceSpec, service_drift};
+    let text = |range: &Option<std::ops::Range<usize>>| {
+        range
+            .clone()
+            .and_then(|r| doc.source.get(r))
+            .map(str::to_owned)
+    };
+    let spec = ServiceSpec {
+        image: text(&entry.image),
+        mem_limit: text(&entry.memory_limit),
+        restart: text(&entry.restart),
+        ports: entry.ports.as_ref().and_then(|p| p.entries.clone()),
+    };
+    let containers: Vec<_> = doc
+        .store
+        .children(service)
+        .into_iter()
+        .filter(|id| id.kind == ResourceKind::Container)
+        .filter_map(|id| doc.store.get(&id))
+        .collect();
+    let mut count = 0;
+    for found in service_drift(&spec, &containers) {
+        let range = match found.field {
+            DriftField::Image => entry.image.clone(),
+            DriftField::MemLimit => entry.memory_limit.clone(),
+            DriftField::Restart => entry.restart.clone(),
+            DriftField::Ports => entry
+                .ports
+                .as_ref()
+                .and_then(|p| model::key_range(doc.source, p.line)),
+        };
+        let Some(range) = range else { continue };
+        let line = match found.field {
+            DriftField::Ports => entry.ports.as_ref().map_or(entry.line, |p| p.line),
+            _ => doc.source[..range.start]
+                .bytes()
+                .filter(|b| *b == b'\n')
+                .count(),
+        };
+        let quote = doc
+            .source
+            .get(range.clone())
+            .and_then(|v| v.chars().next())
+            .filter(|c| *c == '\'' || *c == '"');
+        let fix = found
+            .revert
+            .as_ref()
+            .filter(|_| found.field != DriftField::Ports)
+            .map(|value| QuickFix {
+                title: format!("Use deployed value {value}"),
+                replacement: match quote {
+                    Some(q) => format!("{q}{value}{q}"),
+                    None => value.clone(),
+                },
+            });
+        output.diffs.push(DiffEntry {
+            service: name.to_owned(),
+            target: Some(service.clone()),
+            field: found.field.key().to_owned(),
+            line,
+            file: found.file.clone(),
+            live: Some(found.live.clone()),
+            revert: fix.as_ref().map(|f| (range.clone(), f.replacement.clone())),
+        });
+        output.diagnostics.push(Diagnostic {
+            range,
+            message: format!(
+                "{name} drift · {} Recreate {name} to apply it.",
+                found.message()
+            ),
+            fix,
+        });
+        count += 1;
+    }
+    count
 }
 
 fn service_label(store: &Store, service: &ResourceId, health: &Health) -> String {
@@ -319,5 +440,96 @@ mod tests {
         let mut cleared = Decorations::default();
         DemoServices.provide(&doc, &mut cleared);
         assert!(cleared.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn live_vs_file_diff_tracks_changes_reverts_and_undeployed_services() {
+        let backend = FakeBackend::mockup(FakeOptions::default())
+            .into_iter()
+            .find(|b| b.id().0 == "docker:local")
+            .unwrap();
+        let store = Store::new(Default::default());
+        for resource in &backend.data().resources {
+            store.apply(BackendEvent::Upsert(resource.clone()));
+        }
+
+        // Unmodified demo fixture has zero drift.
+        let source = dockyard_editor::EXAMPLES[0].2;
+        let mut syntax = Syntax::new(Language::Yaml);
+        syntax.highlight(source);
+        let mappings = syntax.mappings(source);
+        let doc = Document {
+            source,
+            mappings: &mappings,
+            store: &store,
+            backend: &backend.id(),
+        };
+        let clean = Decorations::collect(&doc, [&DemoServices as &dyn Provider]);
+        assert!(clean.diffs.is_empty());
+
+        // Bumping redis mem_limit clears OOM and reports mem_limit drift with revert.
+        let bumped = source.replacen("mem_limit: 64m", "mem_limit: 256m", 1);
+        syntax.highlight(&bumped);
+        let bumped_mappings = syntax.mappings(&bumped);
+        let bumped_doc = Document {
+            source: &bumped,
+            mappings: &bumped_mappings,
+            ..doc
+        };
+        let redis_drift = Decorations::collect(&bumped_doc, [&DemoServices as &dyn Provider]);
+        assert_eq!(redis_drift.diffs.len(), 1);
+        let diff = &redis_drift.diffs[0];
+        assert_eq!(diff.service, "redis");
+        assert_eq!(diff.field, "mem_limit");
+        assert_eq!(diff.file, "256m");
+        assert_eq!(diff.live.as_deref(), Some("64 MiB"));
+        assert_eq!(diff.revert.as_ref().unwrap().1, "64m");
+        assert_eq!(redis_drift.diagnostics.len(), 1);
+        assert!(redis_drift.diagnostics[0].message.contains("redis drift"));
+        assert!(
+            redis_drift
+                .inlays
+                .iter()
+                .any(|i| i.text.contains("1 diff") && i.health == HealthClass::Error)
+        );
+
+        // Multiple drifts + undeployed non-optional service + optional profile service.
+        let edited = bumped
+            .replacen("image: shop/api:1.14.2", "image: shop/api:2.0.0", 1)
+            .replacen("ports: [\"8080:8080\"]", "ports: [\"9090:8080\"]", 1)
+            .replacen(
+                "\nvolumes:",
+                "\n  cache:\n    image: memcached:1.6\n  debug:\n    image: busybox\n    profiles: [debug]\n\nvolumes:",
+                1,
+            );
+        syntax.highlight(&edited);
+        let edited_mappings = syntax.mappings(&edited);
+        let edited_doc = Document {
+            source: &edited,
+            mappings: &edited_mappings,
+            ..doc
+        };
+        let multi = Decorations::collect(&edited_doc, [&DemoServices as &dyn Provider]);
+        let summary: Vec<_> = multi
+            .diffs
+            .iter()
+            .map(|d| (d.service.as_str(), d.field.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("api", "image"),
+                ("api", "ports"),
+                ("redis", "mem_limit"),
+                ("cache", "service"),
+            ]
+        );
+        assert!(
+            multi
+                .inlays
+                .iter()
+                .any(|i| i.text.contains("2 diffs") && i.health == HealthClass::Warn)
+        );
+        assert!(!multi.diffs.iter().any(|d| d.service == "debug"));
     }
 }

@@ -36,6 +36,7 @@ pub(crate) enum QuickAction {
     SaveCompose,
     ReloadYaml,
     ShowDefinition,
+    ToggleLiveDiff,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -45,6 +46,7 @@ pub(crate) struct Context {
     pub can_compose: bool,
     pub can_reload: bool,
     pub can_show_definition: bool,
+    pub can_diff: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -261,6 +263,13 @@ impl Palette {
                 "Show selected in Compose",
                 "Jump to definition in Compose file",
                 QuickAction::ShowDefinition,
+            ));
+        }
+        if ctx.can_diff {
+            actions.push((
+                "Toggle Live Diff",
+                "Compare Compose file with deployed containers",
+                QuickAction::ToggleLiveDiff,
             ));
         }
         if ctx.can_save {
@@ -516,6 +525,7 @@ mod tests {
                 can_compose: true,
                 can_reload: false,
                 can_show_definition: true,
+                can_diff: true,
             },
         );
         assert!(palette.open);

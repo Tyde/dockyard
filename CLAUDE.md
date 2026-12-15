@@ -11,9 +11,11 @@ workflow of a JetBrains IDE (New UI, dark theme). Working name: **Dockyard**.
 - `design/mockup.html`: the reference screen (open it in a browser). Match it.
 
 ## Current phase
-**Phase 2 is active. Focus on Docker and Compose usability. Kubernetes is deferred.**
-The latest implementation milestone adds bidirectional Compose jump-to-definition (Services
-double-click and inspector "Show in Compose" across local, demo and SSH Compose tabs),
+**Phase 2–3 is active. Focus on Docker and Compose usability. Kubernetes is deferred.**
+The latest implementation milestone adds the live-vs-file Compose diff (inline drift warnings,
+the `Live diff` view with deployed-value revert on editable tabs, and inspector unapplied-changes
+cards), Services tree right-click context menus (routing lifecycle and Compose actions through
+confirmations), Search Everywhere (`Cmd/Ctrl+K`), bidirectional Compose jump-to-definition,
 conflict-checked local `--compose` saving, confirmed single-service recreate and timestamped
 Docker lifecycle events.
 See [the handoff](docs/WORKPLAN.md#session-handoff) for the next suggested work and known limits.

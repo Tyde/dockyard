@@ -1,7 +1,7 @@
 use crate::{
     T, color, compose, diagnostics, editor, font_code_medium, font_ui_medium, font_ui_semibold,
-    ghost_button_style, h_divider, inspector, lifecycle, logs, primary_button_style, problems,
-    remote, search, secondary_button_style, terminal, tooltip_box, tree, v_divider,
+    ghost_button_style, h_divider, inspector, lifecycle, logs, menu, primary_button_style,
+    problems, remote, search, secondary_button_style, terminal, tooltip_box, tree, v_divider,
 };
 use dockyard_core::{
     BackendId, ConnState, ExecSessionId, Health, ResourceId, ResourceKind, Store, StoreChange,
@@ -235,11 +235,12 @@ struct Shell {
     diagnostics: diagnostics::Diagnostics,
     logs: logs::Logs,
     search: search::Palette,
+    menu: menu::Menu,
     selected: Option<ResourceId>,
     labels_expanded: bool,
     copied: Option<(String, std::time::Instant)>,
     counts: [Vec<ResourceId>; 5],
-    width: f32,
+    window: Size,
     prefer_inspector: bool,
     show_tree: bool,
     show_inspector: bool,
@@ -259,11 +260,13 @@ enum Message {
     /// Show the editor diagnostic whose message starts with this prefix.
     ShowFix(String),
     ShowDefinition(ResourceId),
+    ShowDiff(Option<ResourceId>),
     Save,
     Compose(compose::Message),
     Lifecycle(lifecycle::Message),
     Terminal(terminal::Message),
     Tree(tree::Message),
+    Menu(menu::Message),
     Logs(logs::Message),
     Tool(Tool),
     Problems(problems::Message),
@@ -392,11 +395,12 @@ impl Shell {
                 diagnostics: Default::default(),
                 logs: Default::default(),
                 search: Default::default(),
+                menu: Default::default(),
                 selected: None,
                 labels_expanded: false,
                 copied: None,
                 counts: Default::default(),
-                width: T.sizes.window_width,
+                window: Size::new(T.sizes.window_width, T.sizes.window_height),
                 prefer_inspector: false,
                 show_tree: true,
                 show_inspector: true,
@@ -438,7 +442,7 @@ impl Shell {
             0.
         };
         let right_stripe = U * 10.;
-        self.width - sidebar - T.sizes.strip_icon_width - right_stripe - U * 2.
+        self.window.width - sidebar - T.sizes.strip_icon_width - right_stripe - U * 2.
             < T.sizes.tree_width * 2.6
             && (self.editor.is_some() || self.remote.as_ref().is_some_and(remote::Preview::visible))
     }
@@ -486,10 +490,19 @@ impl Shell {
                 .selected
                 .as_ref()
                 .is_some_and(|id| self.has_definition(id)),
+            can_diff: self
+                .editor
+                .as_ref()
+                .is_some_and(editor::Editor::has_diff_context)
+                || self
+                    .remote
+                    .as_ref()
+                    .is_some_and(remote::Preview::has_diff_context),
         }
     }
 
     fn open_search(&mut self) -> Task<Message> {
+        self.menu.close();
         let problem_rows = self.problem_rows();
         let ctx = self.search_context();
         self.search
@@ -546,6 +559,20 @@ impl Shell {
                         Task::none()
                     }
                 }
+                search::QuickAction::ToggleLiveDiff => {
+                    let toggled = self
+                        .editor
+                        .as_mut()
+                        .is_some_and(editor::Editor::toggle_diff)
+                        || self
+                            .remote
+                            .as_mut()
+                            .is_some_and(remote::Preview::toggle_diff);
+                    if toggled {
+                        self.prefer_inspector = false;
+                    }
+                    Task::none()
+                }
             },
         }
     }
@@ -593,13 +620,17 @@ impl Shell {
     }
 
     fn selected_compose_service(&self) -> Option<String> {
-        let project = self.controls.as_ref()?.project_name();
         let selected = self.selected.as_ref()?;
-        let service_id = match selected.kind {
-            ResourceKind::ComposeService => selected.clone(),
+        self.compose_service_for(selected)
+    }
+
+    fn compose_service_for(&self, id: &ResourceId) -> Option<String> {
+        let project = self.controls.as_ref()?.project_name();
+        let service_id = match id.kind {
+            ResourceKind::ComposeService => id.clone(),
             ResourceKind::Container => self
                 .store
-                .get(selected)?
+                .get(id)?
                 .parent
                 .filter(|p| p.kind == ResourceKind::ComposeService)?,
             _ => return None,
@@ -611,6 +642,344 @@ impl Shell {
             .and_then(|p| self.store.get(p))
             .filter(|p| p.id.kind == ResourceKind::ComposeProject)?;
         (parent.name == project).then_some(service.name)
+    }
+
+    fn service_diffs(&self, id: &ResourceId) -> Vec<dockyard_editor::DiffEntry> {
+        let Some(target) = self.definition_target(id) else {
+            return Vec::new();
+        };
+        let from_editor = self
+            .editor
+            .as_ref()
+            .map(|e| e.diffs_for(&target))
+            .unwrap_or_default();
+        if !from_editor.is_empty() {
+            return from_editor;
+        }
+        self.remote
+            .as_ref()
+            .map(|r| r.diffs_for(&target))
+            .unwrap_or_default()
+    }
+
+    fn open_context_menu(&mut self, id: ResourceId, pos: Point) {
+        self.select(id.clone(), false);
+        let Some(snap) = self.store.get(&id) else {
+            return;
+        };
+        let dirty = self.editor.as_ref().is_some_and(editor::Editor::dirty);
+        let compose_busy = self.controls.as_ref().is_some_and(compose::Controls::busy);
+        let actions_enabled = self.actions_enabled();
+        let lifecycle_busy = self
+            .lifecycle
+            .as_ref()
+            .is_some_and(lifecycle::Controls::busy);
+        let lifecycle_enabled = self.lifecycle_enabled();
+        let mut raw = Vec::new();
+        match snap.id.kind {
+            ResourceKind::Container => {
+                if self.terminals.is_some()
+                    && lifecycle::can_exec(&snap)
+                    && let Some(version) = self.store.first_seen_version(&id)
+                {
+                    raw.push(menu::Entry::Action {
+                        label: "Exec shell".into(),
+                        hint: None,
+                        danger: false,
+                        enabled: lifecycle_enabled && !lifecycle_busy,
+                        action: menu::ContextAction::ExecShell(id.clone(), version),
+                    });
+                }
+                if self.lifecycle.is_some() {
+                    for action in [
+                        lifecycle::Action::Start,
+                        lifecycle::Action::Restart,
+                        lifecycle::Action::Stop,
+                    ] {
+                        if let Some(req) = lifecycle::request(action, &self.store, &snap) {
+                            raw.push(menu::Entry::Action {
+                                label: action.label().into(),
+                                hint: None,
+                                danger: action == lifecycle::Action::Stop,
+                                enabled: lifecycle_enabled && !lifecycle_busy,
+                                action: menu::ContextAction::ContainerAction(req),
+                            });
+                        }
+                    }
+                }
+                raw.push(menu::Entry::Separator);
+                raw.push(menu::Entry::Action {
+                    label: "Show logs".into(),
+                    hint: None,
+                    danger: false,
+                    enabled: true,
+                    action: menu::ContextAction::ShowLogs(id.clone()),
+                });
+                if self.has_definition(&id) {
+                    raw.push(menu::Entry::Action {
+                        label: "Show in Compose".into(),
+                        hint: None,
+                        danger: false,
+                        enabled: true,
+                        action: menu::ContextAction::ShowDefinition(id.clone()),
+                    });
+                }
+                if !self.service_diffs(&id).is_empty() {
+                    raw.push(menu::Entry::Action {
+                        label: "View live diff".into(),
+                        hint: None,
+                        danger: false,
+                        enabled: true,
+                        action: menu::ContextAction::ShowDiff(id.clone()),
+                    });
+                }
+                if let Some(svc) = self.compose_service_for(&id) {
+                    raw.push(menu::Entry::Action {
+                        label: format!("Recreate {svc}"),
+                        hint: dirty.then(|| "save first".into()),
+                        danger: false,
+                        enabled: actions_enabled && !compose_busy,
+                        action: menu::ContextAction::RecreateService(svc),
+                    });
+                }
+                raw.push(menu::Entry::Separator);
+                raw.push(menu::Entry::Action {
+                    label: "Copy name".into(),
+                    hint: None,
+                    danger: false,
+                    enabled: true,
+                    action: menu::ContextAction::Copy("name".into(), snap.name.clone()),
+                });
+                if let Some(image) = snap.detail["image"].as_str().filter(|s| !s.is_empty()) {
+                    raw.push(menu::Entry::Action {
+                        label: "Copy image".into(),
+                        hint: None,
+                        danger: false,
+                        enabled: true,
+                        action: menu::ContextAction::Copy("image".into(), image.to_owned()),
+                    });
+                }
+            }
+            ResourceKind::ComposeService => {
+                raw.push(menu::Entry::Action {
+                    label: "Show logs".into(),
+                    hint: None,
+                    danger: false,
+                    enabled: true,
+                    action: menu::ContextAction::ShowLogs(id.clone()),
+                });
+                if self.has_definition(&id) {
+                    raw.push(menu::Entry::Action {
+                        label: "Show in Compose".into(),
+                        hint: None,
+                        danger: false,
+                        enabled: true,
+                        action: menu::ContextAction::ShowDefinition(id.clone()),
+                    });
+                }
+                if !self.service_diffs(&id).is_empty() {
+                    raw.push(menu::Entry::Action {
+                        label: "View live diff".into(),
+                        hint: None,
+                        danger: false,
+                        enabled: true,
+                        action: menu::ContextAction::ShowDiff(id.clone()),
+                    });
+                }
+                if let Some(svc) = self.compose_service_for(&id) {
+                    raw.push(menu::Entry::Action {
+                        label: format!("Recreate {svc}"),
+                        hint: dirty.then(|| "save first".into()),
+                        danger: false,
+                        enabled: actions_enabled && !compose_busy,
+                        action: menu::ContextAction::RecreateService(svc),
+                    });
+                }
+                if let Some(collapsed) = self.tree.is_collapsed(&id) {
+                    raw.push(menu::Entry::Action {
+                        label: if collapsed { "Expand" } else { "Collapse" }.into(),
+                        hint: None,
+                        danger: false,
+                        enabled: true,
+                        action: menu::ContextAction::ToggleExpand(id.clone()),
+                    });
+                }
+                raw.push(menu::Entry::Separator);
+                raw.push(menu::Entry::Action {
+                    label: "Copy name".into(),
+                    hint: None,
+                    danger: false,
+                    enabled: true,
+                    action: menu::ContextAction::Copy("name".into(), snap.name.clone()),
+                });
+            }
+            ResourceKind::ComposeProject => {
+                raw.push(menu::Entry::Action {
+                    label: "Show logs".into(),
+                    hint: None,
+                    danger: false,
+                    enabled: true,
+                    action: menu::ContextAction::ShowLogs(id.clone()),
+                });
+                if self.has_definition(&id) {
+                    raw.push(menu::Entry::Action {
+                        label: "Show in Compose".into(),
+                        hint: None,
+                        danger: false,
+                        enabled: true,
+                        action: menu::ContextAction::ShowDefinition(id.clone()),
+                    });
+                }
+                if !self.service_diffs(&id).is_empty() {
+                    raw.push(menu::Entry::Action {
+                        label: "View live diff".into(),
+                        hint: None,
+                        danger: false,
+                        enabled: true,
+                        action: menu::ContextAction::ShowDiff(id.clone()),
+                    });
+                }
+                if self
+                    .remote
+                    .as_ref()
+                    .is_some_and(|r| r.visible() && r.can_reload(&self.store))
+                {
+                    raw.push(menu::Entry::Action {
+                        label: "Reload remote YAML".into(),
+                        hint: None,
+                        danger: false,
+                        enabled: true,
+                        action: menu::ContextAction::ReloadYaml,
+                    });
+                }
+                if self
+                    .controls
+                    .as_ref()
+                    .is_some_and(|c| c.project_name() == snap.name)
+                {
+                    raw.push(menu::Entry::Separator);
+                    raw.push(menu::Entry::Action {
+                        label: "Compose Up".into(),
+                        hint: dirty.then(|| "save first".into()),
+                        danger: false,
+                        enabled: actions_enabled && !compose_busy,
+                        action: menu::ContextAction::ComposeUp,
+                    });
+                    raw.push(menu::Entry::Action {
+                        label: "Compose Down".into(),
+                        hint: dirty.then(|| "save first".into()),
+                        danger: true,
+                        enabled: actions_enabled && !compose_busy,
+                        action: menu::ContextAction::ComposeDown,
+                    });
+                }
+                if let Some(collapsed) = self.tree.is_collapsed(&id) {
+                    raw.push(menu::Entry::Action {
+                        label: if collapsed { "Expand" } else { "Collapse" }.into(),
+                        hint: None,
+                        danger: false,
+                        enabled: true,
+                        action: menu::ContextAction::ToggleExpand(id.clone()),
+                    });
+                }
+                raw.push(menu::Entry::Separator);
+                raw.push(menu::Entry::Action {
+                    label: "Copy name".into(),
+                    hint: None,
+                    danger: false,
+                    enabled: true,
+                    action: menu::ContextAction::Copy("name".into(), snap.name.clone()),
+                });
+            }
+            ResourceKind::Image | ResourceKind::Volume | ResourceKind::Network => {
+                raw.push(menu::Entry::Action {
+                    label: "Inspect".into(),
+                    hint: None,
+                    danger: false,
+                    enabled: true,
+                    action: menu::ContextAction::Inspect(id.clone()),
+                });
+                raw.push(menu::Entry::Separator);
+                raw.push(menu::Entry::Action {
+                    label: "Copy name".into(),
+                    hint: None,
+                    danger: false,
+                    enabled: true,
+                    action: menu::ContextAction::Copy("name".into(), snap.name.clone()),
+                });
+                if snap.id.kind == ResourceKind::Volume
+                    && let Some(mp) = snap.detail["mountpoint"].as_str().filter(|s| !s.is_empty())
+                {
+                    raw.push(menu::Entry::Action {
+                        label: "Copy mountpoint".into(),
+                        hint: None,
+                        danger: false,
+                        enabled: true,
+                        action: menu::ContextAction::Copy("mountpoint".into(), mp.to_owned()),
+                    });
+                }
+            }
+            _ => return,
+        }
+
+        let mut entries = Vec::with_capacity(raw.len());
+        for entry in raw {
+            if matches!(entry, menu::Entry::Separator)
+                && (entries.is_empty() || matches!(entries.last(), Some(menu::Entry::Separator)))
+            {
+                continue;
+            }
+            entries.push(entry);
+        }
+        if matches!(entries.last(), Some(menu::Entry::Separator)) {
+            entries.pop();
+        }
+        self.menu.open(id, snap.name, pos, entries);
+    }
+
+    fn activate_context_action(&mut self, action: menu::ContextAction) -> Task<Message> {
+        match action {
+            menu::ContextAction::ExecShell(id, version) => {
+                self.update(Message::Terminal(terminal::Message::Open(id, version)))
+            }
+            menu::ContextAction::ContainerAction(req) => {
+                self.show_inspector = true;
+                self.prefer_inspector = true;
+                self.update(Message::Lifecycle(lifecycle::Message::Ask(req)))
+            }
+            menu::ContextAction::ShowLogs(id) => {
+                if let Some(tabs) = &mut self.terminals {
+                    tabs.show_logs();
+                }
+                self.logs.select(&self.store, Some(&id));
+                self.show_logs = true;
+                self.show_problems = false;
+                Task::none()
+            }
+            menu::ContextAction::ShowDefinition(id) => self.update(Message::ShowDefinition(id)),
+            menu::ContextAction::ShowDiff(id) => self.update(Message::ShowDiff(Some(id))),
+            menu::ContextAction::RecreateService(svc) => {
+                self.update(Message::Compose(compose::Message::Recreate(svc)))
+            }
+            menu::ContextAction::ComposeUp => self.update(Message::Compose(compose::Message::Up)),
+            menu::ContextAction::ComposeDown => {
+                self.update(Message::Compose(compose::Message::Down))
+            }
+            menu::ContextAction::ReloadYaml => self.update(Message::Reload),
+            menu::ContextAction::ToggleExpand(id) => {
+                self.tree.toggle_resource(&id);
+                Task::none()
+            }
+            menu::ContextAction::Inspect(id) => {
+                self.select(id, false);
+                self.show_inspector = true;
+                self.prefer_inspector = true;
+                Task::none()
+            }
+            menu::ContextAction::Copy(label, value) => {
+                self.update(Message::CopyField(label, value))
+            }
+        }
     }
 
     fn save_compose(&mut self) {
@@ -644,7 +1013,10 @@ impl Shell {
 
     fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
-            Message::Resize(size) => self.width = size.width,
+            Message::Resize(size) => {
+                self.window = size;
+                self.menu.close();
+            }
             Message::SwitchPane => self.prefer_inspector = !self.prefer_inspector,
             Message::Reload => {
                 if let Some(remote) = &mut self.remote {
@@ -803,6 +1175,13 @@ impl Shell {
                             .next();
                         self.tree.set_selected(self.selected.as_ref());
                     }
+                    if self
+                        .menu
+                        .target()
+                        .is_some_and(|id| self.store.get(id).is_none())
+                    {
+                        self.menu.close();
+                    }
                 }
                 if resources || logs {
                     self.logs.refresh(&self.store, &self.backend)
@@ -849,6 +1228,20 @@ impl Shell {
                     return task;
                 }
             }
+            Message::ShowDiff(target) => {
+                let target = target.as_ref().and_then(|id| self.definition_target(id));
+                let opened = self
+                    .editor
+                    .as_mut()
+                    .is_some_and(|e| e.open_diff(target.as_ref()))
+                    || self
+                        .remote
+                        .as_mut()
+                        .is_some_and(|r| r.open_diff(target.as_ref()));
+                if opened {
+                    self.prefer_inspector = false;
+                }
+            }
             Message::Editor(msg) => {
                 if let Some(editor) = &mut self.editor {
                     return editor
@@ -875,7 +1268,17 @@ impl Shell {
                         ResourceKind::ComposeProject | ResourceKind::ComposeService
                     );
                 }
+                Some(tree::Action::ContextMenu(id, pos)) => self.open_context_menu(id, pos),
                 None => {}
+            },
+            Message::Menu(msg) => match msg {
+                menu::Message::Pick(index) => {
+                    if let Some(action) = self.menu.accept_at(index) {
+                        return self.activate_context_action(action);
+                    }
+                }
+                menu::Message::Close => self.menu.close(),
+                menu::Message::Noop => {}
             },
             Message::Logs(msg) => match self.logs.update(msg) {
                 Some(logs::Action::ClearScope) => return self.update(Message::All),
@@ -951,6 +1354,24 @@ impl Shell {
                         Key::Named(Named::ArrowDown) => self.search.move_by(1),
                         _ if modifiers.command() && key.to_latin(physical_key) == Some('k') => {
                             self.search.close();
+                        }
+                        _ => {}
+                    }
+                    return Task::none();
+                }
+                if self.menu.is_open() {
+                    match key {
+                        Key::Named(Named::Escape) => self.menu.close(),
+                        Key::Named(Named::ArrowUp) => self.menu.move_by(-1),
+                        Key::Named(Named::ArrowDown) => self.menu.move_by(1),
+                        Key::Named(Named::Enter) => {
+                            if let Some(action) = self.menu.accept() {
+                                return self.activate_context_action(action);
+                            }
+                        }
+                        _ if modifiers.command() && key.to_latin(physical_key) == Some('k') => {
+                            self.menu.close();
+                            return self.open_search();
                         }
                         _ => {}
                     }
@@ -1314,7 +1735,14 @@ impl Shell {
         .height(Fill);
         let mut upper = row![].height(Fill).spacing(U / 4.);
         if self.show_tree {
-            upper = upper.push(self.tree.view(self.selected.as_ref()).map(Message::Tree));
+            upper = upper.push(
+                self.tree
+                    .view(
+                        self.selected.as_ref(),
+                        !(self.search.open || self.menu.is_open()),
+                    )
+                    .map(Message::Tree),
+            );
         }
         if show_editor && let Some(editor) = &self.editor {
             upper = upper.push(editor.view().map(Message::Editor));
@@ -1415,14 +1843,31 @@ impl Shell {
                     .as_ref()
                     .filter(|(_, at)| at.elapsed() < std::time::Duration::from_secs(3))
                     .map(|(lbl, _)| lbl.as_str());
+                let drift_notices: Vec<inspector::DriftNotice> = self
+                    .selected
+                    .as_ref()
+                    .map(|id| {
+                        self.service_diffs(id)
+                            .into_iter()
+                            .map(|d| inspector::DriftNotice {
+                                field: d.field,
+                                live: d.live.unwrap_or_else(|| "not deployed".into()),
+                                file: d.file,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let show_diff =
+                    (!drift_notices.is_empty()).then(|| Message::ShowDiff(self.selected.clone()));
                 upper.push(inspector::view(
                     &self.store,
                     &self.diagnostics,
                     self.selected.as_ref(),
-                    no_editor && self.width > T.sizes.tree_width * 3.,
+                    no_editor && self.window.width > T.sizes.tree_width * 3.,
                     no_editor,
                     self.labels_expanded,
                     copied_label,
+                    (&drift_notices, show_diff),
                     inspector::Links {
                         navigate: Message::Navigate,
                         show_fix: |service: &str| {
@@ -1526,6 +1971,8 @@ impl Shell {
         .into();
         if self.search.open {
             stack![root, self.search.view().map(Message::Search)].into()
+        } else if let Some(menu) = self.menu.view(self.window) {
+            stack![root, menu.map(Message::Menu)].into()
         } else {
             root
         }
@@ -2396,5 +2843,119 @@ mod tests {
         let _ = shell.update(Message::Tree(tree::Message::Select(1)));
         let _ = shell.update(Message::Tree(tree::Message::Select(1)));
         assert!(shell.tree.update(tree::Message::Select(2)).is_some());
+    }
+
+    #[test]
+    fn tree_context_menu_routes_lifecycle_through_confirmation_and_escape_closes() {
+        let store = Store::new(Default::default());
+        let backend = FakeBackend::mockup(Default::default()).remove(0);
+        store.apply(BackendEvent::Connection(
+            backend.id(),
+            backend.data().connection.clone(),
+        ));
+        for snapshot in &backend.data().resources {
+            store.apply(BackendEvent::Upsert(snapshot.clone()));
+        }
+        let (commands, mut rx) = tokio::sync::mpsc::channel(4);
+        let (mut shell, _) = Shell::boot(
+            store.clone(),
+            backend.id(),
+            Some(Workspace::Examples(vec![], None)),
+            Some(DockerActions {
+                commands,
+                endpoint: "Fixture".into(),
+                fake: true,
+            }),
+        );
+        let _ = shell.update(Message::Refresh {
+            resources: true,
+            logs: false,
+            stats: false,
+        });
+
+        let api_row = 2; // Host (0) -> dev-stack (1) -> api (2)
+        let _ = shell.update(Message::Tree(tree::Message::ContextMenu(
+            api_row,
+            Point::new(80.0, 120.0),
+        )));
+        assert!(shell.menu.is_open());
+        // Pick "Stop" via keyboard navigation and verify it opens the confirmation card.
+        let _ = shell.update(Message::Key {
+            key: Key::Named(Named::ArrowDown),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::ArrowDown),
+            modifiers: Modifiers::empty(),
+            captured: false,
+        });
+        let _ = shell.update(Message::Key {
+            key: Key::Named(Named::ArrowDown),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::ArrowDown),
+            modifiers: Modifiers::empty(),
+            captured: false,
+        });
+        let _ = shell.update(Message::Key {
+            key: Key::Named(Named::Enter),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+            modifiers: Modifiers::empty(),
+            captured: false,
+        });
+        assert!(!shell.menu.is_open());
+        assert!(shell.lifecycle.as_ref().unwrap().has_confirmation());
+        assert!(rx.try_recv().is_err());
+
+        // Re-open on redis and close with Escape.
+        let _ = shell.update(Message::Tree(tree::Message::ContextMenu(
+            6,
+            Point::new(80.0, 200.0),
+        )));
+        assert!(shell.menu.is_open());
+        let _ = shell.update(Message::Key {
+            key: Key::Named(Named::Escape),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            modifiers: Modifiers::empty(),
+            captured: false,
+        });
+        assert!(!shell.menu.is_open());
+    }
+
+    #[test]
+    fn live_diff_surface_detects_fix_drift_opens_view_and_reverts() {
+        let store = Store::new(Default::default());
+        let backend = FakeBackend::mockup(Default::default()).remove(0);
+        for snapshot in &backend.data().resources {
+            store.apply(BackendEvent::Upsert(snapshot.clone()));
+        }
+        for stats in &backend.data().stats {
+            for sample in &stats.samples {
+                store.apply(BackendEvent::Stats(stats.resource.clone(), sample.clone()));
+            }
+        }
+        let (mut shell, _) = Shell::boot(
+            store.clone(),
+            backend.id(),
+            Some(Workspace::Examples(
+                vec![Arc::new(dockyard_compose::DemoServices)],
+                None,
+            )),
+            None,
+        );
+        let _ = shell.update(Message::Refresh {
+            resources: true,
+            logs: false,
+            stats: false,
+        });
+        let redis = store
+            .by_kind(&backend.id(), ResourceKind::Container)
+            .into_iter()
+            .find(|id| store.get(id).is_some_and(|s| s.name == "dev-stack-redis-1"))
+            .unwrap();
+        assert!(shell.service_diffs(&redis).is_empty());
+
+        let _ = shell.update(Message::Editor(editor::Message::Apply(0)));
+        assert_eq!(shell.service_diffs(&redis).len(), 1);
+        let _ = shell.update(Message::ShowDiff(Some(redis.clone())));
+        assert!(!shell.prefer_inspector);
+
+        let _ = shell.update(Message::Editor(editor::Message::RevertDiff(0)));
+        assert!(shell.service_diffs(&redis).is_empty());
     }
 }

@@ -2,8 +2,9 @@
 
 ## Session handoff
 
-Phase 1 is complete. Phase 2 continues with Docker and Compose. Keep Kubernetes on hold.
-The latest implementation commit is `2635b4e` on local `main`. Check `git status --short --branch`
+Phase 1 is complete. Phase 2 continues with Docker and Compose, and Phase 3 cross-workstream
+features have started. Keep Kubernetes on hold.
+The latest commit before this milestone is `f6cccc7` on local `main`. Check `git status --short --branch`
 and `git log -5 --oneline` for newer work. The workflow file exists but there is no remote or active CI.
 
 - Start with [CLAUDE.md](../CLAUDE.md), the [current UI](UI-SPEC.md#current-docker-ui) and
@@ -30,11 +31,21 @@ and `git log -5 --oneline` for newer work. The workflow file exists but there is
   single-service `Recreate <service>` (`docker compose up --detach <service>`). Double-clicking a
   Compose project, service or container in Services (or clicking "Show in Compose" in the
   inspector) jumps straight to its line across local, demo and multi-file SSH Compose tabs.
+- **Live-vs-file Compose diff and Services tree context menus are complete.** `crates/diagnostics::drift`
+  compares `image`, `mem_limit`, `restart` and running short-syntax `ports` against deployed
+  containers (skipping interpolation, non-comparable forms and ports on stopped containers),
+  while `crates/compose` flags non-optional undeployed services and emits `DiffEntry` items,
+  `Use deployed value` quick fixes and `N diff(s)` service inlays. The editor adds a `Live diff`
+  tab view with grouped `- live` / `+ file` cards, line jumps and `Use deployed` revert (read-only
+  on SSH previews); the inspector shows an "Unapplied Compose changes" card, and Search Everywhere
+  adds `Toggle Live Diff`. Right-clicking resource rows in Services opens a clamped context menu
+  whose destructive actions route through existing inspector/Compose confirmations.
 - **Suggested next steps, pending user direction**: (1) manual native-window visual check on
-  `ssh://rocky` for the single remote tab row, concurrent fetches, zerolog/Pino/Postgres log
-  colours, quieted old exits and jump-to-definition; (2) read-only Container `Files…` browser
-  (propose additive `core` contract first); or (3) Phase 3 diagnostics rules / live-vs-file Compose
-  diff and tree context menus.
+  `ssh://rocky` and `--fake` for Search Everywhere, Live diff, tree context menus, single remote
+  tab row, concurrent fetches, zerolog/Pino/Postgres log colours, quieted old exits and
+  jump-to-definition; (2) read-only Container `Files…` browser (propose additive `core` contract
+  first); or (3) additional Phase 3 diagnostics rules (e.g. missing health checks, `:latest` / tag
+  drift or host-port collisions).
 - **Polish after a real-host review (2026-12-12 & 2026-12-15)**: log levels are detected from text, old
   exits no longer fill the inspector, and remote YAML uses one tab row. On 2026-12-15 Rocky was
   reachable and verified read-only (`integration`, `compose_files`, sample log prefixes and old
@@ -45,11 +56,12 @@ and `git log -5 --oneline` for newer work. The workflow file exists but there is
   previews, no container file browser, image build or push, or Kubernetes backend. A local
   `--compose` file supports conflict-checked Save and single-service Recreate and can target a
   remote Engine. Exec opens a real shell immediately on a live container.
-- At `2635b4e` the local build, formatting, strict Clippy and 208 workspace tests passed
+- At this milestone the local build, formatting, strict Clippy and 229 workspace tests passed
   (1 opt-in language server test ignored). All 5 Docker stand-in integration tests (`replay`,
   `lifecycle`, `exec`) and `sh crates/docker/tests/ssh-replay.sh` passed. The read-only Rocky
-  `integration` and `compose_files` suites passed at `91ace26`. Lifecycle writes and interactive
-  exec were exercised only in simulation and local stand-ins.
+  `integration` and `compose_files` suites passed earlier at `91ace26`. Lifecycle writes and
+  interactive exec were exercised only in simulation and local stand-ins, and Search Everywhere,
+  Live diff and context menus have not had a native-window visual pass yet.
 
 ## Phase 0: contracts + framework spike (1–2 weeks)
 - [x] Cargo workspace with empty crates (see ARCHITECTURE.md § Workspace layout)
@@ -127,6 +139,14 @@ The other workstreams below remain longer-term goals.
 ## Phase 3: features that cross workstreams
 Inline status, diagnostics with quick fixes, live-vs-file diff, jump to definition. Each is a
 joint ticket with one named owner.
+
+- [x] Live-vs-file Compose diff (`dockyard-diagnostics::drift`, `dockyard-editor::DiffEntry`,
+      `dockyard-compose` inlay/diagnostic providers, editor `Live diff` view with `Use deployed`
+      revert, inspector unapplied-changes card, and Search Everywhere toggle). Covered by unit tests;
+      no native-window visual pass yet.
+- [x] Services tree right-click context menus (`crates/ui/src/menu.rs` + `tree.rs` + `shell.rs`)
+      mirroring inspector and Compose actions with confirmation routing and keyboard navigation.
+      Covered by unit tests; no native-window visual pass yet.
 
 ## Phase 4: hardening
 Large clusters, slow connections, credential plugins, Windows pipes, Podman, accessibility,

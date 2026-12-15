@@ -20,6 +20,18 @@ pub struct Decorations {
     pub gutters: Vec<Gutter>,
     pub inlays: Vec<Inlay>,
     pub diagnostics: Vec<Diagnostic>,
+    pub diffs: Vec<DiffEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffEntry {
+    pub service: String,
+    pub target: Option<ResourceId>,
+    pub field: String,
+    pub line: usize,
+    pub file: String,
+    pub live: Option<String>,
+    pub revert: Option<(Range<usize>, String)>,
 }
 
 pub struct Gutter {
@@ -61,6 +73,12 @@ impl Decorations {
             .diagnostics
             .retain(|d| doc.source.get(d.range.clone()).is_some());
         output.diagnostics.sort_by_key(|d| d.range.start);
+        for entry in &mut output.diffs {
+            entry.revert = entry
+                .revert
+                .take()
+                .filter(|(range, _)| doc.source.get(range.clone()).is_some());
+        }
         output
     }
 }
