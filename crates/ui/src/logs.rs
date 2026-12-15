@@ -7,18 +7,40 @@ use dockyard_core::{BackendId, LogLevel, LogLine, ResourceId, ResourceKind, Stor
 use iced::advanced::text::{Alignment, LineHeight, Shaping, Text, Wrapping};
 use iced::advanced::widget::Tree;
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, renderer};
-use iced::widget::{button, column, container, row, scrollable, text, text_input, tooltip};
+use iced::widget::{button, container, row, scrollable, text, text_input, tooltip};
 use iced::{Element, Event, Font, Length, Pixels, Point, Rectangle, Size, alignment};
 
-use crate::{T, color};
+use crate::{T, color, ghost_button_style, secondary_button_style, tooltip_box};
+
+const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LevelFilter {
+    #[default]
+    All,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Action {
+    Inspect(ResourceId),
+    Copy(String),
+    ClearScope,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) enum Message {
     Filter(String),
+    Level(LevelFilter),
     Toggle(ResourceId),
     AllSources,
+    ClearScope,
     Follow,
     Scroll(f32),
+    ClickRow(usize),
+    CopySelected,
+    InspectSelected,
     /// Handled by the shell: open the Problems panel.
     Problems,
 }
@@ -34,13 +56,17 @@ struct Entry {
 pub(crate) struct Logs {
     backend: Option<BackendId>,
     selected: Option<ResourceId>,
+    scope_label: Option<String>,
     entries: Vec<Entry>,
     cursors: HashMap<ResourceId, u64>,
     source_meta: HashMap<ResourceId, (Option<u64>, ResourceId)>,
     services: Vec<(ResourceId, String)>,
     disabled: HashSet<ResourceId>,
     query: String,
+    level: LevelFilter,
     hits: Vec<usize>,
+    selected_entry: Option<usize>,
+    last_click: Option<(usize, std::time::Instant)>,
     offset: f32,
     follow: bool,
     viewport: Rc<Cell<Size>>,
@@ -51,13 +77,17 @@ impl Default for Logs {
         Self {
             backend: None,
             selected: None,
+            scope_label: None,
             entries: Vec::new(),
             cursors: HashMap::new(),
             source_meta: HashMap::new(),
             services: Vec::new(),
             disabled: HashSet::new(),
             query: String::new(),
+            level: LevelFilter::All,
             hits: Vec::new(),
+            selected_entry: None,
+            last_click: None,
             offset: 0.0,
             follow: true,
             viewport: Rc::new(Cell::new(Size::ZERO)),
@@ -185,11 +215,19 @@ impl Logs {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn scope(&self) -> Option<&str> {
+        self.scope_label.as_deref()
+    }
+
     pub(crate) fn select(&mut self, store: &Store, id: Option<&ResourceId>) {
         if let Some(id) = id {
             self.backend = Some(id.backend.clone());
         }
         self.selected = id.cloned();
+        self.scope_label = id.and_then(|id| store.get(id)).map(|s| s.name);
+        self.selected_entry = None;
+        self.last_click = None;
         let reset = !self.disabled.is_empty();
         self.disabled.clear();
         if let Some(backend) = self.backend.clone() {
@@ -204,7 +242,13 @@ impl Logs {
         (self.hits.len() as f32 * T.sizes.log_row - self.viewport.get().height).max(0.0)
     }
     fn matches(&self, entry: &Entry, query: &str) -> bool {
-        !self.disabled.contains(&entry.id)
+        let level_ok = match self.level {
+            LevelFilter::All => true,
+            LevelFilter::Warn => matches!(entry.line.level, LogLevel::Warn | LogLevel::Error),
+            LevelFilter::Error => entry.line.level == LogLevel::Error,
+        };
+        level_ok
+            && !self.disabled.contains(&entry.id)
             && (query.is_empty()
                 || entry.line.text.to_lowercase().contains(query)
                 || self
@@ -222,16 +266,25 @@ impl Logs {
             .filter(|(_, entry)| self.matches(entry, &query))
             .map(|(i, _)| i)
             .collect();
+        if let Some(sel) = self.selected_entry
+            && !self.hits.contains(&sel)
+        {
+            self.selected_entry = None;
+        }
         self.offset = if self.follow {
             self.max_offset()
         } else {
             self.offset.min(self.max_offset())
         };
     }
-    pub(crate) fn update(&mut self, msg: Message) {
+    pub(crate) fn update(&mut self, msg: Message) -> Option<Action> {
         match msg {
             Message::Filter(q) => {
                 self.query = q;
+                self.refilter();
+            }
+            Message::Level(level) => {
+                self.level = level;
                 self.refilter();
             }
             Message::Toggle(id) => {
@@ -244,6 +297,7 @@ impl Logs {
                 self.disabled.clear();
                 self.refilter();
             }
+            Message::ClearScope => return Some(Action::ClearScope),
             Message::Follow => {
                 self.follow = !self.follow;
                 if self.follow {
@@ -257,74 +311,250 @@ impl Logs {
                 self.offset = (self.offset + delta).clamp(0.0, self.max_offset());
                 self.follow = self.offset >= self.max_offset();
             }
+            Message::ClickRow(hit_index) => {
+                if let Some(&entry_index) = self.hits.get(hit_index) {
+                    let now = std::time::Instant::now();
+                    let double = self.last_click.is_some_and(|(prev, at)| {
+                        prev == entry_index && now.duration_since(at) < DOUBLE_CLICK
+                    });
+                    self.selected_entry = Some(entry_index);
+                    if double {
+                        self.last_click = None;
+                        return Some(Action::Inspect(self.entries[entry_index].source.clone()));
+                    }
+                    self.last_click = Some((entry_index, now));
+                }
+            }
+            Message::CopySelected => {
+                if let Some(entry_index) = self.selected_entry
+                    && let Some(entry) = self.entries.get(entry_index)
+                {
+                    let time = entry.line.at.strftime("%H:%M:%S%.3f").to_string();
+                    let svc = self
+                        .services
+                        .iter()
+                        .find(|(id, _)| id == &entry.id)
+                        .map_or("", |(_, n)| n.as_str());
+                    let level = entry
+                        .line
+                        .tag
+                        .clone()
+                        .unwrap_or_else(|| format!("{:?}", entry.line.level).to_uppercase());
+                    let formatted = format!(
+                        "{time} {svc} {level} {}",
+                        without_leading_timestamp(&entry.line.text)
+                    );
+                    return Some(Action::Copy(formatted));
+                }
+            }
+            Message::InspectSelected => {
+                if let Some(entry_index) = self.selected_entry
+                    && let Some(entry) = self.entries.get(entry_index)
+                {
+                    return Some(Action::Inspect(entry.source.clone()));
+                }
+            }
             Message::Problems => {}
         }
+        None
     }
-    pub(crate) fn view(&self, problems: Option<crate::problems::Count>) -> Element<'_, Message> {
-        let mut chips = row![]
-            .spacing(T.sizes.unit)
+    pub(crate) fn toolbar_controls(&self) -> Element<'_, Message> {
+        let mut bar = row![]
+            .spacing(T.sizes.unit * 1.5)
             .align_y(alignment::Vertical::Center);
-        for (id, name) in &self.services {
-            let enabled = !self.disabled.contains(id);
-            let label = source_label(name);
-            let shortened = &label != name;
-            let chip = button(text(label).size(T.fonts.log_size))
-                .padding([T.sizes.unit, T.sizes.unit * 2.0])
-                .style(move |_, _| button::Style {
+        if let Some(scope) = &self.scope_label {
+            let scope_pill = container(
+                row![
+                    text(format!("Scope: {}", source_label(scope)))
+                        .size(T.fonts.log_size)
+                        .color(color(T.text.primary)),
+                    tooltip(
+                        button(text("×").size(T.fonts.log_size))
+                            .padding([0., T.sizes.unit])
+                            .style(ghost_button_style(false))
+                            .on_press(Message::ClearScope),
+                        tooltip_box("Show all container logs"),
+                        tooltip::Position::Top,
+                    ),
+                ]
+                .spacing(T.sizes.unit)
+                .align_y(alignment::Vertical::Center),
+            )
+            .padding([T.sizes.unit * 0.5, T.sizes.unit * 1.5])
+            .style(|_| container::Style {
+                background: Some(color(T.bg.hover).into()),
+                border: iced::Border {
+                    color: color(T.border.button),
+                    width: 1.0,
+                    radius: (T.sizes.unit * 1.5).into(),
+                },
+                ..Default::default()
+            });
+            bar = bar.push(scope_pill);
+        }
+        if self.services.len() > 1 {
+            let mut chips = row![]
+                .spacing(T.sizes.unit)
+                .align_y(alignment::Vertical::Center);
+            for (index, (id, name)) in self.services.iter().enumerate() {
+                let enabled = !self.disabled.contains(id);
+                let label = source_label(name);
+                let shortened = &label != name;
+                let dot_color = T.log_color(index);
+                let chip = button(
+                    row![
+                        container(iced::widget::Space::new())
+                            .width(T.sizes.unit * 1.5)
+                            .height(T.sizes.unit * 1.5)
+                            .style(move |_| container::Style {
+                                background: Some(color(dot_color).into()),
+                                border: iced::border::rounded(T.sizes.unit),
+                                ..Default::default()
+                            }),
+                        text(label).size(T.fonts.log_size),
+                    ]
+                    .spacing(T.sizes.unit * 1.25)
+                    .align_y(alignment::Vertical::Center),
+                )
+                .padding([T.sizes.unit * 0.75, T.sizes.unit * 2.0])
+                .style(move |_, status| button::Style {
                     background: Some(
-                        color(if enabled { T.bg.selection } else { T.bg.panel }).into(),
+                        color(if enabled {
+                            if status == button::Status::Hovered {
+                                T.bg.accent_button
+                            } else {
+                                T.bg.selection
+                            }
+                        } else if status == button::Status::Hovered {
+                            T.bg.hover
+                        } else {
+                            T.bg.panel
+                        })
+                        .into(),
                     ),
                     text_color: color(if enabled {
+                        if status == button::Status::Hovered {
+                            T.text.on_accent
+                        } else {
+                            T.text.primary
+                        }
+                    } else if status == button::Status::Hovered {
                         T.text.primary
                     } else {
                         T.text.secondary
                     }),
                     border: iced::Border {
-                        color: color(T.border.button),
-                        width: T.sizes.unit / 4.,
-                        radius: T.sizes.unit.into(),
+                        color: color(if enabled {
+                            T.border.accent
+                        } else {
+                            T.border.button
+                        }),
+                        width: 1.0,
+                        radius: (T.sizes.unit * 2.5).into(),
                     },
                     ..button::Style::default()
                 })
                 .on_press(Message::Toggle(id.clone()));
-            chips = if shortened {
-                chips.push(tooltip(
-                    chip,
-                    container(text(name).size(T.fonts.log_size))
-                        .padding(T.sizes.unit * 2.)
-                        .style(|_| container::Style::default().background(color(T.bg.hover))),
-                    tooltip::Position::Top,
-                ))
-            } else {
-                chips.push(chip)
-            };
+                chips = if shortened {
+                    chips.push(tooltip(chip, tooltip_box(name), tooltip::Position::Top))
+                } else {
+                    chips.push(chip)
+                };
+            }
+            bar = bar.push(
+                scrollable(chips)
+                    .direction(scrollable::Direction::Horizontal(
+                        scrollable::Scrollbar::default(),
+                    ))
+                    .width(Length::Fill),
+            );
+        } else {
+            bar = bar.push(iced::widget::Space::new().width(Length::Fill));
         }
-        let mut bar = row![
-            column![
-                container(text("Logs").size(T.fonts.ui_size))
-                    .center_x(T.sizes.unit * 14.)
-                    .center_y(T.sizes.panel_header - T.sizes.unit * 0.5),
-                container(iced::widget::Space::new())
-                    .width(T.sizes.unit * 14.)
-                    .height(T.sizes.unit * 0.5)
-                    .style(|_| container::Style::default().background(color(T.border.accent)))
-            ],
-            problems.map(crate::problems::header_button),
-            scrollable(chips)
-                .direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::default()
-                ))
-                .width(Length::Fill)
-        ]
-        .spacing(T.sizes.unit)
-        .align_y(alignment::Vertical::Center);
+
+        let mut warn_count = 0usize;
+        let mut error_count = 0usize;
+        for entry in &self.entries {
+            if self.disabled.contains(&entry.id) {
+                continue;
+            }
+            match entry.line.level {
+                LogLevel::Warn => warn_count += 1,
+                LogLevel::Error => error_count += 1,
+                _ => {}
+            }
+        }
+        let level_pill = |filter: LevelFilter, title: String, tint: crate::theme::Rgba| {
+            let active = self.level == filter;
+            button(text(title).size(T.fonts.log_size).color(color(if active {
+                T.text.on_accent
+            } else {
+                tint
+            })))
+            .padding([T.sizes.unit * 0.75, T.sizes.unit * 1.75])
+            .style(ghost_button_style(active))
+            .on_press(Message::Level(filter))
+        };
+        let warn_plus = warn_count + error_count;
+        let warn_label = if warn_plus > 0 {
+            format!("Warn+ {warn_plus}")
+        } else {
+            "Warn+".into()
+        };
+        let err_label = if error_count > 0 {
+            format!("Errors {error_count}")
+        } else {
+            "Errors".into()
+        };
+        bar = bar.push(
+            row![
+                level_pill(LevelFilter::All, "All".into(), T.text.secondary),
+                level_pill(
+                    LevelFilter::Warn,
+                    warn_label,
+                    if warn_plus > 0 {
+                        T.status.warn
+                    } else {
+                        T.text.secondary
+                    },
+                ),
+                level_pill(
+                    LevelFilter::Error,
+                    err_label,
+                    if error_count > 0 {
+                        T.text.error
+                    } else {
+                        T.text.secondary
+                    },
+                ),
+            ]
+            .spacing(T.sizes.unit * 0.5)
+            .align_y(alignment::Vertical::Center),
+        );
+
+        if self.selected_entry.is_some_and(|i| i < self.entries.len()) {
+            bar = bar
+                .push(
+                    button(text("Copy").size(T.fonts.log_size))
+                        .padding([T.sizes.unit, T.sizes.unit * 1.75])
+                        .style(secondary_button_style)
+                        .on_press(Message::CopySelected),
+                )
+                .push(
+                    button(text("Inspect").size(T.fonts.log_size))
+                        .padding([T.sizes.unit, T.sizes.unit * 1.75])
+                        .style(secondary_button_style)
+                        .on_press(Message::InspectSelected),
+                );
+        }
+
         bar = bar.push(
             text_input("Filter logs", &self.query)
                 .on_input(Message::Filter)
-                .padding(T.sizes.unit)
+                .padding([T.sizes.unit, T.sizes.unit * 2.])
                 .style(crate::filter_style)
                 .size(T.fonts.log_size)
-                .width(T.sizes.unit * 34.0),
+                .width(T.sizes.unit * 32.0),
         );
         if !self.query.is_empty() {
             bar = bar.push(crate::clear_filter(Message::Filter(String::new())));
@@ -332,47 +562,65 @@ impl Logs {
         if !self.services.is_empty() && !self.disabled.is_empty() {
             bar = bar.push(
                 button(text("All sources").size(T.fonts.log_size))
-                    .padding([T.sizes.unit, T.sizes.unit * 1.5])
-                    .style(|_, _| button::Style {
-                        background: Some(color(T.bg.hover).into()),
-                        text_color: color(T.text.primary),
-                        border: iced::border::rounded(T.sizes.unit),
-                        ..Default::default()
-                    })
+                    .padding([T.sizes.unit, T.sizes.unit * 2.])
+                    .style(secondary_button_style)
                     .on_press(Message::AllSources),
             );
         }
         let following = self.follow;
-        bar = bar.push(
-            button(
-                text(if self.follow {
-                    "Pause follow"
-                } else {
-                    "Resume follow"
-                })
-                .size(T.fonts.log_size),
-            )
-            .padding([T.sizes.unit, T.sizes.unit * 2.])
-            .style(move |_, _| button::Style {
-                background: Some(
-                    color(if following {
-                        T.bg.accent_button
-                    } else {
-                        T.bg.hover
-                    })
-                    .into(),
-                ),
-                text_color: color(if following {
-                    T.text.on_accent
-                } else {
-                    T.text.primary
+        let follow_btn = button(
+            row![
+                following.then(|| {
+                    text("●")
+                        .size(T.fonts.log_size - 2.0)
+                        .color(color(T.status.ok))
                 }),
-                border: iced::border::rounded(T.sizes.unit),
-                ..Default::default()
-            })
-            .on_press(Message::Follow),
-        );
-        let rows: Element<'_, Message> = if self.hits.is_empty() {
+                text(if following { "Following" } else { "Paused" }).size(T.fonts.log_size),
+            ]
+            .spacing(T.sizes.unit)
+            .align_y(alignment::Vertical::Center),
+        )
+        .padding([T.sizes.unit, T.sizes.unit * 2.])
+        .style(move |_, status| button::Style {
+            background: Some(
+                color(if following {
+                    if status == button::Status::Hovered {
+                        T.bg.hover
+                    } else {
+                        T.bg.active
+                    }
+                } else {
+                    T.bg.warn
+                })
+                .into(),
+            ),
+            text_color: color(if following {
+                T.text.primary
+            } else {
+                T.text.warn_card_title
+            }),
+            border: iced::Border {
+                color: color(T.border.button),
+                width: 1.0,
+                radius: (T.sizes.unit * 1.5).into(),
+            },
+            ..Default::default()
+        })
+        .on_press(Message::Follow);
+        bar = bar.push(tooltip(
+            follow_btn,
+            tooltip_box(if following {
+                "Pause auto-scroll"
+            } else {
+                "Resume auto-scroll"
+            }),
+            tooltip::Position::Top,
+        ));
+        bar.into()
+    }
+
+    pub(crate) fn body_view(&self) -> Element<'_, Message> {
+        if self.hits.is_empty() {
             let message = if self.services.is_empty() {
                 if self.selected.is_some() {
                     "No logs are available for this selection yet."
@@ -387,44 +635,31 @@ impl Logs {
                 .all(|(id, _)| self.disabled.contains(id))
             {
                 "All log sources are hidden. Choose All sources to restore them."
+            } else if self.level != LevelFilter::All {
+                "No log lines match this severity filter."
             } else if !self.query.is_empty() {
                 "No matching lines. Try a different filter or clear the search."
             } else {
                 "No log lines are available yet."
             };
-            container(
+            return container(
                 text(message)
                     .size(T.fonts.log_size)
                     .color(color(T.text.muted)),
             )
-            .padding(T.sizes.unit * 3.)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-        } else {
-            Element::new(LogRows {
-                entries: &self.entries,
-                hits: &self.hits,
-                services: &self.services,
-                offset: self.offset,
-                follow: self.follow,
-                viewport: self.viewport.clone(),
-            })
-        };
-        let panel = column![
-            container(bar)
-                .padding([0., T.sizes.unit * 2.])
-                .height(T.sizes.panel_header),
-            rows
-        ]
-        .height(T.sizes.logs_height);
-        container(panel)
-            .width(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(color(T.bg.panel).into()),
-                ..container::Style::default()
-            })
-            .into()
+            .center(Length::Fill)
+            .style(|_| container::Style::default().background(color(T.bg.editor)))
+            .into();
+        }
+        Element::new(LogRows {
+            entries: &self.entries,
+            hits: &self.hits,
+            services: &self.services,
+            selected_entry: self.selected_entry,
+            offset: self.offset,
+            follow: self.follow,
+            viewport: self.viewport.clone(),
+        })
     }
 }
 
@@ -500,6 +735,7 @@ struct LogRows<'a> {
     entries: &'a [Entry],
     hits: &'a [usize],
     services: &'a [(ResourceId, String)],
+    selected_entry: Option<usize>,
     offset: f32,
     follow: bool,
     viewport: Rc<Cell<Size>>,
@@ -529,15 +765,35 @@ impl Widget<Message, iced::Theme, iced::Renderer> for LogRows<'_> {
         shell: &mut Shell<'_, Message>,
         _: &Rectangle,
     ) {
-        if let Event::Mouse(mouse::Event::WheelScrolled { delta }) = event
-            && cursor.is_over(layout.bounds())
-        {
-            let d = match delta {
-                mouse::ScrollDelta::Lines { y, .. } => -y * T.sizes.log_row * 3.0,
-                mouse::ScrollDelta::Pixels { y, .. } => -y,
-            };
-            shell.publish(Message::Scroll(d));
-            shell.capture_event();
+        let bounds = layout.bounds();
+        if !cursor.is_over(bounds) {
+            return;
+        }
+        match event {
+            Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                let d = match delta {
+                    mouse::ScrollDelta::Lines { y, .. } => -y * T.sizes.log_row * 3.0,
+                    mouse::ScrollDelta::Pixels { y, .. } => -y,
+                };
+                shell.publish(Message::Scroll(d));
+                shell.capture_event();
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let Some(p) = cursor.position_in(bounds) {
+                    let h = T.sizes.log_row;
+                    let offset = if self.follow {
+                        (self.hits.len() as f32 * h - bounds.height).max(0.0)
+                    } else {
+                        self.offset
+                    };
+                    let i = ((p.y + offset) / h) as usize;
+                    if i < self.hits.len() {
+                        shell.publish(Message::ClickRow(i));
+                        shell.capture_event();
+                    }
+                }
+            }
+            _ => {}
         }
     }
     fn draw(
@@ -547,7 +803,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for LogRows<'_> {
         _: &iced::Theme,
         _: &renderer::Style,
         layout: Layout<'_>,
-        _: mouse::Cursor,
+        cursor: mouse::Cursor,
         _: &Rectangle,
     ) {
         use iced::advanced::Renderer as _;
@@ -559,6 +815,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for LogRows<'_> {
         } else {
             self.offset
         };
+        let hover = cursor.position_in(b).map(|p| ((p.y + offset) / h) as usize);
         let first = (offset / h).floor() as usize;
         let last = (((offset + b.height) / h).ceil() as usize + 1).min(self.hits.len());
         let font = Font {
@@ -585,20 +842,45 @@ impl Widget<Message, iced::Theme, iced::Renderer> for LogRows<'_> {
                 color(T.bg.editor),
             );
             for i in first..last {
-                let entry = &self.entries[self.hits[i]];
+                let hit_idx = self.hits[i];
+                let entry = &self.entries[hit_idx];
                 let y = b.y + i as f32 * h - offset;
+                let selected = self.selected_entry == Some(hit_idx);
                 let (tint, level_color) = match entry.line.level {
                     LogLevel::Warn => (Some(T.bg.warn), T.status.warn),
                     LogLevel::Error => (Some(T.bg.error), T.text.error),
                     _ => (None, T.text.link),
                 };
-                if let Some(bg) = tint {
+                if selected {
+                    r.fill_quad(
+                        renderer::Quad {
+                            bounds: Rectangle::new(Point::new(b.x, y), Size::new(b.width, h)),
+                            ..Default::default()
+                        },
+                        color(T.bg.selection),
+                    );
+                    r.fill_quad(
+                        renderer::Quad {
+                            bounds: Rectangle::new(Point::new(b.x, y), Size::new(2.0, h)),
+                            ..Default::default()
+                        },
+                        color(T.border.accent),
+                    );
+                } else if let Some(bg) = tint {
                     r.fill_quad(
                         renderer::Quad {
                             bounds: Rectangle::new(Point::new(b.x, y), Size::new(b.width, h)),
                             ..Default::default()
                         },
                         color(bg),
+                    );
+                } else if hover == Some(i) {
+                    r.fill_quad(
+                        renderer::Quad {
+                            bounds: Rectangle::new(Point::new(b.x, y), Size::new(b.width, h)),
+                            ..Default::default()
+                        },
+                        iced::Color::from_rgba(1.0, 1.0, 1.0, 0.03),
                     );
                 }
                 let svc = self
@@ -619,7 +901,9 @@ impl Widget<Message, iced::Theme, iced::Renderer> for LogRows<'_> {
                         time.to_owned(),
                         x,
                         12.0 * cw,
-                        if tint.is_some() {
+                        if selected {
+                            T.text.secondary
+                        } else if tint.is_some() {
                             T.text.muted
                         } else {
                             T.text.line_number
@@ -631,7 +915,18 @@ impl Widget<Message, iced::Theme, iced::Renderer> for LogRows<'_> {
                         source_width,
                         T.log_color(svc),
                     ),
-                    (level, level_x, 5.0 * cw, level_color),
+                    (
+                        level,
+                        level_x,
+                        5.0 * cw,
+                        if selected && entry.line.level == LogLevel::Error {
+                            T.text.error_on_selection
+                        } else if selected && entry.line.level == LogLevel::Warn {
+                            T.text.warn_card_title
+                        } else {
+                            level_color
+                        },
+                    ),
                     (
                         without_leading_timestamp(&entry.line.text).to_owned(),
                         message_x,
@@ -659,7 +954,49 @@ impl Widget<Message, iced::Theme, iced::Renderer> for LogRows<'_> {
                     );
                 }
             }
+            let total_h = self.hits.len() as f32 * h;
+            if total_h > b.height && b.height > 0.0 {
+                let thumb_h = ((b.height / total_h) * b.height).max(20.0).min(b.height);
+                let max_off = (total_h - b.height).max(1.0);
+                let thumb_y = b.y + (offset / max_off) * (b.height - thumb_h);
+                r.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: b.x + b.width - 6.0,
+                            y: thumb_y + 2.0,
+                            width: 4.0,
+                            height: (thumb_h - 4.0).max(8.0),
+                        },
+                        border: iced::border::rounded(2.0),
+                        ..Default::default()
+                    },
+                    color(T.bg.active),
+                );
+            }
         });
+    }
+    fn mouse_interaction(
+        &self,
+        _: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _: &Rectangle,
+        _: &iced::Renderer,
+    ) -> mouse::Interaction {
+        let b = layout.bounds();
+        if let Some(p) = cursor.position_in(b) {
+            let h = T.sizes.log_row;
+            let offset = if self.follow {
+                (self.hits.len() as f32 * h - b.height).max(0.0)
+            } else {
+                self.offset
+            };
+            let i = ((p.y + offset) / h) as usize;
+            if i < self.hits.len() {
+                return mouse::Interaction::Pointer;
+            }
+        }
+        mouse::Interaction::default()
     }
 }
 
@@ -847,5 +1184,57 @@ mod tests {
         logs.refresh(&store, &backend);
         assert!(logs.entries.is_empty());
         assert!(!logs.cursors.contains_key(&container));
+    }
+
+    #[test]
+    fn level_filter_click_inspect_and_copy_selected_line() {
+        let store = Store::new(StoreConfig::default());
+        let backend = BackendId("docker:test".into());
+        let api = ResourceId::new(&backend, ResourceKind::Container, "api");
+        store.apply(BackendEvent::Upsert(ResourceSnapshot {
+            id: api.clone(),
+            parent: None,
+            name: "api".into(),
+            health: Health::Running,
+            labels: Default::default(),
+            detail: Default::default(),
+        }));
+        for (time, level, text) in [
+            ("2026-01-01T00:00:01Z", LogLevel::Info, "started"),
+            ("2026-01-01T00:00:02Z", LogLevel::Warn, "slow query"),
+            ("2026-01-01T00:00:03Z", LogLevel::Error, "crash"),
+        ] {
+            store.apply(BackendEvent::Log(
+                api.clone(),
+                LogLine {
+                    at: time.parse().unwrap(),
+                    stream: LogStream::Stdout,
+                    level,
+                    tag: None,
+                    text: text.into(),
+                },
+            ));
+        }
+        let mut logs = Logs::default();
+        logs.refresh(&store, &backend);
+        assert_eq!(logs.hits.len(), 3);
+
+        logs.update(Message::Level(LevelFilter::Warn));
+        assert_eq!(logs.hits.len(), 2);
+        logs.update(Message::Level(LevelFilter::Error));
+        assert_eq!(logs.hits.len(), 1);
+        assert_eq!(logs.entries[logs.hits[0]].line.text, "crash");
+
+        assert_eq!(logs.update(Message::ClickRow(0)), None);
+        assert_eq!(logs.selected_entry, Some(2));
+        let Some(Action::Copy(copied)) = logs.update(Message::CopySelected) else {
+            panic!("expected copy action");
+        };
+        assert!(copied.contains("api") && copied.contains("crash"));
+        assert_eq!(
+            logs.update(Message::ClickRow(0)),
+            Some(Action::Inspect(api.clone()))
+        );
+        assert_eq!(logs.update(Message::ClearScope), Some(Action::ClearScope));
     }
 }

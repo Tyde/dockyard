@@ -1,13 +1,13 @@
 //! Keep server results scoped to the YAML tab, document version and caret.
 use super::{INPUT_ID, Message, Tab, U};
-use crate::{T, color};
+use crate::{T, color, ghost_button_style, secondary_button_style};
 use dockyard_editor::{
     Diagnostic,
     lsp::{Client, Completion, Event},
 };
 use iced::{
     Center, Element, Fill, Task,
-    widget::{Space, button, operation, row, text},
+    widget::{Space, button, container, operation, row, text},
 };
 
 #[derive(Default)]
@@ -136,14 +136,16 @@ impl Yaml {
             Status::Stopped => "YAML server stopped",
             Status::Ready if self.pending.is_some() => "Completing…",
             Status::Ready if self.empty => "No matches",
-            Status::Ready => "Complete",
+            Status::Ready => "✓ Complete",
         };
-        let mut control = button(
-            text(label)
-                .size(T.fonts.log_size)
-                .color(color(T.text.secondary)),
-        )
-        .style(button::text);
+        let label_color = if self.status == Status::Ready && self.pending.is_none() && !self.empty {
+            T.status.ok
+        } else {
+            T.text.secondary
+        };
+        let mut control = button(text(label).size(T.fonts.log_size).color(color(label_color)))
+            .padding([U, U * 2.])
+            .style(ghost_button_style(false));
         if self.status == Status::Ready {
             control = control.on_press(Message::Complete);
         }
@@ -152,33 +154,48 @@ impl Yaml {
 
     pub fn choices(&self) -> Element<'_, Message> {
         let small = |s: &'static str| {
-            button(
-                text(s)
-                    .size(T.fonts.log_size)
-                    .color(color(T.text.secondary)),
-            )
-            .style(button::text)
+            button(text(s).size(T.fonts.log_size))
+                .padding([U * 0.75, U * 2.])
+                .style(secondary_button_style)
         };
-        row![
-            text(format!("{} / {}", self.selected + 1, self.items.len()))
-                .size(T.fonts.log_size)
-                .color(color(T.text.secondary)),
-            small("‹").on_press(Message::Cycle(-1)),
-            small("›").on_press(Message::Cycle(1)),
-            button(
-                text(&self.items[self.selected].label)
-                    .size(T.fonts.ui_size)
-                    .color(color(T.text.link_on_panel))
-            )
-            .style(button::text)
-            .on_press(Message::Accept),
-            Space::new().width(Fill),
-            small("Insert").on_press(Message::Accept),
-            small("Dismiss").on_press(Message::Dismiss),
-        ]
-        .spacing(U)
-        .padding(U)
-        .align_y(Center)
+        let ghost = |s: &'static str| {
+            button(text(s).size(T.fonts.log_size))
+                .padding([U * 0.75, U * 1.5])
+                .style(ghost_button_style(false))
+        };
+        container(
+            row![
+                text(format!("{} / {}", self.selected + 1, self.items.len()))
+                    .size(T.fonts.log_size)
+                    .color(color(T.text.muted)),
+                ghost("‹").on_press(Message::Cycle(-1)),
+                ghost("›").on_press(Message::Cycle(1)),
+                button(
+                    container(
+                        text(&self.items[self.selected].label)
+                            .size(T.fonts.ui_size)
+                            .color(color(T.text.primary)),
+                    )
+                    .padding([U * 0.75, U * 2.])
+                    .style(|_| container::Style {
+                        background: Some(color(T.bg.selection).into()),
+                        border: iced::border::rounded(U),
+                        ..Default::default()
+                    }),
+                )
+                .padding(0)
+                .style(ghost_button_style(false))
+                .on_press(Message::Accept),
+                Space::new().width(Fill),
+                small("Insert").on_press(Message::Accept),
+                ghost("Dismiss").on_press(Message::Dismiss),
+            ]
+            .spacing(U * 1.5)
+            .align_y(Center),
+        )
+        .padding([U, U * 3.])
+        .width(Fill)
+        .style(|_| container::Style::default().background(color(T.bg.panel)))
         .into()
     }
 }

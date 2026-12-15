@@ -1,14 +1,18 @@
 //! Virtualized Docker services tree.
 use std::{cell::Cell, collections::HashSet, rc::Rc};
 
-use crate::{T, color, diagnostics::Diagnostics};
+use crate::{
+    T, color, diagnostics::Diagnostics, font_ui_medium, font_ui_semibold, ghost_button_style,
+    h_divider, tooltip_box,
+};
 use dockyard_core::{
     BackendId, ConnState, Health, HealthClass, ResourceId, ResourceKind, ResourceSnapshot, Store,
 };
 use dockyard_diagnostics::Severity;
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, renderer, text, widget};
+use iced::keyboard::{self, Key as IcedKey, key::Named};
 use iced::widget::canvas;
-use iced::{Element, Event, Length, Pixels, Point, Rectangle, Size, alignment};
+use iced::{Element, Event, Length, Pixels, Point, Rectangle, Size, alignment, window};
 
 const U: f32 = T.sizes.unit;
 const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
@@ -19,11 +23,8 @@ pub(crate) enum Action {
     Open(ResourceId),
 }
 
-fn heading() -> iced::Font {
-    iced::Font {
-        weight: iced::font::Weight::Semibold,
-        ..iced::Font::with_name(T.fonts.ui_family)
-    }
+fn is_group_heading(row: &Row) -> bool {
+    matches!(row.key, Key::Host) || row.project()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -32,6 +33,14 @@ enum Key {
     Folder(ResourceKind),
     Resource(ResourceId),
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum StatusFilter {
+    #[default]
+    All,
+    Running,
+    Issues,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum Message {
     Toggle(usize),
@@ -39,7 +48,12 @@ pub(crate) enum Message {
     Scroll(f32),
     Filter(String),
     ClearFilter,
+    SetStatusFilter(StatusFilter),
     CollapseProjects(bool),
+    KeyMove(isize),
+    KeyExpand,
+    KeyCollapse,
+    KeyOpen,
 }
 #[derive(Clone)]
 struct Row {
@@ -81,6 +95,8 @@ pub(crate) struct Tree {
     offset: f32,
     viewport: Rc<Cell<f32>>,
     query: String,
+    status_filter: StatusFilter,
+    selected: Option<ResourceId>,
     last_click: Option<(ResourceId, std::time::Instant)>,
 }
 impl Default for Tree {
@@ -99,6 +115,8 @@ impl Default for Tree {
             offset: 0.0,
             viewport: Rc::new(Cell::new(T.sizes.tree_row * 10.0)),
             query: String::new(),
+            status_filter: StatusFilter::All,
+            selected: None,
             last_click: None,
         }
     }
@@ -153,7 +171,7 @@ impl Tree {
         self.root = Some(Row {
             key: Key::Host,
             label: format!(
-                "Docker  ·  {}",
+                "Docker · {}",
                 backend.0.strip_prefix("docker:").unwrap_or(&backend.0)
             ),
             service: None,
@@ -165,6 +183,59 @@ impl Tree {
         });
         self.rebuild();
     }
+    pub(crate) fn set_selected(&mut self, id: Option<&ResourceId>) {
+        self.selected = id.cloned();
+    }
+
+    pub(crate) fn toggle_resource(&mut self, id: &ResourceId) {
+        let key = Key::Resource(id.clone());
+        let Some(row) = self.rows.iter().find(|r| r.key == key) else {
+            return;
+        };
+        if row.children.is_empty() {
+            return;
+        }
+        let collapsed = if self.filtering() {
+            &mut self.filter_collapsed
+        } else {
+            &mut self.collapsed
+        };
+        if !collapsed.remove(&key) {
+            collapsed.insert(key);
+        }
+        self.rebuild();
+    }
+
+    fn filtering(&self) -> bool {
+        !self.query.trim().is_empty() || self.status_filter != StatusFilter::All
+    }
+
+    fn issue_count(&self) -> usize {
+        fn count(row: &Row) -> usize {
+            let is_container = row.service.is_some()
+                || matches!(&row.key, Key::Resource(id) if id.kind == ResourceKind::Container);
+            let self_hit = usize::from(
+                is_container && matches!(row.health, Some(HealthClass::Warn | HealthClass::Error)),
+            );
+            self_hit + row.children.iter().map(count).sum::<usize>()
+        }
+        self.root.as_ref().map_or(0, count)
+    }
+
+    fn ensure_row_visible(&mut self, index: usize) {
+        let top = index as f32 * T.sizes.tree_row;
+        let bottom = top + T.sizes.tree_row;
+        let visible_bottom = self.offset + self.viewport.get();
+        if top < self.offset || bottom > visible_bottom {
+            self.offset = if top < self.offset {
+                top
+            } else {
+                (bottom - self.viewport.get()).max(0.0)
+            };
+            self.clamp();
+        }
+    }
+
     fn rebuild(&mut self) {
         fn append(row: &Row, collapsed: &HashSet<Key>, rows: &mut Vec<Row>) {
             rows.push(row.clone());
@@ -174,18 +245,41 @@ impl Tree {
                 }
             }
         }
-        fn filtered(row: &Row, query: &str) -> Option<Row> {
-            let matches = row.label.to_lowercase().contains(query)
+        fn status_matches(row: &Row, filter: StatusFilter) -> bool {
+            match filter {
+                StatusFilter::All => true,
+                StatusFilter::Running => {
+                    let is_container = row.service.is_some()
+                        || matches!(&row.key, Key::Resource(id) if id.kind == ResourceKind::Container);
+                    is_container && row.health == Some(HealthClass::Ok)
+                }
+                StatusFilter::Issues => {
+                    let is_container = row.service.is_some()
+                        || matches!(&row.key, Key::Resource(id) if id.kind == ResourceKind::Container);
+                    is_container
+                        && matches!(row.health, Some(HealthClass::Warn | HealthClass::Error))
+                }
+            }
+        }
+        fn filtered(row: &Row, query: &str, filter: StatusFilter) -> Option<Row> {
+            let query_matches = query.is_empty()
+                || row.label.to_lowercase().contains(query)
                 || row.status.to_lowercase().contains(query)
                 || row.search.contains(query);
-            if matches {
+            if query_matches && filter == StatusFilter::All {
                 return Some(row.clone());
             }
             let children = row
                 .children
                 .iter()
-                .filter_map(|child| filtered(child, query))
+                .filter_map(|child| filtered(child, query, filter))
                 .collect::<Vec<_>>();
+            if query_matches && status_matches(row, filter) {
+                return Some(Row {
+                    children,
+                    ..row.clone()
+                });
+            }
             (!children.is_empty()).then(|| Row {
                 children,
                 ..row.clone()
@@ -193,9 +287,11 @@ impl Tree {
         }
         self.rows.clear();
         if let Some(root) = &self.root {
-            if self.query.trim().is_empty() {
+            if !self.filtering() {
                 append(root, &self.collapsed, &mut self.rows);
-            } else if let Some(root) = filtered(root, &self.query.trim().to_lowercase()) {
+            } else if let Some(root) =
+                filtered(root, &self.query.trim().to_lowercase(), self.status_filter)
+            {
                 append(&root, &self.filter_collapsed, &mut self.rows);
             }
         }
@@ -230,7 +326,7 @@ impl Tree {
                     && !row.children.is_empty()
                 {
                     let key = row.key.clone();
-                    let collapsed = if self.query.trim().is_empty() {
+                    let collapsed = if !self.filtering() {
                         &mut self.collapsed
                     } else {
                         &mut self.filter_collapsed
@@ -247,6 +343,7 @@ impl Tree {
                     ..
                 }) = self.rows.get(i)
                 {
+                    self.selected = Some(id.clone());
                     let now = std::time::Instant::now();
                     if self.last_click.as_ref().is_some_and(|(prev, at)| {
                         prev == id && now.duration_since(*at) < DOUBLE_CLICK
@@ -278,11 +375,113 @@ impl Tree {
                 self.filter_collapsed.clear();
                 self.rebuild();
             }
+            Message::SetStatusFilter(filter) => {
+                self.last_click = None;
+                if self.status_filter != filter {
+                    self.filter_collapsed.clear();
+                }
+                self.status_filter = filter;
+                self.offset = 0.0;
+                self.rebuild();
+            }
+            Message::KeyMove(delta) => {
+                let candidates: Vec<(usize, ResourceId)> = self
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, row)| match &row.key {
+                        Key::Resource(id) => Some((i, id.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                if candidates.is_empty() {
+                    return None;
+                }
+                let next_pos = match self
+                    .selected
+                    .as_ref()
+                    .and_then(|sel| self.rows.iter().position(|row| row.represents(sel)))
+                    .and_then(|row_idx| candidates.iter().position(|(i, _)| *i == row_idx))
+                {
+                    Some(pos) => {
+                        (pos as isize + delta).clamp(0, candidates.len() as isize - 1) as usize
+                    }
+                    None if delta < 0 => candidates.len() - 1,
+                    None => 0,
+                };
+                let (row_idx, id) = candidates[next_pos].clone();
+                self.selected = Some(id.clone());
+                self.ensure_row_visible(row_idx);
+                return Some(Action::Select(id));
+            }
+            Message::KeyExpand => {
+                let sel = self.selected.clone()?;
+                let row_idx = self.rows.iter().position(|row| row.represents(&sel))?;
+                let row = &self.rows[row_idx];
+                if !row.children.is_empty() {
+                    let key = row.key.clone();
+                    let collapsed = if !self.filtering() {
+                        &mut self.collapsed
+                    } else {
+                        &mut self.filter_collapsed
+                    };
+                    if collapsed.remove(&key) {
+                        self.rebuild();
+                        return None;
+                    }
+                    return self.update(Message::KeyMove(1));
+                }
+            }
+            Message::KeyCollapse => {
+                let sel = self.selected.clone()?;
+                let row_idx = self.rows.iter().position(|row| row.represents(&sel))?;
+                let row = &self.rows[row_idx];
+                let depth = row.depth;
+                let key = row.key.clone();
+                let has_children = !row.children.is_empty();
+                let is_collapsed = if !self.filtering() {
+                    self.collapsed.contains(&key)
+                } else {
+                    self.filter_collapsed.contains(&key)
+                };
+                if has_children && !is_collapsed {
+                    let collapsed = if !self.filtering() {
+                        &mut self.collapsed
+                    } else {
+                        &mut self.filter_collapsed
+                    };
+                    collapsed.insert(key);
+                    self.rebuild();
+                    return None;
+                }
+                if let Some((parent_idx, parent_id)) = (0..row_idx).rev().find_map(|i| {
+                    let candidate = &self.rows[i];
+                    if candidate.depth < depth
+                        && let Key::Resource(id) = &candidate.key
+                    {
+                        return Some((i, id.clone()));
+                    }
+                    None
+                }) {
+                    self.selected = Some(parent_id.clone());
+                    self.ensure_row_visible(parent_idx);
+                    return Some(Action::Select(parent_id));
+                }
+            }
+            Message::KeyOpen => {
+                if let Some(sel) = &self.selected
+                    && let Some(row) = self.rows.iter().find(|r| r.represents(sel))
+                    && let Key::Resource(id) = &row.key
+                {
+                    return Some(Action::Open(id.clone()));
+                }
+            }
         }
         None
     }
     pub fn focus_kind(&mut self, kind: ResourceKind) {
         self.query.clear();
+        self.status_filter = StatusFilter::All;
         self.filter_collapsed.clear();
         self.collapsed.remove(&Key::Host);
         self.collapsed.remove(&Key::Folder(kind));
@@ -311,7 +510,9 @@ impl Tree {
             false
         }
         self.query.clear();
+        self.status_filter = StatusFilter::All;
         self.filter_collapsed.clear();
+        self.selected = Some(id.clone());
         if let Some(root) = &self.root {
             let mut found = Vec::new();
             if path(root, id, &mut found) {
@@ -332,25 +533,17 @@ impl Tree {
         }
     }
     pub(crate) fn view(&self, selected: Option<&ResourceId>) -> Element<'_, Message> {
-        use iced::widget::{button, column, container, row, text, text_input, tooltip};
-        let mut header = row![
+        use iced::widget::{Space, button, column, container, row, text, text_input, tooltip};
+        let mut header_row = row![
             text("Services")
-                .font(heading())
+                .font(font_ui_semibold())
                 .size(T.fonts.ui_size)
                 .color(color(T.text.primary)),
-            iced::widget::Space::new().width(T.sizes.unit * 2.0),
-            text_input("Filter by name or status", &self.query)
-                .on_input(Message::Filter)
-                .padding(T.sizes.unit)
-                .style(crate::filter_style)
-                .size(T.fonts.log_size)
-                .width(Length::Fill),
+            Space::new().width(Length::Fill),
         ]
-        .spacing(T.sizes.unit)
-        .align_y(iced::alignment::Vertical::Center);
-        if !self.query.is_empty() {
-            header = header.push(crate::clear_filter(Message::ClearFilter));
-        } else if let Some(root) = &self.root
+        .align_y(alignment::Vertical::Center);
+        if self.query.is_empty()
+            && let Some(root) = &self.root
             && root.children.iter().any(Row::project)
         {
             let collapse = !self.collapsed.contains(&Key::Host)
@@ -359,25 +552,74 @@ impl Tree {
                     .iter()
                     .any(|row| row.project() && !self.collapsed.contains(&row.key));
             let action = if collapse { "Collapse" } else { "Expand" };
-            header = header.push(tooltip(
-                button(text(action).size(T.fonts.log_size))
-                    .padding(U)
-                    .style(crate::shell::tool_style(false))
+            let icon = canvas(FoldIcon { collapse }).width(14.0).height(14.0);
+            header_row = header_row.push(tooltip(
+                button(container(icon).center(26.0))
+                    .padding(0)
+                    .style(ghost_button_style(false))
                     .on_press(Message::CollapseProjects(collapse)),
-                container(text(format!("{action} all Compose projects")).size(T.fonts.log_size))
-                    .padding(U * 2.)
-                    .style(|_| container::Style::default().background(color(T.bg.hover))),
+                tooltip_box(format!("{action} all Compose projects")),
                 tooltip::Position::Bottom,
             ));
         }
-        let header = container(header)
-            .padding([0, (T.sizes.unit * 3.0) as u16])
+        let header = container(header_row)
+            .padding([0, (U * 3.0) as u16])
             .height(T.sizes.panel_header)
             .center_y(T.sizes.panel_header)
             .width(Length::Fill)
             .style(|_| container::Style::default().background(color(T.bg.panel)));
+        let mut filter_row = row![
+            text_input("Filter by name or status", &self.query)
+                .on_input(Message::Filter)
+                .padding([U, U * 2.0])
+                .style(crate::filter_style)
+                .size(T.fonts.log_size)
+                .width(Length::Fill),
+        ]
+        .spacing(U)
+        .align_y(alignment::Vertical::Center);
+        if !self.query.is_empty() {
+            filter_row = filter_row.push(crate::clear_filter(Message::ClearFilter));
+        }
+        let issues = self.issue_count();
+        let pill = |filter: StatusFilter, label: String, tint: crate::theme::Rgba| {
+            let active = self.status_filter == filter;
+            button(text(label).size(11.0).color(color(if active {
+                T.text.on_accent
+            } else {
+                tint
+            })))
+            .padding([U * 0.5, U * 1.75])
+            .style(ghost_button_style(active))
+            .on_press(Message::SetStatusFilter(filter))
+        };
+        let status_pills = row![
+            pill(StatusFilter::All, "All".into(), T.text.secondary),
+            pill(StatusFilter::Running, "Running".into(), T.status.ok),
+            pill(
+                StatusFilter::Issues,
+                if issues > 0 {
+                    format!("Issues {issues}")
+                } else {
+                    "Issues".into()
+                },
+                if issues > 0 {
+                    T.status.warn
+                } else {
+                    T.text.secondary
+                },
+            ),
+        ]
+        .spacing(U)
+        .align_y(alignment::Vertical::Center);
+        let filter_bar = container(column![filter_row, status_pills].spacing(U * 1.25))
+            .padding([U * 1.5, U * 2.5])
+            .width(Length::Fill)
+            .style(|_| container::Style::default().background(color(T.bg.panel)));
         column![
             header,
+            h_divider(),
+            filter_bar,
             TreeWidget {
                 tree: self,
                 selected: selected.cloned()
@@ -499,7 +741,54 @@ fn status(s: &ResourceSnapshot) -> String {
         },
     }
 }
-fn draw_mark(frame: &mut canvas::Frame, row: &Row, y: f32, collapsed: bool) {
+struct FoldIcon {
+    collapse: bool,
+}
+
+impl canvas::Program<Message> for FoldIcon {
+    type State = ();
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &iced::Renderer,
+        _: &iced::Theme,
+        bounds: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let p = |x: f32, y: f32| Point::new(x * bounds.width / 16., y * bounds.height / 16.);
+        let path = canvas::Path::new(|b| {
+            if self.collapse {
+                // Chevrons pointing inward (collapse)
+                b.move_to(p(4.5, 3.0));
+                b.line_to(p(8.0, 6.5));
+                b.line_to(p(11.5, 3.0));
+                b.move_to(p(4.5, 13.0));
+                b.line_to(p(8.0, 9.5));
+                b.line_to(p(11.5, 13.0));
+            } else {
+                // Chevrons pointing outward (expand)
+                b.move_to(p(4.5, 6.5));
+                b.line_to(p(8.0, 3.0));
+                b.line_to(p(11.5, 6.5));
+                b.move_to(p(4.5, 9.5));
+                b.line_to(p(8.0, 13.0));
+                b.line_to(p(11.5, 9.5));
+            }
+        });
+        frame.stroke(
+            &path,
+            canvas::Stroke::default()
+                .with_width(1.3)
+                .with_line_cap(canvas::LineCap::Round)
+                .with_line_join(canvas::LineJoin::Round)
+                .with_color(color(T.text.secondary)),
+        );
+        vec![frame.into_geometry()]
+    }
+}
+
+fn draw_mark(frame: &mut canvas::Frame, row: &Row, y: f32, collapsed: bool, highlighted: bool) {
     let x = row.indent();
     let stroke = |tint| {
         canvas::Stroke::default()
@@ -520,7 +809,14 @@ fn draw_mark(frame: &mut canvas::Frame, row: &Row, y: f32, collapsed: bool) {
             path.line_to(at(points[1]));
             path.line_to(at(points[2]));
         });
-        frame.stroke(&chevron, stroke(T.text.secondary));
+        frame.stroke(
+            &chevron,
+            stroke(if highlighted {
+                T.text.secondary
+            } else {
+                T.text.muted
+            }),
+        );
     }
     let at = |dx, dy| Point::new(x + dx * U, y + dy * U);
     let tint = match row.health {
@@ -571,6 +867,12 @@ struct TreeWidget<'a> {
     selected: Option<ResourceId>,
 }
 impl Widget<Message, iced::Theme, iced::Renderer> for TreeWidget<'_> {
+    fn tag(&self) -> widget::tree::Tag {
+        widget::tree::Tag::of::<bool>()
+    }
+    fn state(&self) -> widget::tree::State {
+        widget::tree::State::new(false)
+    }
     fn size(&self) -> Size<Length> {
         Size::new(Length::Fill, Length::Fill)
     }
@@ -586,7 +888,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for TreeWidget<'_> {
     }
     fn update(
         &mut self,
-        _: &mut widget::Tree,
+        tree: &mut widget::Tree,
         event: &Event,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
@@ -596,19 +898,13 @@ impl Widget<Message, iced::Theme, iced::Renderer> for TreeWidget<'_> {
         _: &Rectangle,
     ) {
         let bounds = layout.bounds();
-        if !cursor.is_over(bounds) {
-            return;
-        }
+        let focused = tree.state.downcast_mut::<bool>();
         match event {
-            Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
-                let d = match delta {
-                    mouse::ScrollDelta::Lines { y, .. } => -y * T.sizes.tree_row * 3.0,
-                    mouse::ScrollDelta::Pixels { y, .. } => -y,
-                };
-                shell.publish(Message::Scroll(d));
-                shell.capture_event();
-            }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                *focused = cursor.is_over(bounds);
+                if !*focused {
+                    return;
+                }
                 if let Some(p) = cursor.position_in(bounds) {
                     let i = ((p.y + self.tree.offset) / T.sizes.tree_row) as usize;
                     if let Some(row) = self.tree.rows.get(i) {
@@ -625,6 +921,31 @@ impl Widget<Message, iced::Theme, iced::Renderer> for TreeWidget<'_> {
                         );
                         shell.capture_event();
                     }
+                }
+            }
+            Event::Window(window::Event::Unfocused) => *focused = false,
+            Event::Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(bounds) => {
+                let d = match delta {
+                    mouse::ScrollDelta::Lines { y, .. } => -y * T.sizes.tree_row * 3.0,
+                    mouse::ScrollDelta::Pixels { y, .. } => -y,
+                };
+                shell.publish(Message::Scroll(d));
+                shell.capture_event();
+            }
+            Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+                if *focused && !modifiers.command() && !modifiers.control() && !modifiers.alt() =>
+            {
+                let msg = match key {
+                    IcedKey::Named(Named::ArrowDown) => Some(Message::KeyMove(1)),
+                    IcedKey::Named(Named::ArrowUp) => Some(Message::KeyMove(-1)),
+                    IcedKey::Named(Named::ArrowRight) => Some(Message::KeyExpand),
+                    IcedKey::Named(Named::ArrowLeft) => Some(Message::KeyCollapse),
+                    IcedKey::Named(Named::Enter) => Some(Message::KeyOpen),
+                    _ => None,
+                };
+                if let Some(msg) = msg {
+                    shell.publish(msg);
+                    shell.capture_event();
                 }
             }
             _ => {}
@@ -659,10 +980,15 @@ impl Widget<Message, iced::Theme, iced::Renderer> for TreeWidget<'_> {
                 },
                 color(T.bg.panel),
             );
-            if self.tree.rows.is_empty() && !self.tree.query.is_empty() {
+            if self.tree.rows.is_empty() {
+                let empty = if !self.tree.filtering() {
+                    "No Docker resources"
+                } else {
+                    "No matching resources"
+                };
                 r.fill_text(
                     text::Text {
-                        content: "No matching resources".into(),
+                        content: empty.into(),
                         bounds: Size::new(b.width, rh * 2.0),
                         size: Pixels(T.fonts.log_size),
                         line_height: text::LineHeight::Absolute(Pixels(rh)),
@@ -677,7 +1003,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for TreeWidget<'_> {
                     b,
                 );
             }
-            let collapsed = if self.tree.query.trim().is_empty() {
+            let collapsed = if !self.tree.filtering() {
                 &self.tree.collapsed
             } else {
                 &self.tree.filter_collapsed
@@ -693,9 +1019,9 @@ impl Widget<Message, iced::Theme, iced::Renderer> for TreeWidget<'_> {
                         renderer::Quad {
                             bounds: Rectangle {
                                 x: b.x + U * 1.5,
-                                y,
+                                y: y + 1.0,
                                 width: b.width - U * 3.,
-                                height: rh,
+                                height: rh - 2.0,
                             },
                             border: iced::border::rounded(U),
                             ..Default::default()
@@ -708,6 +1034,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for TreeWidget<'_> {
                     row,
                     y - b.y + rh / 2.,
                     collapsed.contains(&row.key),
+                    highlighted,
                 );
                 let label_x = b.x
                     + row.indent()
@@ -725,19 +1052,27 @@ impl Widget<Message, iced::Theme, iced::Renderer> for TreeWidget<'_> {
                 } else {
                     T.text.muted
                 };
+                let label_color = if !selected
+                    && !row.branch()
+                    && matches!(row.health, Some(HealthClass::Error | HealthClass::Neutral))
+                {
+                    T.text.secondary
+                } else {
+                    T.text.primary
+                };
                 let status_color = match row.health {
                     Some(HealthClass::Warn) if highlighted => T.text.warn_card_title,
                     Some(HealthClass::Warn) => T.status.warn,
-                    Some(HealthClass::Error) if highlighted => T.text.primary,
+                    Some(HealthClass::Error) if selected => T.text.error_on_selection,
                     Some(HealthClass::Error) => T.text.error,
                     _ => secondary,
                 };
                 for (value, x, width, tint, is_status) in [
-                    (&row.label, label_x, label_w, T.text.primary, false),
+                    (&row.label, label_x, label_w, label_color, false),
                     (&row.status, right - status_w, status_w, status_color, true),
                 ] {
-                    let font = if !is_status && row.branch() {
-                        heading()
+                    let font = if !is_status && is_group_heading(row) {
+                        font_ui_medium()
                     } else {
                         iced::Font::with_name(T.fonts.ui_family)
                     };
@@ -773,10 +1108,46 @@ impl Widget<Message, iced::Theme, iced::Renderer> for TreeWidget<'_> {
                     );
                 }
             }
+            let total_h = self.tree.rows.len() as f32 * rh;
+            if total_h > b.height && b.height > 0.0 {
+                let thumb_h = ((b.height / total_h) * b.height).max(20.0).min(b.height);
+                let max_off = (total_h - b.height).max(1.0);
+                let thumb_y = b.y + (offset / max_off) * (b.height - thumb_h);
+                r.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: b.x + b.width - 6.0,
+                            y: thumb_y + 2.0,
+                            width: 4.0,
+                            height: (thumb_h - 4.0).max(8.0),
+                        },
+                        border: iced::border::rounded(2.0),
+                        ..Default::default()
+                    },
+                    color(T.bg.active),
+                );
+            }
             r.with_translation(iced::Vector::new(b.x, b.y), |r| {
                 r.draw_geometry(marks.into_geometry())
             });
         });
+    }
+    fn mouse_interaction(
+        &self,
+        _: &widget::Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _: &Rectangle,
+        _: &iced::Renderer,
+    ) -> mouse::Interaction {
+        let b = layout.bounds();
+        if let Some(p) = cursor.position_in(b) {
+            let i = ((p.y + self.tree.offset) / T.sizes.tree_row) as usize;
+            if i < self.tree.rows.len() {
+                return mouse::Interaction::Pointer;
+            }
+        }
+        mouse::Interaction::default()
     }
 }
 impl<'a> From<TreeWidget<'a>> for Element<'a, Message> {
@@ -1074,5 +1445,55 @@ mod tests {
             tree.update(Message::Select(p_idx)),
             Some(Action::Select(project))
         );
+    }
+
+    #[test]
+    fn status_filter_keyboard_nav_and_toggle_resource() {
+        use dockyard_core::{Backend, FakeBackend};
+        let store = Store::new(StoreConfig::default());
+        let fake = FakeBackend::mockup(Default::default()).remove(0);
+        for snapshot in &fake.data().resources {
+            store.apply(BackendEvent::Upsert(snapshot.clone()));
+        }
+        let backend = fake.id();
+        let mut diagnostics = Diagnostics::default();
+        diagnostics.refresh(&store, &backend, "2026-12-11T00:00:00Z".parse().unwrap());
+        let mut tree = Tree::default();
+        tree.refresh(&store, &backend, &diagnostics);
+        assert_eq!(tree.issue_count(), 2);
+
+        tree.update(Message::SetStatusFilter(StatusFilter::Issues));
+        assert!(
+            tree.rows.iter().any(|r| r.label == "redis")
+                && tree.rows.iter().any(|r| r.label == "worker")
+                && !tree.rows.iter().any(|r| r.label == "api")
+        );
+
+        tree.update(Message::SetStatusFilter(StatusFilter::Running));
+        assert!(
+            tree.rows.iter().any(|r| r.label == "api")
+                && !tree.rows.iter().any(|r| r.label == "redis")
+        );
+
+        tree.update(Message::SetStatusFilter(StatusFilter::All));
+        let Some(Action::Select(first)) = tree.update(Message::KeyMove(1)) else {
+            panic!("expected first resource selection");
+        };
+        assert_eq!(first.kind, ResourceKind::ComposeProject);
+        assert_eq!(
+            tree.update(Message::KeyOpen),
+            Some(Action::Open(first.clone()))
+        );
+
+        let count_before = tree.rows.len();
+        tree.update(Message::KeyCollapse);
+        assert!(tree.rows.len() < count_before);
+        tree.update(Message::KeyExpand);
+        assert_eq!(tree.rows.len(), count_before);
+
+        tree.toggle_resource(&first);
+        assert!(tree.rows.len() < count_before);
+        tree.toggle_resource(&first);
+        assert_eq!(tree.rows.len(), count_before);
     }
 }

@@ -1,10 +1,16 @@
 use crate::{
-    T, color, compose, diagnostics, editor, inspector, lifecycle, logs, problems, remote, terminal,
-    tree,
+    T, color, compose, diagnostics, editor, font_code_medium, font_ui_medium, font_ui_semibold,
+    ghost_button_style, h_divider, inspector, lifecycle, logs, primary_button_style, problems,
+    remote, search, secondary_button_style, terminal, tooltip_box, tree, v_divider,
 };
-use dockyard_core::{BackendId, ConnState, Health, ResourceId, ResourceKind, Store, StoreChange};
-use iced::widget::{Space, button, canvas, column, container, row, text, tooltip};
-use iced::{Center, Element, Fill, Font, Point, Size, Task};
+use dockyard_core::{
+    BackendId, ConnState, ExecSessionId, Health, ResourceId, ResourceKind, Store, StoreChange,
+};
+use iced::keyboard::{self, Key, Modifiers, key::Named};
+use iced::widget::{
+    Space, button, canvas, column, container, row, scrollable, stack, text, tooltip,
+};
+use iced::{Center, Element, Fill, Font, Point, Size, Subscription, Task, clipboard};
 use tokio::sync::broadcast::error::TryRecvError;
 
 use dockyard_editor::Provider;
@@ -154,7 +160,40 @@ fn open(
         Shell::update,
         Shell::view,
     )
-    .subscription(|_| iced::window::resize_events().map(|(_, size)| Message::Resize(size)))
+    .subscription(|_| {
+        Subscription::batch([
+            iced::window::resize_events().map(|(_, size)| Message::Resize(size)),
+            iced::event::listen_with(|event, status, _| {
+                if let iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key,
+                    physical_key,
+                    modifiers,
+                    ..
+                }) = event
+                {
+                    let want = matches!(
+                        key,
+                        Key::Named(
+                            Named::Escape | Named::ArrowUp | Named::ArrowDown | Named::Enter
+                        )
+                    ) || (modifiers.command()
+                        && matches!(
+                            key.to_latin(physical_key),
+                            Some('k' | 's' | '1' | '4' | '6' | '7')
+                        ));
+                    if want {
+                        return Some(Message::Key {
+                            key,
+                            physical_key,
+                            modifiers,
+                            captured: status == iced::event::Status::Captured,
+                        });
+                    }
+                }
+                None
+            }),
+        ])
+    })
     .title("Dockyard")
     .theme(|_: &Shell| iced::Theme::Dark)
     .style(|_, _| iced::theme::Style {
@@ -195,11 +234,15 @@ struct Shell {
     tree: tree::Tree,
     diagnostics: diagnostics::Diagnostics,
     logs: logs::Logs,
+    search: search::Palette,
     selected: Option<ResourceId>,
+    labels_expanded: bool,
+    copied: Option<(String, std::time::Instant)>,
     counts: [Vec<ResourceId>; 5],
     width: f32,
     prefer_inspector: bool,
     show_tree: bool,
+    show_inspector: bool,
     show_logs: bool,
     show_problems: bool,
 }
@@ -224,6 +267,18 @@ enum Message {
     Logs(logs::Message),
     Tool(Tool),
     Problems(problems::Message),
+    ShowLogsTab,
+    ShowTerminalTab(ExecSessionId),
+    Search(search::Message),
+    OpenSearch,
+    Key {
+        key: Key,
+        physical_key: keyboard::key::Physical,
+        modifiers: Modifiers,
+        captured: bool,
+    },
+    CopyField(String, String),
+    ToggleLabels,
     All,
     Resize(Size),
     SwitchPane,
@@ -336,11 +391,15 @@ impl Shell {
                 tree: Default::default(),
                 diagnostics: Default::default(),
                 logs: Default::default(),
+                search: Default::default(),
                 selected: None,
+                labels_expanded: false,
+                copied: None,
                 counts: Default::default(),
                 width: T.sizes.window_width,
                 prefer_inspector: false,
                 show_tree: true,
+                show_inspector: true,
                 show_logs: true,
                 show_problems: false,
             },
@@ -378,7 +437,9 @@ impl Shell {
         } else {
             0.
         };
-        self.width - sidebar - T.sizes.strip_icon_width - U * 2. < T.sizes.tree_width * 2.6
+        let right_stripe = U * 10.;
+        self.width - sidebar - T.sizes.strip_icon_width - right_stripe - U * 2.
+            < T.sizes.tree_width * 2.6
             && (self.editor.is_some() || self.remote.as_ref().is_some_and(remote::Preview::visible))
     }
 
@@ -392,9 +453,101 @@ impl Shell {
         if let Some(remote) = &mut self.remote {
             remote.select(&self.store, &id);
         }
-        self.logs.select(&self.store, Some(&id));
+        if matches!(
+            id.kind,
+            ResourceKind::Container | ResourceKind::ComposeService | ResourceKind::ComposeProject
+        ) {
+            self.logs.select(&self.store, Some(&id));
+        }
+        self.tree.set_selected(Some(&id));
         self.selected = Some(id);
+        self.labels_expanded = false;
+        self.copied = None;
         self.focus_target = None;
+    }
+
+    fn search_context(&self) -> search::Context {
+        let editor_tabs = self
+            .editor
+            .as_ref()
+            .map(editor::Editor::tab_names)
+            .unwrap_or_default();
+        let dirty = self.editor.as_ref().is_some_and(editor::Editor::dirty);
+        let busy = self.controls.as_ref().is_some_and(compose::Controls::busy);
+        search::Context {
+            editor_tabs,
+            can_save: self.save.is_some() && dirty && !busy,
+            can_compose: self.controls.is_some() && self.actions_enabled() && !busy,
+            can_reload: self
+                .remote
+                .as_ref()
+                .is_some_and(|r| r.visible() && r.can_reload(&self.store)),
+            can_show_definition: self
+                .selected
+                .as_ref()
+                .is_some_and(|id| self.has_definition(id)),
+        }
+    }
+
+    fn open_search(&mut self) -> Task<Message> {
+        let problem_rows = self.problem_rows();
+        let ctx = self.search_context();
+        self.search
+            .open(
+                &self.store,
+                &self.backend,
+                &self.diagnostics,
+                &problem_rows,
+                ctx,
+            )
+            .map(Message::Search)
+    }
+
+    fn activate_search_target(&mut self, target: search::Target) -> Task<Message> {
+        match target {
+            search::Target::Resource(id) => {
+                self.prefer_inspector = !matches!(
+                    id.kind,
+                    ResourceKind::ComposeProject | ResourceKind::ComposeService
+                );
+                self.show_tree = true;
+                self.show_inspector = true;
+                self.select(id, true);
+                Task::none()
+            }
+            search::Target::ProblemContainer(id) => self.update(Message::Problems(
+                problems::Message::Open(problems::Target::Container(id)),
+            )),
+            search::Target::ProblemFile(index) => self.update(Message::Problems(
+                problems::Message::Open(problems::Target::File(index)),
+            )),
+            search::Target::EditorTab(index) => {
+                self.prefer_inspector = false;
+                self.update(Message::Editor(editor::Message::Select(index)))
+            }
+            search::Target::Action(action) => match action {
+                search::QuickAction::AllLogs => self.update(Message::All),
+                search::QuickAction::ToggleServices => self.update(Message::Tool(Tool::Services)),
+                search::QuickAction::ToggleInspector => self.update(Message::Tool(Tool::Inspector)),
+                search::QuickAction::ToggleLogs => self.update(Message::Tool(Tool::Logs)),
+                search::QuickAction::ToggleProblems => self.update(Message::Tool(Tool::Problems)),
+                search::QuickAction::ComposeUp => {
+                    self.update(Message::Compose(compose::Message::Up))
+                }
+                search::QuickAction::ComposeDown => {
+                    self.update(Message::Compose(compose::Message::Down))
+                }
+                search::QuickAction::SaveCompose => self.update(Message::Save),
+                search::QuickAction::ReloadYaml => self.update(Message::Reload),
+                search::QuickAction::ShowDefinition => {
+                    if let Some(id) = self.selected.clone() {
+                        self.update(Message::ShowDefinition(id))
+                    } else {
+                        Task::none()
+                    }
+                }
+            },
+        }
     }
 
     fn definition_target(&self, id: &ResourceId) -> Option<ResourceId> {
@@ -508,6 +661,7 @@ impl Shell {
                         .position(|id| Some(id) == self.selected.as_ref())
                         .map_or(0, |i| (i + 1) % ids.len());
                     self.select(ids[index].clone(), true);
+                    self.show_inspector = true;
                     self.prefer_inspector = true;
                     self.show_tree = true;
                     self.show_logs = true;
@@ -517,16 +671,13 @@ impl Shell {
                     }
                 }
             }
-            Message::Terminal(terminal::Message::Logs(logs::Message::Problems))
-            | Message::Logs(logs::Message::Problems) => {
+            Message::Logs(logs::Message::Problems) => {
                 self.show_problems = true;
                 self.show_logs = true;
             }
-            Message::Problems(problems::Message::Logs) => {
-                return self.update(Message::Tool(Tool::Logs));
-            }
             Message::Problems(problems::Message::Open(problems::Target::Container(id))) => {
                 self.select(id, true);
+                self.show_inspector = true;
                 self.prefer_inspector = true;
             }
             Message::Problems(problems::Message::Open(problems::Target::File(index))) => {
@@ -536,7 +687,6 @@ impl Shell {
                 }
             }
 
-            Message::Terminal(terminal::Message::Logs(msg)) => self.logs.update(msg),
             Message::Terminal(msg) => {
                 let enabled = self.lifecycle_enabled()
                     && !self
@@ -630,6 +780,11 @@ impl Shell {
                     editor.refresh(&self.store, &self.backend);
                 }
                 if resources {
+                    if let Some((_, at)) = &self.copied
+                        && at.elapsed() >= std::time::Duration::from_secs(3)
+                    {
+                        self.copied = None;
+                    }
                     self.counts = counts(&self.store, &self.backend);
                     if self
                         .selected
@@ -637,6 +792,7 @@ impl Shell {
                         .is_some_and(|id| self.store.get(id).is_none())
                     {
                         self.selected = None;
+                        self.tree.set_selected(None);
                         self.logs.select(&self.store, None);
                     }
                     if self.selected.is_none() {
@@ -645,6 +801,7 @@ impl Shell {
                             .by_kind(&self.backend, ResourceKind::Container)
                             .into_iter()
                             .next();
+                        self.tree.set_selected(self.selected.as_ref());
                     }
                 }
                 if resources || logs {
@@ -663,8 +820,18 @@ impl Shell {
             Message::Editor(editor::Message::Inspect(id)) => {
                 if self.store.get(&id).is_some() {
                     self.tree.reveal(&id);
-                    self.logs.select(&self.store, Some(&id));
+                    self.tree.set_selected(Some(&id));
+                    if matches!(
+                        id.kind,
+                        ResourceKind::Container
+                            | ResourceKind::ComposeService
+                            | ResourceKind::ComposeProject
+                    ) {
+                        self.logs.select(&self.store, Some(&id));
+                    }
                     self.selected = Some(id);
+                    self.labels_expanded = false;
+                    self.copied = None;
                     self.focus_target = None;
                 }
             }
@@ -702,6 +869,7 @@ impl Shell {
                     if let Some(task) = self.jump_to_definition(&id) {
                         return task;
                     }
+                    self.tree.toggle_resource(&id);
                     self.prefer_inspector = !matches!(
                         id.kind,
                         ResourceKind::ComposeProject | ResourceKind::ComposeService
@@ -709,7 +877,115 @@ impl Shell {
                 }
                 None => {}
             },
-            Message::Logs(msg) => self.logs.update(msg),
+            Message::Logs(msg) => match self.logs.update(msg) {
+                Some(logs::Action::ClearScope) => return self.update(Message::All),
+                Some(logs::Action::Inspect(id)) => {
+                    if self.store.get(&id).is_some() {
+                        self.tree.reveal(&id);
+                        self.tree.set_selected(Some(&id));
+                        self.selected = Some(id);
+                        self.labels_expanded = false;
+                        self.copied = None;
+                        self.show_tree = true;
+                        self.show_inspector = true;
+                        self.prefer_inspector = true;
+                        self.focus_target = None;
+                    }
+                }
+                Some(logs::Action::Copy(text)) => {
+                    self.copied = Some(("log line".into(), std::time::Instant::now()));
+                    return clipboard::write(text);
+                }
+                None => {}
+            },
+            Message::CopyField(label, value) => {
+                self.copied = Some((label, std::time::Instant::now()));
+                return clipboard::write(value);
+            }
+            Message::ToggleLabels => {
+                self.labels_expanded = !self.labels_expanded;
+            }
+            Message::OpenSearch => {
+                if self.search.open {
+                    self.search.close();
+                } else {
+                    return self.open_search();
+                }
+            }
+            Message::Search(msg) => match msg {
+                search::Message::Query(query) => {
+                    self.search.query = query;
+                    let problem_rows = self.problem_rows();
+                    let ctx = self.search_context();
+                    self.search.rebuild(
+                        &self.store,
+                        &self.backend,
+                        &self.diagnostics,
+                        &problem_rows,
+                        ctx,
+                    );
+                }
+                search::Message::Close => self.search.close(),
+                search::Message::Accept => {
+                    if let Some(target) = self.search.accept() {
+                        return self.activate_search_target(target);
+                    }
+                }
+                search::Message::Pick(index) => {
+                    if let Some(target) = self.search.accept_at(index) {
+                        return self.activate_search_target(target);
+                    }
+                }
+                search::Message::Noop => {}
+            },
+            Message::Key {
+                key,
+                physical_key,
+                modifiers,
+                captured,
+            } => {
+                if self.search.open {
+                    match key {
+                        Key::Named(Named::Escape) => self.search.close(),
+                        Key::Named(Named::ArrowUp) => self.search.move_by(-1),
+                        Key::Named(Named::ArrowDown) => self.search.move_by(1),
+                        _ if modifiers.command() && key.to_latin(physical_key) == Some('k') => {
+                            self.search.close();
+                        }
+                        _ => {}
+                    }
+                    return Task::none();
+                }
+                if modifiers.command() && key.to_latin(physical_key) == Some('k') {
+                    return self.open_search();
+                }
+                if modifiers.command() && !captured {
+                    match key.to_latin(physical_key) {
+                        Some('s') => self.save_compose(),
+                        Some('1') => return self.update(Message::Tool(Tool::Services)),
+                        Some('4') => return self.update(Message::Tool(Tool::Logs)),
+                        Some('6') => return self.update(Message::Tool(Tool::Problems)),
+                        Some('7') => return self.update(Message::Tool(Tool::Inspector)),
+                        _ => {}
+                    }
+                }
+                if key == Key::Named(Named::Escape) && !captured {
+                    if self
+                        .controls
+                        .as_ref()
+                        .is_some_and(compose::Controls::has_confirmation)
+                    {
+                        return self.update(Message::Compose(compose::Message::Cancel));
+                    }
+                    if self
+                        .lifecycle
+                        .as_ref()
+                        .is_some_and(lifecycle::Controls::has_confirmation)
+                    {
+                        return self.update(Message::Lifecycle(lifecycle::Message::Cancel));
+                    }
+                }
+            }
             Message::All => {
                 if let Some(tabs) = &mut self.terminals {
                     tabs.show_logs();
@@ -719,7 +995,33 @@ impl Shell {
                 self.show_logs = true;
                 self.show_problems = false;
             }
+            Message::ShowLogsTab => {
+                self.show_problems = false;
+                self.show_logs = true;
+                if let Some(tabs) = &mut self.terminals {
+                    tabs.show_logs();
+                }
+            }
+            Message::ShowTerminalTab(id) => {
+                self.show_problems = false;
+                self.show_logs = true;
+                if let Some(tabs) = &mut self.terminals {
+                    tabs.update(
+                        terminal::Message::Select(Some(id)),
+                        &self.store,
+                        None,
+                        false,
+                    );
+                }
+            }
             Message::Tool(Tool::Services) => self.show_tree = !self.show_tree,
+            Message::Tool(Tool::Inspector) => {
+                if self.compact() {
+                    self.prefer_inspector = !self.prefer_inspector;
+                } else {
+                    self.show_inspector = !self.show_inspector;
+                }
+            }
             Message::Tool(Tool::Problems) => {
                 self.show_problems = !(self.show_problems && self.show_logs);
                 self.show_logs = self.show_problems;
@@ -790,32 +1092,77 @@ impl Shell {
         };
         let logo = container(
             text("DY")
-                .font(Font::with_name(T.fonts.code_family))
-                .size(T.fonts.log_size)
+                .font(font_code_medium())
+                .size(11.0)
                 .color(color(T.text.on_accent)),
         )
-        .center(T.sizes.tree_row)
-        .style(|_| {
-            container::rounded_box(&iced::Theme::Dark)
-                .background(color(T.bg.brand))
-                .border(iced::border::rounded(U))
+        .center(26.0)
+        .style(|_| container::Style {
+            background: Some(color(T.bg.brand).into()),
+            border: iced::border::rounded(U * 1.5),
+            ..Default::default()
+        });
+        let endpoint_chip = container(
+            text(format!(
+                "Docker · {}",
+                self.endpoint.as_deref().unwrap_or(target)
+            ))
+            .size(T.fonts.log_size)
+            .color(color(T.text.primary)),
+        )
+        .padding([U * 1.25, U * 2.5])
+        .style(|_| container::Style {
+            background: Some(color(T.bg.hover).into()),
+            border: iced::border::rounded(U * 1.5),
+            ..Default::default()
+        });
+        let demo_badge = self.fake.then(|| {
+            tooltip(
+                container(
+                    text("Demo")
+                        .size(11.0)
+                        .font(font_ui_medium())
+                        .color(color(T.text.warn_card_title)),
+                )
+                .padding([U * 0.75, U * 2.0])
+                .style(|_| container::Style {
+                    background: Some(color(T.bg.warn).into()),
+                    border: iced::border::rounded(U * 2.5),
+                    ..Default::default()
+                }),
+                tooltip_box("Simulated Docker fixture · edits stay in memory"),
+                tooltip::Position::Bottom,
+            )
         });
         let dirty = self.editor.as_ref().is_some_and(editor::Editor::dirty);
         let service = self.selected_compose_service();
-        let actions: Element<'_, Message> = if let Some(controls) = &self.controls {
-            controls
-                .view(
-                    self.actions_enabled(),
+        let actions_enabled = self.actions_enabled();
+        let compose_controls: Option<Element<'_, Message>> = self.controls.as_ref().map(|c| {
+            row![
+                c.toolbar_items(
+                    actions_enabled,
                     dirty,
                     self.save.is_some(),
-                    service.as_deref(),
+                    service.as_deref()
                 )
-                .map(Message::Compose)
-        } else {
-            Space::new().into()
-        };
+                .map(Message::Compose),
+                v_divider(20.0),
+            ]
+            .spacing(U * 2.)
+            .align_y(Center)
+            .into()
+        });
+        let compose_banner: Option<Element<'_, Message>> = self
+            .controls
+            .as_ref()
+            .and_then(|c| c.banner(actions_enabled, service.as_deref()))
+            .map(|b| b.map(Message::Compose));
         let compact = self.compact();
-        let show_inspector = !compact || self.prefer_inspector;
+        let show_inspector = if compact {
+            self.prefer_inspector
+        } else {
+            self.show_inspector
+        };
         let show_editor = !compact || !self.prefer_inspector;
         let toolbar_note = if self.controls.is_none()
             && let Some(err) = &self.save_error
@@ -827,72 +1174,106 @@ impl Shell {
             } else {
                 "Undo Compose edits to run"
             }
-        } else if self.save.is_some() {
+        } else if self.save.is_some() || self.fake || self.lifecycle.is_some() {
             ""
-        } else if self.fake {
-            "Demo · edits in memory only"
         } else if self.editor.is_some() {
             "Edits in memory only"
-        } else if self.lifecycle.is_some() {
-            ""
         } else {
             "Read only"
         };
         let toolbar = row![
             logo,
-            text("Dockyard").size(T.fonts.ui_size).font(Font {
-                weight: iced::font::Weight::Semibold,
-                ..Font::with_name(T.fonts.ui_family)
-            }),
+            text("Dockyard")
+                .size(T.fonts.ui_size)
+                .font(font_ui_semibold()),
             text("/").color(color(T.text.muted)).size(T.fonts.ui_size),
-            text(format!(
-                "Docker · {}",
-                self.endpoint.as_deref().unwrap_or(target)
-            ))
-            .size(T.fonts.ui_size),
+            endpoint_chip,
+            demo_badge,
             Space::new().width(Fill),
-            text(toolbar_note).size(T.fonts.log_size).color(color(
-                if self.controls.is_none() && self.save_error.is_some() {
-                    T.text.error
-                } else {
-                    T.text.secondary
-                }
-            )),
+            (!toolbar_note.is_empty()).then(|| {
+                text(toolbar_note).size(T.fonts.log_size).color(color(
+                    if self.controls.is_none() && self.save_error.is_some() {
+                        T.text.error
+                    } else {
+                        T.text.muted
+                    },
+                ))
+            }),
+            compose_controls,
             (self.controls.is_none() && self.save.is_some()).then(|| {
-                button(text("Save").size(T.fonts.ui_size))
+                let style = if dirty {
+                    primary_button_style
+                } else {
+                    secondary_button_style
+                };
+                button(text("Save").size(T.fonts.log_size).font(font_ui_medium()))
+                    .padding([U * 1.25, U * 2.5])
                     .on_press_maybe(dirty.then_some(Message::Save))
-                    .style(tool_style(false))
+                    .style(style)
             }),
             self.remote
                 .as_ref()
                 .filter(|remote| remote.visible())
-                .map(|remote| button(text("Reload YAML").size(T.fonts.ui_size))
-                    .on_press_maybe(remote.can_reload(&self.store).then_some(Message::Reload))
-                    .style(tool_style(false))),
-            compact.then(|| button(
-                text(if show_inspector {
-                    "Show editor"
+                .map(|remote| {
+                    button(text("Reload YAML").size(T.fonts.log_size))
+                        .padding([U * 1.25, U * 2.5])
+                        .on_press_maybe(remote.can_reload(&self.store).then_some(Message::Reload))
+                        .style(secondary_button_style)
+                }),
+            compact.then(|| {
+                button(
+                    text(if show_inspector {
+                        "Show editor"
+                    } else {
+                        "Show inspector"
+                    })
+                    .size(T.fonts.log_size),
+                )
+                .padding([U * 1.25, U * 2.5])
+                .style(secondary_button_style)
+                .on_press(Message::SwitchPane)
+            }),
+            tooltip(
+                button(
+                    container(
+                        canvas(SearchIcon {
+                            active: self.search.open
+                        })
+                        .width(15.0)
+                        .height(15.0)
+                    )
+                    .center(26.0),
+                )
+                .padding(0)
+                .style(ghost_button_style(self.search.open))
+                .on_press(Message::OpenSearch),
+                tooltip_box(if cfg!(target_os = "macos") {
+                    "Search everywhere (⌘K)"
                 } else {
-                    "Show inspector"
-                })
-                .size(T.fonts.ui_size)
-            )
-            .style(tool_style(true))
-            .on_press(Message::SwitchPane)),
-            button(text("All logs").size(T.fonts.ui_size))
-                .on_press(Message::All)
-                .style(tool_style(false))
+                    "Search everywhere (Ctrl+K)"
+                }),
+                tooltip::Position::Bottom,
+            ),
         ]
         .align_y(Center)
-        .spacing(U * 3.)
+        .spacing(U * 2.)
         .padding([0., U * 3.])
         .height(T.sizes.toolbar);
         let showing_shell = self
             .terminals
             .as_ref()
             .is_some_and(terminal::Tabs::showing_shell);
+        let mod_key = if cfg!(target_os = "macos") {
+            "⌘"
+        } else {
+            "Ctrl+"
+        };
         let strip = column![
-            tool(Tool::Services, "Services", self.show_tree),
+            tool(
+                Tool::Services,
+                format!("Services ({mod_key}1)"),
+                self.show_tree
+            ),
             tool(Tool::Folder(ResourceKind::Image), "Images", false),
             tool(Tool::Folder(ResourceKind::Volume), "Volumes", false),
             tool(Tool::Folder(ResourceKind::Network), "Networks", false),
@@ -907,17 +1288,29 @@ impl Shell {
                 )),
             tool(
                 Tool::Logs,
-                "Logs",
+                format!("Logs ({mod_key}4)"),
                 self.show_logs && !showing_shell && !self.show_problems
             ),
             tool(
                 Tool::Problems,
-                "Problems",
+                format!("Problems ({mod_key}6)"),
                 self.show_logs && self.show_problems
             )
         ]
         .spacing(U)
         .padding(U)
+        .width(U * 12.)
+        .height(Fill);
+        let right_strip = column![tool_in_width(
+            Tool::Inspector,
+            format!("Inspector ({mod_key}7)"),
+            show_inspector,
+            U * 8.,
+            tooltip::Position::Left,
+        )]
+        .spacing(U)
+        .padding(U)
+        .width(U * 10.)
         .height(Fill);
         let mut upper = row![].height(Fill).spacing(U / 4.);
         if self.show_tree {
@@ -941,122 +1334,320 @@ impl Shell {
                 } else {
                     "Retrying automatically. Dockyard will reconnect when this endpoint is available."
                 };
+                let badge = container(
+                    text("!")
+                        .size(16.0)
+                        .font(font_ui_semibold())
+                        .color(color(T.text.error)),
+                )
+                .center(36.0)
+                .style(|_| container::Style {
+                    background: Some(color(T.bg.error).into()),
+                    border: iced::Border {
+                        color: color(T.border.error_hint),
+                        width: 1.0,
+                        radius: (U * 1.5).into(),
+                    },
+                    ..Default::default()
+                });
+                let detail = container(
+                    text(reason.clone())
+                        .size(T.fonts.log_size)
+                        .font(crate::font_code())
+                        .color(color(T.text.secondary)),
+                )
+                .padding(U * 2.5)
+                .width(Fill)
+                .style(|_| container::Style {
+                    background: Some(color(T.bg.editor).into()),
+                    border: iced::border::rounded(U),
+                    ..Default::default()
+                });
                 upper.push(
                     container(
-                        column![
-                            text("Docker disconnected")
-                                .size(T.fonts.ui_size + U)
-                                .color(color(T.text.error)),
-                            text(reason.clone())
-                                .size(T.fonts.ui_size)
-                                .color(color(T.text.secondary)),
-                            text(guidance)
-                                .size(T.fonts.ui_size)
-                                .color(color(T.text.muted)),
-                        ]
-                        .spacing(U * 3.)
-                        .max_width(T.sizes.tree_width * 1.5),
+                        container(
+                            column![
+                                row![
+                                    badge,
+                                    column![
+                                        text("Docker disconnected")
+                                            .size(T.fonts.ui_size + 1.0)
+                                            .font(font_ui_semibold())
+                                            .color(color(T.text.primary)),
+                                        text("Connection unavailable")
+                                            .size(T.fonts.log_size)
+                                            .color(color(T.text.error)),
+                                    ]
+                                    .spacing(U * 0.5)
+                                ]
+                                .spacing(U * 2.5)
+                                .align_y(Center),
+                                detail,
+                                text(guidance)
+                                    .size(T.fonts.log_size)
+                                    .color(color(T.text.muted)),
+                            ]
+                            .spacing(U * 3.)
+                            .max_width(440.0),
+                        )
+                        .padding(U * 5.)
+                        .style(|_| container::Style {
+                            background: Some(color(T.bg.panel).into()),
+                            border: iced::Border {
+                                color: color(T.border.divider),
+                                width: 1.0,
+                                radius: (U * 2.).into(),
+                            },
+                            ..Default::default()
+                        }),
                     )
                     .padding(U * 4.)
                     .center(Fill),
                 )
             }
             _ if !show_inspector => upper,
-            _ => upper.push(inspector::view(
-                &self.store,
-                &self.diagnostics,
-                self.selected.as_ref(),
-                (!show_editor
+            _ => {
+                let no_editor = !show_editor
                     || (self.editor.is_none()
-                        && !self.remote.as_ref().is_some_and(remote::Preview::visible)))
-                    && self.width > T.sizes.tree_width * 3.,
-                inspector::Links {
-                    navigate: Message::Navigate,
-                    show_fix: |service: &str| {
-                        let prefix = format!("{service} · ");
-                        self.editor
-                            .as_ref()
-                            .is_some_and(|editor| editor.fix_index(&prefix).is_some())
-                            .then_some(Message::ShowFix(prefix))
+                        && !self.remote.as_ref().is_some_and(remote::Preview::visible));
+                let copied_label = self
+                    .copied
+                    .as_ref()
+                    .filter(|(_, at)| at.elapsed() < std::time::Duration::from_secs(3))
+                    .map(|(lbl, _)| lbl.as_str());
+                upper.push(inspector::view(
+                    &self.store,
+                    &self.diagnostics,
+                    self.selected.as_ref(),
+                    no_editor && self.width > T.sizes.tree_width * 3.,
+                    no_editor,
+                    self.labels_expanded,
+                    copied_label,
+                    inspector::Links {
+                        navigate: Message::Navigate,
+                        show_fix: |service: &str| {
+                            let prefix = format!("{service} · ");
+                            self.editor
+                                .as_ref()
+                                .is_some_and(|editor| editor.fix_index(&prefix).is_some())
+                                .then_some(Message::ShowFix(prefix))
+                        },
+                        show_definition: |id: &ResourceId| {
+                            self.has_definition(id)
+                                .then(|| Message::ShowDefinition(id.clone()))
+                        },
+                        copy: Message::CopyField,
+                        toggle_labels: Message::ToggleLabels,
                     },
-                    show_definition: |id: &ResourceId| {
-                        self.has_definition(id)
-                            .then(|| Message::ShowDefinition(id.clone()))
-                    },
-                },
-                |snapshot| {
-                    self.lifecycle.as_ref().map(|controls| {
-                        let launch = self.terminals.as_ref().map(|tabs| {
-                            tabs.launch(
+                    |snapshot| {
+                        self.lifecycle.as_ref().map(|controls| {
+                            let launch = self.terminals.as_ref().map(|tabs| {
+                                tabs.launch(
+                                    &self.store,
+                                    snapshot,
+                                    self.lifecycle_enabled() && !controls.busy(),
+                                    lifecycle::can_exec(snapshot),
+                                )
+                                .map(Message::Terminal)
+                            });
+                            controls.view(
                                 &self.store,
                                 snapshot,
-                                self.lifecycle_enabled() && !controls.busy(),
+                                self.lifecycle_enabled(),
+                                launch,
+                                Message::Lifecycle,
                             )
-                            .map(Message::Terminal)
-                        });
-                        column![
-                            launch,
-                            controls
-                                .view(&self.store, snapshot, self.lifecycle_enabled())
-                                .map(Message::Lifecycle)
-                        ]
-                        .spacing(U * 2.)
-                        .into()
-                    })
-                },
-            )),
+                        })
+                    },
+                ))
+            }
         };
         let problem_rows = self.problem_rows();
         let mut workspace = column![upper].spacing(U / 4.).width(Fill);
         if self.show_logs {
-            workspace = workspace.push(if self.show_problems {
-                problems::view(&problem_rows).map(Message::Problems)
-            } else {
-                match &self.terminals {
-                    Some(tabs) => tabs
-                        .view(
-                            self.logs
-                                .view(
-                                    tabs.last()
-                                        .is_none()
-                                        .then(|| problems::count(&problem_rows)),
-                                )
-                                .map(terminal::Message::Logs),
-                            problems::count(&problem_rows),
-                        )
-                        .map(Message::Terminal),
-                    None => self
-                        .logs
-                        .view(Some(problems::count(&problem_rows)))
-                        .map(Message::Logs),
-                }
-            });
+            workspace = workspace.push(self.bottom_panel(&problem_rows, showing_shell));
         }
+        let has_editor =
+            self.editor.is_some() || self.remote.as_ref().is_some_and(remote::Preview::visible);
+        let copied_toast = self
+            .copied
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < std::time::Duration::from_secs(3))
+            .map(|(lbl, _)| {
+                container(
+                    text(format!("Copied {lbl}"))
+                        .size(11.0)
+                        .font(font_ui_medium())
+                        .color(color(T.status.ok)),
+                )
+                .padding([U * 0.25, U * 1.5])
+                .style(|_| container::Style {
+                    background: Some(color(T.bg.ok).into()),
+                    border: iced::border::rounded(U),
+                    ..Default::default()
+                })
+            });
         let status = row![
             container(Space::new())
-                .width(U * 2.)
-                .height(U * 2.)
+                .width(U * 1.75)
+                .height(U * 1.75)
                 .style(move |_| container::Style::default()
                     .background(color(dot))
                     .border(iced::border::rounded(U))),
-            text(connection).size(T.fonts.log_size),
+            text(connection)
+                .size(T.fonts.log_size)
+                .color(color(T.text.secondary)),
+            matches!(state, Some(ConnState::Connected { .. })).then(|| self.status_links()),
             Space::new().width(Fill),
-            matches!(state, Some(ConnState::Connected { .. })).then(|| self.status_links())
+            copied_toast,
+            has_editor.then(|| {
+                text("LF  ·  UTF-8  ·  2 spaces")
+                    .size(T.fonts.log_size)
+                    .color(color(T.text.muted))
+            }),
         ]
         .align_y(Center)
-        .spacing(U * 2.)
+        .spacing(U * 3.)
         .padding([0., U * 3.])
         .height(T.sizes.status_bar);
-        column![
+        let root: Element<'_, Message> = column![
             container(toolbar).style(panel),
-            actions,
-            row![container(strip).style(panel), workspace]
-                .spacing(U / 4.)
-                .height(Fill),
+            compose_banner,
+            row![
+                container(strip).style(panel),
+                workspace,
+                container(right_strip).style(panel),
+            ]
+            .spacing(U / 4.)
+            .height(Fill),
             container(status).style(panel)
         ]
         .spacing(U / 4.)
-        .into()
+        .into();
+        if self.search.open {
+            stack![root, self.search.view().map(Message::Search)].into()
+        } else {
+            root
+        }
+    }
+    fn bottom_panel<'a>(
+        &'a self,
+        problem_rows: &[problems::Row],
+        showing_shell: bool,
+    ) -> Element<'a, Message> {
+        let count = problems::count(problem_rows);
+        let logs_active = !self.show_problems && !showing_shell;
+        let problems_active = self.show_problems;
+
+        let mut tabs = row![bottom_tab(
+            text("Logs").size(T.fonts.ui_size).into(),
+            logs_active,
+            Message::ShowLogsTab,
+        )]
+        .align_y(Center);
+
+        if let Some(terminals) = &self.terminals {
+            for (id, name, active) in terminals.tab_entries() {
+                let is_active = !self.show_problems && active;
+                let select_btn = button(
+                    container(text(name).size(T.fonts.ui_size))
+                        .padding([0., U * 2.5])
+                        .center_y(T.sizes.panel_header - U / 2.),
+                )
+                .padding(0)
+                .style(editor::tab_style(is_active))
+                .on_press(Message::ShowTerminalTab(id));
+                let close_btn = button(text("×").size(T.fonts.ui_size))
+                    .padding([U / 2., U * 1.5])
+                    .style(ghost_button_style(false))
+                    .on_press(Message::Terminal(terminal::Message::Close(id)));
+                tabs = tabs.push(
+                    container(column![
+                        row![select_btn, close_btn].align_y(Center),
+                        editor::tab_underline(is_active),
+                    ])
+                    .width(iced::Length::Shrink)
+                    .style(move |_| {
+                        container::Style::default().background(color(if is_active {
+                            T.bg.editor
+                        } else {
+                            T.bg.panel
+                        }))
+                    }),
+                );
+            }
+        }
+
+        tabs = tabs.push(bottom_tab(
+            problems::label(count),
+            problems_active,
+            Message::Logs(logs::Message::Problems),
+        ));
+
+        let tab_strip = scrollable(tabs)
+            .direction(scrollable::Direction::Horizontal(Default::default()))
+            .width(iced::Length::Shrink);
+
+        let right_controls: Element<'a, Message> = if problems_active {
+            row![
+                Space::new().width(Fill),
+                text(problems::summary_text(problem_rows))
+                    .size(T.fonts.log_size)
+                    .color(color(T.text.muted)),
+            ]
+            .width(Fill)
+            .align_y(Center)
+            .into()
+        } else if showing_shell
+            && let Some((status, is_error)) = self
+                .terminals
+                .as_ref()
+                .and_then(terminal::Tabs::active_status)
+        {
+            row![
+                Space::new().width(Fill),
+                text(status)
+                    .size(T.fonts.log_size)
+                    .color(color(if is_error {
+                        T.text.error
+                    } else {
+                        T.text.secondary
+                    })),
+            ]
+            .width(Fill)
+            .align_y(Center)
+            .into()
+        } else {
+            self.logs.toolbar_controls().map(Message::Logs)
+        };
+
+        let header = container(
+            row![tab_strip, right_controls]
+                .spacing(U * 2.)
+                .padding(iced::Padding::new(0.).right(U * 2.5))
+                .align_y(Center),
+        )
+        .height(T.sizes.panel_header)
+        .width(Fill)
+        .style(panel);
+
+        let body: Element<'a, Message> = if problems_active {
+            problems::body_view(problem_rows).map(Message::Problems)
+        } else if showing_shell
+            && let Some(term_body) = self
+                .terminals
+                .as_ref()
+                .and_then(terminal::Tabs::active_body)
+        {
+            term_body.map(Message::Terminal)
+        } else {
+            self.logs.body_view().map(Message::Logs)
+        };
+
+        container(column![header, h_divider(), body].height(T.sizes.logs_height))
+            .width(Fill)
+            .style(|_| container::Style::default().background(color(T.bg.editor)))
+            .into()
     }
     fn status_links(&self) -> Element<'_, Message> {
         let mut links = row![].align_y(Center).spacing(U);
@@ -1091,9 +1682,7 @@ impl Shell {
             } else {
                 links.push(tooltip(
                     link,
-                    container(text(format!("Show next {name} container")).size(T.fonts.log_size))
-                        .padding(U * 2.)
-                        .style(panel),
+                    tooltip_box(format!("Show next {name} container")),
                     tooltip::Position::Top,
                 ))
             };
@@ -1120,6 +1709,26 @@ fn counts(store: &Store, backend: &BackendId) -> [Vec<ResourceId>; 5] {
     totals
 }
 
+fn bottom_tab<'a, M: Clone + 'a>(
+    content: Element<'a, M>,
+    active: bool,
+    on_press: M,
+) -> Element<'a, M> {
+    button(
+        column![
+            container(content)
+                .padding([0., U * 3.])
+                .center_y(T.sizes.panel_header - U / 2.),
+            editor::tab_underline(active),
+        ]
+        .width(iced::Length::Shrink),
+    )
+    .padding(0)
+    .style(editor::tab_style(active))
+    .on_press(on_press)
+    .into()
+}
+
 fn panel(_: &iced::Theme) -> container::Style {
     container::Style::default().background(color(T.bg.panel))
 }
@@ -1127,6 +1736,7 @@ fn panel(_: &iced::Theme) -> container::Style {
 #[derive(Debug, Clone, Copy)]
 enum Tool {
     Services,
+    Inspector,
     Folder(ResourceKind),
     Terminal,
     Logs,
@@ -1134,43 +1744,87 @@ enum Tool {
 }
 
 pub(crate) fn tool_style(active: bool) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
-    move |_, status| button::Style {
-        text_color: color(T.text.primary),
-        background: Some(
-            color(if active {
-                T.bg.active
-            } else if status == button::Status::Hovered {
-                T.bg.hover
-            } else {
-                T.bg.panel
-            })
-            .into(),
-        ),
-        border: iced::border::rounded(U * 1.5),
-        ..Default::default()
-    }
+    ghost_button_style(active)
 }
-fn tool(id: Tool, title: &'static str, active: bool) -> Element<'static, Message> {
+
+fn tool(id: Tool, title: impl Into<String>, active: bool) -> Element<'static, Message> {
+    tool_in_width(
+        id,
+        title,
+        active,
+        T.sizes.strip_icon_width,
+        tooltip::Position::Right,
+    )
+}
+
+fn tool_in_width(
+    id: Tool,
+    title: impl Into<String>,
+    active: bool,
+    width: f32,
+    position: tooltip::Position,
+) -> Element<'static, Message> {
     let size = U * 4.5;
-    let icon = canvas(id).width(size).height(size);
+    let icon = canvas(ToolIcon { tool: id, active })
+        .width(size)
+        .height(size);
     tooltip(
         button(
             container(icon)
-                .center_x(T.sizes.strip_icon_width)
+                .center_x(width)
                 .center_y(T.sizes.strip_icon_height),
         )
         .padding(0)
         .style(tool_style(active))
         .on_press(Message::Tool(id)),
-        container(text(title).size(T.fonts.ui_size))
-            .padding(U)
-            .style(panel),
-        tooltip::Position::Right,
+        tooltip_box(title),
+        position,
     )
     .into()
 }
 
-impl canvas::Program<Message> for Tool {
+struct SearchIcon {
+    active: bool,
+}
+
+impl canvas::Program<Message> for SearchIcon {
+    type State = ();
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &iced::Renderer,
+        _: &iced::Theme,
+        bounds: iced::Rectangle,
+        _: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let p = |x: f32, y: f32| Point::new(x * bounds.width / 16., y * bounds.height / 16.);
+        let path = canvas::Path::new(|b| {
+            b.circle(p(7., 7.), bounds.width * 4.5 / 16.);
+            b.move_to(p(10.5, 10.5));
+            b.line_to(p(14., 14.));
+        });
+        frame.stroke(
+            &path,
+            canvas::Stroke::default()
+                .with_width(1.4)
+                .with_line_cap(canvas::LineCap::Round)
+                .with_color(color(if self.active {
+                    T.text.on_accent
+                } else {
+                    T.text.secondary
+                })),
+        );
+        vec![frame.into_geometry()]
+    }
+}
+
+struct ToolIcon {
+    tool: Tool,
+    active: bool,
+}
+
+impl canvas::Program<Message> for ToolIcon {
     type State = ();
     fn draw(
         &self,
@@ -1187,17 +1841,28 @@ impl canvas::Program<Message> for Tool {
                 b.move_to(p(x, y));
                 b.line_to(p(u, v));
             };
-            match self {
+            match self.tool {
                 Tool::Services => {
                     for y in [2., 10.] {
                         b.rectangle(p(2., y), Size::new(bounds.width * 0.75, bounds.height / 4.));
                         line(b, 4., y + 2., 5., y + 2.);
                     }
                 }
+                Tool::Inspector => {
+                    b.rectangle(
+                        p(2., 2.),
+                        Size::new(bounds.width * 12. / 16., bounds.height * 12. / 16.),
+                    );
+                    line(b, 10., 2., 10., 14.);
+                }
                 Tool::Terminal => {
-                    line(b, 2., 4., 6., 8.);
-                    b.line_to(p(2., 12.));
-                    line(b, 8., 12., 14., 12.);
+                    b.rectangle(
+                        p(1.5, 2.5),
+                        Size::new(bounds.width * 13. / 16., bounds.height * 11. / 16.),
+                    );
+                    line(b, 4.5, 6., 6.5, 8.);
+                    b.line_to(p(4.5, 10.));
+                    line(b, 8., 10.5, 11.5, 10.5);
                 }
                 Tool::Logs => {
                     for (i, x) in [14., 14., 11., 8.].into_iter().enumerate() {
@@ -1243,11 +1908,18 @@ impl canvas::Program<Message> for Tool {
                 }
             }
         });
+        let stroke_color = if self.active {
+            T.text.on_accent
+        } else {
+            T.text.secondary
+        };
         frame.stroke(
             &path,
             canvas::Stroke::default()
-                .with_width(U / 3.)
-                .with_color(color(T.text.primary)),
+                .with_width(U * 0.325)
+                .with_line_cap(canvas::LineCap::Round)
+                .with_line_join(canvas::LineJoin::Round)
+                .with_color(color(stroke_color)),
         );
         vec![frame.into_geometry()]
     }
@@ -1563,5 +2235,166 @@ mod tests {
         let _ = shell.update(Message::Tree(tree::Message::Select(redis_idx)));
         assert!(!shell.prefer_inspector);
         assert_eq!(shell.editor.as_ref().unwrap().active_tab(), 0);
+    }
+
+    #[test]
+    fn right_stripe_inspector_toggles_wide_and_compact_and_next_status_reopens() {
+        let store = Store::new(Default::default());
+        let backend = FakeBackend::mockup(Default::default()).remove(0);
+        for snapshot in &backend.data().resources {
+            store.apply(BackendEvent::Upsert(snapshot.clone()));
+        }
+        let (mut shell, _) = Shell::boot(
+            store,
+            backend.id(),
+            Some(Workspace::Examples(vec![], None)),
+            None,
+        );
+        let _ = shell.update(Message::Refresh {
+            resources: true,
+            logs: true,
+            stats: false,
+        });
+        assert!(!shell.compact());
+        assert!(shell.show_inspector);
+        let _ = shell.update(Message::Tool(Tool::Inspector));
+        assert!(!shell.show_inspector);
+        let _ = shell.update(Message::NextStatus(1));
+        assert!(shell.show_inspector);
+        assert!(shell.prefer_inspector);
+
+        let _ = shell.update(Message::Resize(Size::new(
+            T.sizes.tree_width * 2.5,
+            T.sizes.window_height,
+        )));
+        assert!(shell.compact());
+        let _ = shell.update(Message::Tool(Tool::Inspector));
+        assert!(!shell.prefer_inspector);
+        let _ = shell.update(Message::Tool(Tool::Inspector));
+        assert!(shell.prefer_inspector);
+    }
+
+    #[test]
+    fn inspecting_image_preserves_container_log_scope() {
+        let store = Store::new(Default::default());
+        let backend = FakeBackend::mockup(Default::default()).remove(0);
+        for snapshot in &backend.data().resources {
+            store.apply(BackendEvent::Upsert(snapshot.clone()));
+        }
+        let (mut shell, _) = Shell::boot(
+            store.clone(),
+            backend.id(),
+            Some(Workspace::Examples(vec![], None)),
+            None,
+        );
+        let _ = shell.update(Message::Refresh {
+            resources: true,
+            logs: true,
+            stats: false,
+        });
+        let redis = store
+            .by_kind(&backend.id(), ResourceKind::Container)
+            .into_iter()
+            .find(|id| store.get(id).is_some_and(|s| s.name == "dev-stack-redis-1"))
+            .unwrap();
+        let image = store
+            .by_kind(&backend.id(), ResourceKind::Image)
+            .into_iter()
+            .next()
+            .unwrap();
+        shell.select(redis.clone(), false);
+        assert_eq!(shell.logs.scope(), Some("dev-stack-redis-1"));
+        shell.select(image.clone(), false);
+        assert_eq!(shell.selected.as_ref(), Some(&image));
+        assert_eq!(shell.logs.scope(), Some("dev-stack-redis-1"));
+    }
+
+    #[test]
+    fn cmd_k_search_everywhere_selects_resource_and_escape_cancels_confirmations() {
+        let store = Store::new(Default::default());
+        let backend = FakeBackend::mockup(Default::default()).remove(0);
+        store.apply(BackendEvent::Connection(
+            backend.id(),
+            backend.data().connection.clone(),
+        ));
+        for snapshot in &backend.data().resources {
+            store.apply(BackendEvent::Upsert(snapshot.clone()));
+        }
+        let (commands, _) = tokio::sync::mpsc::channel(2);
+        let (mut shell, _) = Shell::boot(
+            store.clone(),
+            backend.id(),
+            Some(Workspace::Examples(
+                vec![],
+                Some(ComposeActions {
+                    project: dockyard_core::ProjectRef {
+                        name: "dev-stack".into(),
+                        files: vec![],
+                        workdir: Default::default(),
+                    },
+                    commands,
+                    endpoint: "Fixture".into(),
+                }),
+            )),
+            None,
+        );
+        let _ = shell.update(Message::Refresh {
+            resources: true,
+            logs: true,
+            stats: false,
+        });
+
+        let _ = shell.update(Message::OpenSearch);
+        assert!(shell.search.open);
+        let _ = shell.update(Message::Search(search::Message::Query(
+            "container redis".into(),
+        )));
+        let _ = shell.update(Message::Search(search::Message::Accept));
+        assert!(!shell.search.open);
+        assert!(
+            shell
+                .selected
+                .as_ref()
+                .and_then(|id| store.get(id))
+                .is_some_and(|s| s.name == "dev-stack-redis-1")
+        );
+
+        let _ = shell.update(Message::Compose(compose::Message::Up));
+        assert!(shell.controls.as_ref().unwrap().has_confirmation());
+        let _ = shell.update(Message::Key {
+            key: Key::Named(Named::Escape),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            modifiers: Modifiers::empty(),
+            captured: false,
+        });
+        assert!(!shell.controls.as_ref().unwrap().has_confirmation());
+    }
+
+    #[test]
+    fn double_clicking_project_without_editor_toggles_collapse() {
+        let store = Store::new(Default::default());
+        let backend = FakeBackend::mockup(Default::default()).remove(0);
+        for snapshot in &backend.data().resources {
+            store.apply(BackendEvent::Upsert(snapshot.clone()));
+        }
+        let (mut shell, _) = Shell::boot(store.clone(), backend.id(), None, None);
+        let _ = shell.update(Message::Refresh {
+            resources: true,
+            logs: false,
+            stats: false,
+        });
+        let project = store
+            .by_kind(&backend.id(), ResourceKind::ComposeProject)
+            .into_iter()
+            .next()
+            .unwrap();
+        let _ = shell.update(Message::Tree(tree::Message::Select(1)));
+        let _ = shell.update(Message::Tree(tree::Message::Select(1)));
+        assert_eq!(shell.selected.as_ref(), Some(&project));
+        assert_eq!(shell.tree.update(tree::Message::Select(2)), None);
+        // Double-click again expands it back.
+        let _ = shell.update(Message::Tree(tree::Message::Select(1)));
+        let _ = shell.update(Message::Tree(tree::Message::Select(1)));
+        assert!(shell.tree.update(tree::Message::Select(2)).is_some());
     }
 }

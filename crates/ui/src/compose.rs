@@ -1,33 +1,17 @@
 //! Confirmed Compose project controls for one open project.
 
-use crate::{T, color};
+use crate::{
+    T, color, danger_button_style, font_ui_medium, font_ui_semibold, ghost_button_style, h_divider,
+    primary_button_style, secondary_button_style, tooltip_box,
+};
 use dockyard_core::{Command, CommandEnvelope, CommandId, ProjectRef, Store};
 use iced::{
-    Element, Length,
-    widget::{button, column, container, row, text, text_input, tooltip},
+    Alignment, Element, Length,
+    widget::{Space, button, column, container, row, text, text_input, tooltip},
 };
 use tokio::sync::mpsc;
 
-pub(crate) fn action_style(_: &iced::Theme, status: button::Status) -> button::Style {
-    let disabled = status == button::Status::Disabled;
-    button::Style {
-        background: Some(
-            color(match status {
-                button::Status::Disabled => T.bg.panel,
-                button::Status::Hovered => T.bg.hover,
-                _ => T.bg.active,
-            })
-            .into(),
-        ),
-        text_color: color(if disabled {
-            T.text.secondary
-        } else {
-            T.text.primary
-        }),
-        border: iced::border::rounded(T.sizes.unit),
-        ..Default::default()
-    }
-}
+const U: f32 = T.sizes.unit;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Focus {
@@ -44,6 +28,7 @@ pub enum Message {
     Confirm,
     Cancel,
     TypeProject(String),
+    DismissStatus,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,6 +56,7 @@ pub struct Controls {
     pending: Option<CommandId>,
     pending_intent: Option<Intent>,
     status: Status,
+    just_saved: bool,
 }
 
 impl Controls {
@@ -84,6 +70,7 @@ impl Controls {
             pending: None,
             pending_intent: None,
             status: Status::Idle,
+            just_saved: false,
         }
     }
 
@@ -91,11 +78,16 @@ impl Controls {
         self.pending.is_some()
     }
 
+    pub fn has_confirmation(&self) -> bool {
+        self.confirmation.is_some()
+    }
+
     pub fn project_name(&self) -> &str {
         &self.project.name
     }
 
     pub fn saved(&mut self) {
+        self.just_saved = true;
         self.status = Status::Success {
             summary: "Saved Compose file".into(),
             detail: format!("Saved changes for project {}.", self.project.name),
@@ -103,13 +95,14 @@ impl Controls {
     }
 
     pub fn save_failed(&mut self, detail: String) {
+        self.just_saved = false;
         self.status = Status::Error {
             summary: "Could not save Compose file".into(),
             detail,
         };
     }
 
-    pub fn view(
+    pub fn toolbar_items(
         &self,
         enabled: bool,
         dirty: bool,
@@ -117,49 +110,126 @@ impl Controls {
         service: Option<&str>,
     ) -> Element<'_, Message> {
         let busy = self.pending.is_some();
-        let mut toolbar = row![
-            text(format!("Compose · {}", self.project.name))
-                .size(T.fonts.ui_size)
-                .color(color(T.text.primary)),
-        ]
-        .spacing(T.sizes.unit * 2.0)
-        .align_y(iced::Alignment::Center);
+        let project_pill = container(
+            row![
+                text(&self.project.name)
+                    .size(T.fonts.log_size)
+                    .font(font_ui_medium())
+                    .color(color(T.text.primary)),
+                text(" (compose)")
+                    .size(T.fonts.log_size)
+                    .color(color(T.text.muted)),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .padding([U, U * 2.5])
+        .style(|_| container::Style {
+            background: Some(color(T.bg.hover).into()),
+            border: iced::border::rounded(U * 1.5),
+            ..Default::default()
+        });
+        let mut toolbar = row![project_pill]
+            .spacing(U * 1.5)
+            .align_y(Alignment::Center);
         if can_save {
-            toolbar = toolbar.push(
-                button(text("Save").size(T.fonts.log_size))
-                    .style(action_style)
-                    .on_press_maybe((dirty && !busy).then_some(Message::Save)),
-            );
+            let can_press_save = dirty && !busy;
+            let save_style = if can_press_save {
+                primary_button_style
+            } else {
+                secondary_button_style
+            };
+            let save_label = if can_press_save { "Save •" } else { "Save" };
+            let save_tip = if cfg!(target_os = "macos") {
+                "Save Compose file (⌘S)"
+            } else {
+                "Save Compose file (Ctrl+S)"
+            };
+            toolbar = toolbar.push(tooltip(
+                button(
+                    text(save_label)
+                        .size(T.fonts.log_size)
+                        .font(font_ui_medium()),
+                )
+                .padding([U * 1.25, U * 2.5])
+                .style(save_style)
+                .on_press_maybe(can_press_save.then_some(Message::Save)),
+                tooltip_box(save_tip),
+                tooltip::Position::Bottom,
+            ));
         }
-        toolbar = toolbar.push(
-            button(text("Up").size(T.fonts.log_size))
-                .style(action_style)
-                .on_press_maybe((enabled && !busy).then_some(Message::Up)),
-        );
+        let up_tip = if busy {
+            "Compose action in progress"
+        } else if !enabled {
+            "Connect Docker and save edits to run Compose up"
+        } else {
+            "Compose up"
+        };
+        toolbar = toolbar.push(tooltip(
+            button(
+                row![
+                    text("▶")
+                        .size(T.fonts.log_size)
+                        .color(color(if enabled && !busy {
+                            T.status.ok
+                        } else {
+                            T.text.muted
+                        })),
+                    text("Up").size(T.fonts.log_size),
+                ]
+                .spacing(U)
+                .align_y(Alignment::Center),
+            )
+            .padding([U * 1.25, U * 2.])
+            .style(ghost_button_style(false))
+            .on_press_maybe((enabled && !busy).then_some(Message::Up)),
+            tooltip_box(up_tip),
+            tooltip::Position::Bottom,
+        ));
         if let Some(service) = service {
             toolbar = toolbar.push(
                 button(text(format!("Recreate {service}")).size(T.fonts.log_size))
-                    .style(action_style)
+                    .padding([U * 1.25, U * 2.5])
+                    .style(secondary_button_style)
                     .on_press_maybe(
                         (enabled && !busy).then(|| Message::Recreate(service.to_owned())),
                     ),
             );
         }
-        toolbar = toolbar.push(
-            button(text("Down").size(T.fonts.log_size))
-                .style(action_style)
-                .on_press_maybe((enabled && !busy).then_some(Message::Down)),
-        );
-        if self.fake {
-            toolbar = toolbar.push(
-                text("SIMULATION")
-                    .size(T.fonts.log_size)
-                    .color(color(T.status.warn)),
-            );
-        }
-        let mut body = column![toolbar].spacing(T.sizes.unit * 1.5);
+        let down_tip = if busy {
+            "Compose action in progress"
+        } else if !enabled {
+            "Connect Docker and save edits to run Compose down"
+        } else {
+            "Compose down"
+        };
+        toolbar = toolbar.push(tooltip(
+            button(
+                row![
+                    text("■")
+                        .size(T.fonts.log_size - 1.0)
+                        .color(color(if enabled && !busy {
+                            T.status.error
+                        } else {
+                            T.text.muted
+                        })),
+                    text("Down").size(T.fonts.log_size),
+                ]
+                .spacing(U)
+                .align_y(Alignment::Center),
+            )
+            .padding([U * 1.25, U * 2.])
+            .style(ghost_button_style(false))
+            .on_press_maybe((enabled && !busy).then_some(Message::Down)),
+            tooltip_box(down_tip),
+            tooltip::Position::Bottom,
+        ));
+        toolbar.into()
+    }
 
+    pub fn banner(&self, enabled: bool, service: Option<&str>) -> Option<Element<'_, Message>> {
+        let busy = self.pending.is_some();
         if let Some(intent) = &self.confirmation {
+            let is_down = matches!(intent, Intent::Down);
             let (title, impact) = match intent {
                 Intent::Up => (
                     format!("Start project {}?", self.project.name),
@@ -178,77 +248,165 @@ impl Controls {
                     "Stops and removes the project's containers and networks. Named volumes are kept.",
                 ),
             };
-            let down_confirmation: Element<'_, Message> = if matches!(intent, Intent::Down) {
-                column![
-                    text("Type the project name to confirm")
-                        .size(T.fonts.log_size)
-                        .color(color(T.text.secondary)),
-                    text_input("project name", &self.typed_project)
-                        .on_input(Message::TypeProject)
-                        .width(Length::Fill),
-                ]
-                .spacing(T.sizes.unit)
-                .into()
+            let title_color = if is_down {
+                T.text.warn_card_title
             } else {
-                column![].into()
+                T.text.primary
             };
-            body = body.push(
-                row![
-                    column![
-                        text(title).size(T.fonts.ui_size),
-                        text(impact)
-                            .size(T.fonts.log_size)
-                            .color(color(T.text.secondary)),
-                    ]
-                    .spacing(T.sizes.unit)
-                    .width(Length::FillPortion(2)),
-                    down_confirmation,
-                    button(text("Confirm").size(T.fonts.log_size))
-                        .style(action_style)
-                        .on_press_maybe(
-                            (enabled
-                                && !busy
-                                && (!matches!(intent, Intent::Down)
-                                    || self.typed_project == self.project.name))
-                                .then_some(Message::Confirm),
-                        ),
-                    button(text("Cancel").size(T.fonts.log_size))
-                        .style(action_style)
-                        .on_press(Message::Cancel),
+            let impact_color = if is_down {
+                T.text.warn_card_text
+            } else {
+                T.text.secondary
+            };
+            let mut row_items = row![
+                column![
+                    text(title)
+                        .size(T.fonts.ui_size)
+                        .font(font_ui_semibold())
+                        .color(color(title_color)),
+                    text(impact)
+                        .size(T.fonts.log_size)
+                        .color(color(impact_color)),
                 ]
-                .spacing(T.sizes.unit * 2.0)
-                .align_y(iced::Alignment::Center),
+                .spacing(U * 0.5)
+                .width(Length::FillPortion(2)),
+            ]
+            .spacing(U * 2.0)
+            .align_y(Alignment::Center);
+            if is_down {
+                row_items = row_items.push(
+                    column![
+                        text("Type the project name to confirm")
+                            .size(T.fonts.log_size)
+                            .color(color(T.text.warn_card_text)),
+                        text_input("project name", &self.typed_project)
+                            .on_input(Message::TypeProject)
+                            .style(crate::filter_style)
+                            .size(T.fonts.log_size)
+                            .padding(U * 1.5)
+                            .width(Length::Fill),
+                    ]
+                    .spacing(U)
+                    .width(Length::Fill),
+                );
+            }
+            let confirm_style = if is_down {
+                danger_button_style
+            } else {
+                primary_button_style
+            };
+            row_items = row_items
+                .push(
+                    button(
+                        text("Confirm")
+                            .size(T.fonts.log_size)
+                            .font(font_ui_medium()),
+                    )
+                    .padding([U * 1.5, U * 3.])
+                    .style(confirm_style)
+                    .on_press_maybe(
+                        (enabled && !busy && (!is_down || self.typed_project == self.project.name))
+                            .then_some(Message::Confirm),
+                    ),
+                )
+                .push(
+                    button(text("Cancel").size(T.fonts.log_size))
+                        .padding([U * 1.5, U * 3.])
+                        .style(secondary_button_style)
+                        .on_press(Message::Cancel),
+                );
+            let bg = if is_down { T.bg.warn } else { T.bg.panel };
+            return Some(
+                column![
+                    container(row_items)
+                        .padding([U * 2., U * 3.])
+                        .width(Length::Fill)
+                        .style(move |_| container::Style {
+                            background: Some(color(bg).into()),
+                            ..Default::default()
+                        }),
+                    h_divider(),
+                ]
+                .into(),
             );
         }
 
-        match &self.status {
-            Status::Idle => {}
-            Status::Pending { summary, detail } | Status::Success { summary, detail } => {
-                body = body.push(tooltip(
-                    text(summary.clone()).size(T.fonts.log_size),
-                    text(detail.clone()).size(T.fonts.log_size),
-                    iced::widget::tooltip::Position::Top,
-                ));
-            }
-            Status::Error { summary, detail } => {
-                body = body.push(tooltip(
-                    text(summary.clone())
+        let (bg, summary, summary_color, detail, detail_color) = match &self.status {
+            Status::Idle => return None,
+            Status::Pending { summary, detail } => (
+                T.bg.panel,
+                summary.as_str(),
+                T.text.primary,
+                detail.as_str(),
+                T.text.secondary,
+            ),
+            Status::Success { summary, detail } => (
+                T.bg.ok,
+                summary.as_str(),
+                T.status.ok,
+                detail.as_str(),
+                T.text.primary,
+            ),
+            Status::Error { summary, detail } => (
+                T.bg.error,
+                summary.as_str(),
+                T.text.error,
+                detail.as_str(),
+                T.text.primary,
+            ),
+        };
+        let mut status_row = row![
+            text(summary)
+                .size(T.fonts.log_size)
+                .font(font_ui_semibold())
+                .color(color(summary_color)),
+            text(detail)
+                .size(T.fonts.log_size)
+                .color(color(detail_color)),
+            Space::new().width(Length::Fill),
+        ]
+        .spacing(U * 2.)
+        .align_y(Alignment::Center);
+        if self.just_saved && enabled && !busy {
+            let (cta_label, cta_msg) = match service {
+                Some(service) => (
+                    format!("Recreate {service}"),
+                    Message::Recreate(service.to_owned()),
+                ),
+                None => ("Compose Up".to_owned(), Message::Up),
+            };
+            status_row = status_row.push(
+                button(
+                    text(cta_label)
                         .size(T.fonts.log_size)
-                        .color(color(T.text.error)),
-                    text(detail.clone()).size(T.fonts.log_size),
-                    iced::widget::tooltip::Position::Top,
-                ));
-            }
+                        .font(font_ui_medium()),
+                )
+                .padding([U, U * 2.5])
+                .style(primary_button_style)
+                .on_press(cta_msg),
+            );
         }
-
-        container(body)
-            .padding([T.sizes.unit, T.sizes.unit * 2.0])
-            .width(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(color(T.bg.panel).into()),
-                ..Default::default()
-            })
-            .into()
+        if !busy {
+            status_row = status_row.push(
+                button(text("×").size(T.fonts.ui_size))
+                    .padding([U * 0.5, U * 1.5])
+                    .style(ghost_button_style(false))
+                    .on_press(Message::DismissStatus),
+            );
+        }
+        Some(
+            column![
+                container(status_row)
+                    .padding([U * 1.5, U * 3.])
+                    .width(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(color(bg).into()),
+                        ..Default::default()
+                    }),
+                h_divider(),
+            ]
+            .into(),
+        )
     }
 
     pub fn update(&mut self, msg: Message, enabled: bool) {
@@ -257,17 +415,20 @@ impl Controls {
             Message::Up if enabled && self.pending.is_none() => {
                 self.confirmation = Some(Intent::Up);
                 self.status = Status::Idle;
+                self.just_saved = false;
             }
             Message::Recreate(service)
                 if enabled && self.pending.is_none() && !service.is_empty() =>
             {
                 self.confirmation = Some(Intent::Recreate(service));
                 self.status = Status::Idle;
+                self.just_saved = false;
             }
             Message::Down if enabled && self.pending.is_none() => {
                 self.confirmation = Some(Intent::Down);
                 self.typed_project.clear();
                 self.status = Status::Idle;
+                self.just_saved = false;
             }
             Message::TypeProject(value) if matches!(self.confirmation, Some(Intent::Down)) => {
                 self.typed_project = value;
@@ -275,6 +436,12 @@ impl Controls {
             Message::Cancel => {
                 self.confirmation = None;
                 self.typed_project.clear();
+            }
+            Message::DismissStatus => {
+                if self.pending.is_none() {
+                    self.status = Status::Idle;
+                    self.just_saved = false;
+                }
             }
             Message::Confirm if enabled && self.pending.is_none() => {
                 let Some(intent) = self.confirmation.clone() else {
@@ -345,6 +512,7 @@ impl Controls {
         let result = store.command_result(id)?;
         let intent = self.pending_intent.take();
         self.pending = None;
+        self.just_saved = false;
         let focus = match (&result, &intent) {
             (Ok(()), Some(Intent::Up)) => Some(Focus::Project(self.project.name.clone())),
             (Ok(()), Some(Intent::Recreate(service))) => {
@@ -498,5 +666,7 @@ mod tests {
             &controls.status,
             Status::Error { detail, .. } if detail == "failed: compose failed"
         ));
+        controls.update(Message::DismissStatus, true);
+        assert_eq!(controls.status, Status::Idle);
     }
 }

@@ -4,7 +4,7 @@ use dockyard_editor::Decorations;
 use iced::advanced::text::{Alignment, LineHeight, Shaping};
 use iced::mouse;
 use iced::widget::canvas::{self, Event};
-use iced::{Font, Pixels, Point, Rectangle, alignment};
+use iced::{Font, Pixels, Point, Rectangle, Size, alignment};
 
 pub(super) struct Overlay<'a> {
     pub(super) source: &'a str,
@@ -52,10 +52,44 @@ impl canvas::Program<Message> for Overlay<'_> {
         cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let u = T.sizes.unit;
         let lines: Vec<&str> = self.source.split('\n').collect();
         let hovered = cursor
             .position_in(bounds)
             .and_then(|p| (p.x < GUTTER).then(|| self.line_at(p.y)).flatten());
+
+        // Map diagnostic start bytes to 0-based line indices for gutter warning diamonds.
+        let mut diag_lines = Vec::new();
+        for diagnostic in &self.decorations.diagnostics {
+            if diagnostic.range.start <= self.source.len()
+                && self.source.is_char_boundary(diagnostic.range.start)
+            {
+                let line = self.source[..diagnostic.range.start]
+                    .bytes()
+                    .filter(|b| *b == b'\n')
+                    .count();
+                if !diag_lines.contains(&line) {
+                    diag_lines.push(line);
+                }
+            }
+        }
+
+        // Subtle current-line highlight across the code area.
+        if self.current < lines.len() {
+            let y = PAD + self.current as f32 * ROW;
+            frame.fill_rectangle(
+                Point::new(GUTTER - u, y),
+                Size::new((bounds.width - (GUTTER - u)).max(0.0), ROW),
+                iced::Color::from_rgba(0.60, 0.67, 0.85, 0.065),
+            );
+        }
+
+        // 1px vertical gutter divider separating line numbers/icons from code.
+        frame.fill_rectangle(
+            Point::new(GUTTER - u * 1.5, 0.0),
+            Size::new(1.0, bounds.height),
+            color(T.border.divider),
+        );
 
         for (line, content) in lines.iter().enumerate() {
             let y = PAD + line as f32 * ROW;
@@ -67,8 +101,8 @@ impl canvas::Program<Message> for Overlay<'_> {
             });
             frame.fill_text(canvas::Text {
                 content: (line + 1).to_string(),
-                position: Point::new(GUTTER - CELL, baseline),
-                max_width: GUTTER - CELL * 2.0,
+                position: Point::new(u * 9.5, baseline),
+                max_width: u * 8.5,
                 color: number_color,
                 size: Pixels(T.fonts.code_size),
                 line_height: LineHeight::Absolute(Pixels(ROW)),
@@ -78,46 +112,104 @@ impl canvas::Program<Message> for Overlay<'_> {
                 shaping: Shaping::Advanced,
             });
 
-            if self.decorations.gutters.iter().any(|g| g.line == line) {
+            let has_gutter = self.decorations.gutters.iter().any(|g| g.line == line);
+            if has_gutter {
                 let active = hovered == Some(line);
-                let x = CELL * 1.8;
+                let x = u * 12.5;
+                if active {
+                    let pill = canvas::Path::rounded_rectangle(
+                        Point::new(x - u * 1.75, baseline - u * 1.75),
+                        Size::new(u * 3.5, u * 3.5),
+                        3.0.into(),
+                    );
+                    frame.fill(&pill, color(T.bg.hover));
+                }
                 let half = CELL * 0.5;
                 let tri = canvas::Path::new(|path| {
-                    path.move_to(Point::new(x - half, baseline - half));
-                    path.line_to(Point::new(x + half, baseline));
-                    path.line_to(Point::new(x - half, baseline + half));
+                    path.move_to(Point::new(x - half * 0.7, baseline - half));
+                    path.line_to(Point::new(x + half * 0.9, baseline));
+                    path.line_to(Point::new(x - half * 0.7, baseline + half));
                     path.close();
                 });
                 frame.fill(
                     &tri,
                     color(if active {
-                        T.text.primary
+                        T.text.on_accent
                     } else {
-                        T.text.secondary
+                        T.status.ok
                     }),
                 );
+            } else if diag_lines.contains(&line) {
+                let x = u * 12.5;
+                let r = CELL * 0.48;
+                let diamond = canvas::Path::new(|path| {
+                    path.move_to(Point::new(x, baseline - r));
+                    path.line_to(Point::new(x + r, baseline));
+                    path.line_to(Point::new(x, baseline + r));
+                    path.line_to(Point::new(x - r, baseline));
+                    path.close();
+                });
+                frame.fill(&diamond, color(T.status.warn));
             }
 
             if let Some(inlay) = self.decorations.inlays.iter().find(|d| d.line == line) {
                 let char_count = content.chars().count() as f32;
-                let x = GUTTER + char_count * CELL + CELL * 2.;
-                let dot_radius = CELL * 0.4;
-                let dot = canvas::Path::circle(Point::new(x + dot_radius, baseline), dot_radius);
-                let tint = color(match inlay.health {
+                let pill_x = GUTTER + char_count * CELL + CELL * 2.0;
+                let pill_h = ROW - 3.0;
+                let pill_y = y + 1.5;
+                let hint_size = 11.0;
+                let dot_r = 3.0;
+                let text_w = inlay.text.chars().count() as f32 * (hint_size * 0.56);
+                let pill_w = u * 1.5 + dot_r * 2.0 + u * 1.25 + text_w + u * 1.75;
+                let pill = canvas::Path::rounded_rectangle(
+                    Point::new(pill_x, pill_y),
+                    Size::new(pill_w, pill_h),
+                    4.0.into(),
+                );
+                frame.fill(&pill, color(T.bg.panel));
+                let border_color = match inlay.health {
+                    dockyard_core::HealthClass::Error => T.border.error_hint,
+                    _ => T.border.divider,
+                };
+                frame.stroke(
+                    &pill,
+                    canvas::Stroke::default()
+                        .with_width(1.0)
+                        .with_color(color(border_color)),
+                );
+                let dot_cx = pill_x + u * 1.5 + dot_r;
+                let dot = canvas::Path::circle(Point::new(dot_cx, baseline), dot_r);
+                let dot_color = color(match inlay.health {
                     dockyard_core::HealthClass::Ok => T.status.ok,
                     dockyard_core::HealthClass::Warn => T.status.warn,
-                    dockyard_core::HealthClass::Error => T.text.error,
+                    dockyard_core::HealthClass::Error => T.status.error,
                     dockyard_core::HealthClass::Neutral => T.text.muted,
                 });
-                frame.fill(&dot, tint);
+                if matches!(
+                    inlay.health,
+                    dockyard_core::HealthClass::Error | dockyard_core::HealthClass::Neutral
+                ) {
+                    frame.stroke(
+                        &dot,
+                        canvas::Stroke::default()
+                            .with_width(1.5)
+                            .with_color(dot_color),
+                    );
+                } else {
+                    frame.fill(&dot, dot_color);
+                }
+                let text_color = color(match inlay.health {
+                    dockyard_core::HealthClass::Warn => T.status.warn,
+                    _ => T.text.secondary,
+                });
                 frame.fill_text(canvas::Text {
                     content: inlay.text.clone(),
-                    position: Point::new(x + dot_radius * 2.0 + CELL * 0.5, baseline),
-                    max_width: (bounds.width - x).max(0.0),
-                    color: tint,
-                    size: Pixels(T.fonts.code_size),
+                    position: Point::new(dot_cx + dot_r + u * 1.25, baseline),
+                    max_width: (bounds.width - (dot_cx + dot_r + u * 1.25)).max(0.0),
+                    color: text_color,
+                    size: Pixels(hint_size),
                     line_height: LineHeight::Absolute(Pixels(ROW)),
-                    font: Font::with_name(T.fonts.code_family),
+                    font: Font::with_name(T.fonts.ui_family),
                     align_x: Alignment::Left,
                     align_y: alignment::Vertical::Center,
                     shaping: Shaping::Advanced,

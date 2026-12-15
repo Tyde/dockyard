@@ -50,6 +50,17 @@ The sections below this summary describe the target design. Use the Phase 2 chec
   replaces the bottom output. It lists container findings of Warning or worse, errors first, then
   issues in the open Compose file. A row selects its container or jumps to the editor diagnostic.
   Logs returns to the output.
+- Search Everywhere (Cmd/Ctrl+K or the toolbar magnifier) opens a centred palette over the
+  window. It lists problems first, then containers, services, projects, images, volumes and
+  networks, open editor tabs and the actions that currently apply (toggle panels, show all logs,
+  Show in Compose, Save, Compose Up/Down, Reload YAML). Whitespace-separated words must all
+  match. Arrow keys move, Enter opens, Esc or a click outside closes. Compose Up/Down still go
+  through their confirmation.
+- Cmd/Ctrl+1, 4, 6 and 7 toggle Services, Logs, Problems and the inspector. The Services
+  header adds All / Running / Issues status chips; the tree supports arrow-key navigation
+  (Left/Right collapse and expand, Enter opens). Logs add an All / Warn / Error level filter;
+  click a line to select it for Copy, double-click it (or Inspect) to open its container. Inspector fields can be
+  copied and timestamps show a relative age. Buttons and tooltips share one set of styles.
 - Project and branch menus, host switching inside the window, context menus, Files, image builds and Kubernetes controls remain design goals.
 
 ## Core rule

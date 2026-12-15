@@ -1,53 +1,72 @@
 //! Resource-aware details for the selected item in the services tree.
 
-use crate::{T, color, diagnostics::Diagnostics};
+use crate::{
+    T, color, diagnostics::Diagnostics, font_code, font_ui_medium, font_ui_semibold,
+    ghost_button_style, h_divider, link_button_style, tooltip_box,
+};
 use dockyard_core::{
+    Health,
     ids::{ResourceId, ResourceKind},
     store::Store,
 };
 use dockyard_diagnostics::{Finding, FindingKind, Severity};
 use iced::{
-    Alignment, Element, Length,
-    widget::{button, column, container, progress_bar, row, scrollable, text},
+    Alignment, Element, Length, Point, Size,
+    widget::{
+        Space, button, canvas, column, container, progress_bar, row, scrollable, text, tooltip,
+    },
 };
 use serde_json::Value;
 
-pub(crate) struct Links<N, F, D> {
+pub(crate) struct Links<N, F, D, C, M> {
     pub navigate: N,
     pub show_fix: F,
     pub show_definition: D,
+    pub copy: C,
+    pub toggle_labels: M,
 }
 
 /// Render details for a selection. The inspector owns the snapshot and strings it displays,
 /// so the returned element does not borrow from the store.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn view<'a, M: Clone + 'a>(
     store: &Store,
     diagnostics: &Diagnostics,
     selected: Option<&ResourceId>,
     wide: bool,
+    fill_width: bool,
+    labels_expanded: bool,
+    copied_label: Option<&str>,
     links: Links<
         impl Fn(ResourceId) -> M + 'a,
         impl Fn(&str) -> Option<M>,
         impl Fn(&ResourceId) -> Option<M>,
+        impl Fn(String, String) -> M + Copy + 'a,
+        M,
     >,
     actions: impl FnOnce(&dockyard_core::ResourceSnapshot) -> Option<Element<'a, M>>,
 ) -> Element<'a, M> {
+    let panel_width = if fill_width {
+        Length::Fill
+    } else {
+        Length::Fixed(312.0)
+    };
     let Some(snapshot) = selected.and_then(|id| store.get(id)) else {
-        return container(
-            column![
-                text("INSPECTOR").size(T.fonts.log_size),
-                text("Select a resource to inspect").size(T.fonts.ui_size)
-            ]
-            .spacing(unit(3.0)),
+        let header = panel_header("none", copied_label);
+        let empty = container(
+            text("Select a resource to inspect")
+                .size(T.fonts.log_size)
+                .color(color(T.text.muted)),
         )
-        .padding(unit(4.0))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(color(T.bg.panel).into()),
-            ..Default::default()
-        })
-        .into();
+        .center(Length::Fill);
+        return container(column![header, h_divider(), empty].height(Length::Fill))
+            .width(panel_width)
+            .height(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(color(T.bg.panel).into()),
+                ..Default::default()
+            })
+            .into();
     };
 
     let controls = (snapshot.id.kind == ResourceKind::Container)
@@ -55,63 +74,106 @@ pub(crate) fn view<'a, M: Clone + 'a>(
         .flatten();
     let detail = snapshot.detail;
     let stats = store.latest_stats(&snapshot.id);
-    let kind = kind_label(snapshot.id.kind);
-    let state = health_label(&snapshot.health);
+    let kind = kind_label(snapshot.id.kind).to_lowercase();
+    let now = jiff::Timestamp::now();
+    let base_state = health_label(&snapshot.health);
+    let state = if snapshot.id.kind == ResourceKind::Container {
+        match snapshot.health {
+            Health::Running | Health::Healthy | Health::Starting => detail["started_at"]
+                .as_str()
+                .and_then(|ts| relative_age(ts, now))
+                .map(|age| format!("{base_state} · up {age}"))
+                .unwrap_or(base_state),
+            Health::Exited { .. } => detail["finished_at"]
+                .as_str()
+                .and_then(|ts| relative_age(ts, now))
+                .map(|age| format!("{base_state} · {age} ago"))
+                .unwrap_or(base_state),
+            _ => base_state,
+        }
+    } else {
+        base_state
+    };
     let status_color = health_color(&snapshot.health);
-    let mut body = column![
-        text(format!("Inspector   /   {kind}"))
+    let (tile_bg, tile_fg) = tile_colors(&snapshot.health, snapshot.id.kind);
+    let icon = canvas(ResourceIcon {
+        kind: snapshot.id.kind,
+        tint: tile_fg,
+    })
+    .width(18.0)
+    .height(18.0);
+    let tile = container(icon)
+        .center(34.0)
+        .style(move |_| container::Style {
+            background: Some(color(tile_bg).into()),
+            border: iced::border::rounded(unit(2.0)),
+            ..Default::default()
+        });
+    let status_text_color = match snapshot.health {
+        Health::Running | Health::Healthy => T.status.ok,
+        Health::Starting | Health::Restarting | Health::Degraded { .. } => T.status.warn,
+        Health::Exited {
+            code: 0,
+            oom: false,
+        } => T.text.secondary,
+        Health::Exited { .. } | Health::CrashLoop { .. } => T.text.error,
+        _ => T.text.secondary,
+    };
+    let mut sub_row = row![
+        text("●").size(T.fonts.log_size).color(color(status_color)),
+        text(state)
             .size(T.fonts.log_size)
-            .color(color(T.text.muted)),
-        text(snapshot.name.clone())
-            .size(T.fonts.ui_size + unit(1.5))
-            .color(color(T.text.primary))
-            .wrapping(text::Wrapping::WordOrGlyph)
-            .width(Length::Fill),
-        {
-            let mut status_row = row![
-                text("●").size(T.fonts.ui_size).color(color(status_color)),
-                text(state)
-                    .size(T.fonts.ui_size)
-                    .color(color(T.text.secondary)),
-            ]
-            .spacing(unit(2.0))
-            .align_y(Alignment::Center);
-            if let Some(msg) = (links.show_definition)(&snapshot.id) {
-                status_row = status_row
-                    .push(iced::widget::Space::new().width(Length::Fill))
-                    .push(
-                        button(
-                            text("Show in Compose")
-                                .size(T.fonts.log_size)
-                                .color(color(T.text.link_on_panel)),
-                        )
-                        .padding(0)
-                        .style(button::text)
-                        .on_press(msg),
-                    );
-            }
-            status_row
-        },
-        separator(),
+            .color(color(status_text_color)),
     ]
-    .spacing(unit(3.0));
-    for card in finding_cards(
+    .spacing(unit(1.5))
+    .align_y(Alignment::Center);
+    if let Some(msg) = (links.show_definition)(&snapshot.id) {
+        sub_row = sub_row.push(Space::new().width(Length::Fill)).push(
+            button(
+                text("Show in Compose ↗")
+                    .size(T.fonts.log_size)
+                    .color(color(T.text.link_on_panel)),
+            )
+            .padding([unit(0.5), unit(1.0)])
+            .style(link_button_style(T.text.link_on_panel))
+            .on_press(msg),
+        );
+    }
+    let resource_header = row![
+        tile,
+        column![
+            text(snapshot.name.clone())
+                .size(T.fonts.ui_size + 1.0)
+                .font(font_ui_semibold())
+                .color(color(T.text.primary))
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .width(Length::Fill),
+            sub_row,
+        ]
+        .spacing(unit(0.5))
+        .width(Length::Fill),
+    ]
+    .spacing(unit(2.5))
+    .align_y(Alignment::Center);
+
+    let (own_cards, elsewhere_cards) = finding_cards(
         store,
         diagnostics,
         &snapshot.id,
         &links.navigate,
         &links.show_fix,
-    ) {
+    );
+
+    let mut body = column![resource_header].spacing(unit(3.0));
+    for card in own_cards {
         body = body.push(card);
     }
 
     match snapshot.id.kind {
         ResourceKind::Container => {
-            if let Some(controls) = controls {
-                body = body.push(controls);
-            }
-            body = body.push(field("Image", string(&detail, "image")));
-            body = body.push(field("Ports", ports(&detail)));
+            body = body.push(separator());
+            body = body.push(field_mono("Image", string(&detail, "image"), &links.copy));
+            body = body.push(field_mono("Ports", ports(&detail), &links.copy));
             body = body.push(separator());
             body = body.push(section("RESOURCE USAGE"));
             if let Some(s) = stats {
@@ -124,8 +186,24 @@ pub(crate) fn view<'a, M: Clone + 'a>(
                     .unwrap_or(0.0);
                 let cpu = s.cpu_percent;
                 let memory = s.mem_bytes;
-                let cpu = metric("CPU", format!("{cpu:.1}%"), cpu / 100.0, T.status.ok);
-                let memory = metric(
+                let cpu_metric = metric(
+                    "CPU",
+                    format!("{cpu:.1}%"),
+                    cpu / 100.0,
+                    if cpu > 90.0 {
+                        T.status.warn
+                    } else {
+                        T.text.link
+                    },
+                );
+                let mem_color = if pct > 0.95 {
+                    T.status.error
+                } else if pct > 0.85 {
+                    T.status.warn
+                } else {
+                    T.text.link
+                };
+                let mem_metric = metric(
                     "Memory",
                     format!(
                         "{} / {}",
@@ -133,37 +211,53 @@ pub(crate) fn view<'a, M: Clone + 'a>(
                         limit.map(bytes).unwrap_or_else(|| "—".into())
                     ),
                     pct,
-                    if pct > 0.85 {
-                        T.status.warn
-                    } else {
-                        T.status.ok
-                    },
+                    mem_color,
                 );
                 let metrics: Element<'a, M> = if wide {
-                    row![cpu, memory].spacing(unit(4.0)).into()
+                    row![cpu_metric, mem_metric].spacing(unit(4.0)).into()
                 } else {
-                    column![cpu, memory].spacing(unit(2.0)).into()
+                    column![cpu_metric, mem_metric].spacing(unit(2.0)).into()
                 };
                 body = body.push(metrics);
-                body = body.push(field(
-                    "Network I/O",
-                    format!("↓ {}   ↑ {}", bytes(s.net_rx_bytes), bytes(s.net_tx_bytes)),
-                ));
+                body = body.push(
+                    row![
+                        text("Net I/O")
+                            .size(T.fonts.log_size)
+                            .color(color(T.text.muted)),
+                        Space::new().width(Length::Fill),
+                        text(format!(
+                            "↓ {}   ↑ {}",
+                            bytes(s.net_rx_bytes),
+                            bytes(s.net_tx_bytes)
+                        ))
+                        .size(T.fonts.log_size)
+                        .color(color(T.text.primary)),
+                    ]
+                    .align_y(Alignment::Center),
+                );
             } else {
                 body = body.push(field("CPU", "No samples yet"));
                 body = body.push(field("Memory", "No samples yet"));
             }
+            if let Some(controls) = controls {
+                body = body.push(separator()).push(controls);
+            }
             body = body.push(separator()).push(section("CONTAINER DETAILS"));
-            let settings = column![
+            let mut settings = column![
                 field("Network", string(&detail, "network")),
                 field("Restart policy", string(&detail, "restart")),
             ]
-            .spacing(unit(2.));
+            .spacing(unit(1.75));
+            if let Some(restarts) = number(&detail, "restart_count").filter(|n| *n > 0) {
+                settings = settings.push(field("Restarts", restarts.to_string()));
+            }
+            let digest_full = string(&detail, "image_digest");
+            let digest_row = abbreviated_field("Digest", &digest_full, &links.copy);
             let identifiers = column![
-                field("Container ID", snapshot.id.key.clone()),
-                field("Digest", string(&detail, "image_digest")),
+                field_mono("Container ID", snapshot.id.key.clone(), &links.copy),
+                digest_row,
             ]
-            .spacing(unit(2.));
+            .spacing(unit(1.75));
             body = if wide {
                 body.push(row![settings, identifiers].spacing(unit(4.)))
             } else {
@@ -171,6 +265,7 @@ pub(crate) fn view<'a, M: Clone + 'a>(
             };
         }
         ResourceKind::ComposeProject => {
+            body = body.push(separator());
             let children = store.children(&snapshot.id);
             let services = children
                 .iter()
@@ -194,7 +289,7 @@ pub(crate) fn view<'a, M: Clone + 'a>(
             if !snapshot.labels.is_empty() {
                 body = body.push(field("Labels", snapshot.labels.len().to_string()));
             }
-            body = body.push(section("SERVICES"));
+            body = body.push(separator()).push(section("SERVICES"));
             for id in children
                 .iter()
                 .filter(|id| id.kind == ResourceKind::ComposeService)
@@ -210,9 +305,9 @@ pub(crate) fn view<'a, M: Clone + 'a>(
             }
         }
         ResourceKind::ComposeService => {
-            body = body.push(section("SERVICE"));
+            body = body.push(separator()).push(section("SERVICE"));
             body = body.push(field("Project", string(&detail, "project")));
-            body = body.push(field("Image", string(&detail, "image")));
+            body = body.push(field_mono("Image", string(&detail, "image"), &links.copy));
             let children = store.children(&snapshot.id);
             body = body.push(field("Containers", children.len().to_string()));
             for id in children {
@@ -227,9 +322,9 @@ pub(crate) fn view<'a, M: Clone + 'a>(
             }
         }
         ResourceKind::Image => {
-            body = body.push(section("IMAGE"));
-            body = body.push(field("Tag", string(&detail, "tag")));
-            body = body.push(field("Image ID", snapshot.id.key.clone()));
+            body = body.push(separator()).push(section("IMAGE"));
+            body = body.push(field_mono("Tag", string(&detail, "tag"), &links.copy));
+            body = body.push(field_mono("Image ID", snapshot.id.key.clone(), &links.copy));
             body = body.push(field(
                 "Size",
                 number(&detail, "size_bytes")
@@ -239,17 +334,25 @@ pub(crate) fn view<'a, M: Clone + 'a>(
             body = body.push(field("Created", string(&detail, "created")));
         }
         ResourceKind::Volume => {
-            body = body.push(section("VOLUME"));
+            body = body.push(separator()).push(section("VOLUME"));
             body = body.push(field("Driver", string(&detail, "driver")));
-            body = body.push(field("Mount point", string(&detail, "mountpoint")));
+            body = body.push(field_mono(
+                "Mount point",
+                string(&detail, "mountpoint"),
+                &links.copy,
+            ));
             body = body.push(field("Scope", string(&detail, "scope")));
             body = body.push(field("Attached to", string(&detail, "container")));
         }
         ResourceKind::Network => {
-            body = body.push(section("NETWORK"));
+            body = body.push(separator()).push(section("NETWORK"));
             body = body.push(field("Driver", string(&detail, "driver")));
-            body = body.push(field("Subnet", string(&detail, "subnet")));
-            body = body.push(field("Gateway", string(&detail, "gateway")));
+            body = body.push(field_mono("Subnet", string(&detail, "subnet"), &links.copy));
+            body = body.push(field_mono(
+                "Gateway",
+                string(&detail, "gateway"),
+                &links.copy,
+            ));
             body = body.push(field("Scope", string(&detail, "scope")));
             body = body.push(field(
                 "Connected containers",
@@ -259,49 +362,213 @@ pub(crate) fn view<'a, M: Clone + 'a>(
             ));
         }
         _ => {
-            body = body.push(section("RESOURCE DETAILS"));
+            body = body.push(separator()).push(section("RESOURCE DETAILS"));
             for (key, value) in detail.as_object().into_iter().flatten() {
                 body = body.push(field(key.replace('_', " "), display(value)));
             }
             if detail.as_object().is_none_or(|o| o.is_empty()) {
                 body = body.push(field("Backend", snapshot.id.backend.0.clone()));
-                body = body.push(field("Resource ID", snapshot.id.key.clone()));
+                body = body.push(field_mono(
+                    "Resource ID",
+                    snapshot.id.key.clone(),
+                    &links.copy,
+                ));
             }
         }
     }
-    if !snapshot.labels.is_empty() {
-        body = body.push(section("LABELS"));
+    for card in elsewhere_cards {
+        body = body.push(card);
     }
-    for (key, value) in &snapshot.labels {
-        body = body.push(
-            column![
-                text(key.clone())
-                    .size(T.fonts.log_size)
-                    .color(color(T.text.muted))
-                    .wrapping(text::Wrapping::WordOrGlyph),
-                text(value.clone())
-                    .size(T.fonts.ui_size)
-                    .color(color(T.text.secondary))
-                    .wrapping(text::Wrapping::WordOrGlyph),
-            ]
-            .spacing(unit(1.)),
-        );
+    if !snapshot.labels.is_empty() {
+        body = body.push(separator());
+        let label_count = snapshot.labels.len();
+        if label_count <= 3 {
+            body = body.push(section(format!("LABELS ({label_count})")));
+        } else {
+            let arrow = if labels_expanded { "▾" } else { "▸" };
+            body = body.push(
+                button(
+                    text(format!("{arrow} LABELS ({label_count})"))
+                        .size(T.fonts.log_size)
+                        .color(color(T.text.muted)),
+                )
+                .padding([unit(0.5), unit(1.0)])
+                .style(ghost_button_style(false))
+                .on_press(links.toggle_labels),
+            );
+        }
+        if label_count <= 3 || labels_expanded {
+            for (key, value) in &snapshot.labels {
+                body = body.push(
+                    column![
+                        text(key.clone())
+                            .size(T.fonts.log_size)
+                            .color(color(T.text.muted))
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                        text(value.clone())
+                            .size(T.fonts.log_size)
+                            .font(font_code())
+                            .color(color(T.text.secondary))
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    ]
+                    .spacing(unit(0.75)),
+                );
+            }
+        }
     }
     // Key the scroll state by store insertion so a newly selected resource starts at the top.
     let key = store.first_seen_version(&snapshot.id);
-    let scroll = scrollable(body)
+    let scroll = scrollable(container(body).padding([unit(3.0), unit(3.5)]))
         .spacing(unit(2.))
         .width(Length::Fill)
         .height(Length::Fill);
-    container(iced::widget::keyed_column([(key, scroll.into())]).height(Length::Fill))
-        .padding(unit(4.0))
+    container(
+        column![
+            panel_header(&kind, copied_label),
+            h_divider(),
+            iced::widget::keyed_column([(key, scroll.into())]).height(Length::Fill),
+        ]
+        .height(Length::Fill),
+    )
+    .width(panel_width)
+    .height(Length::Fill)
+    .style(|_| container::Style {
+        background: Some(color(T.bg.panel).into()),
+        ..Default::default()
+    })
+    .into()
+}
+
+fn panel_header<'a, M: 'a>(kind: &str, copied_label: Option<&str>) -> Element<'a, M> {
+    let mut row_items = row![
+        text("Inspector")
+            .font(font_ui_semibold())
+            .size(T.fonts.ui_size)
+            .color(color(T.text.primary)),
+        Space::new().width(Length::Fill),
+    ]
+    .spacing(unit(2.0))
+    .align_y(Alignment::Center);
+    if let Some(copied) = copied_label {
+        row_items = row_items.push(
+            container(
+                text(format!("Copied {copied}"))
+                    .size(11.0)
+                    .font(font_ui_medium())
+                    .color(color(T.status.ok)),
+            )
+            .padding([unit(0.5), unit(1.5)])
+            .style(|_| container::Style {
+                background: Some(color(T.bg.ok).into()),
+                border: iced::border::rounded(unit(1.0)),
+                ..Default::default()
+            }),
+        );
+    }
+    row_items = row_items.push(
+        text(kind.to_owned())
+            .size(T.fonts.log_size)
+            .color(color(T.text.secondary)),
+    );
+    container(row_items)
+        .padding([0.0, unit(3.0)])
+        .height(T.sizes.panel_header)
+        .center_y(T.sizes.panel_header)
         .width(Length::Fill)
-        .height(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(color(T.bg.panel).into()),
-            ..Default::default()
-        })
+        .style(|_| container::Style::default().background(color(T.bg.panel)))
         .into()
+}
+
+fn tile_colors(health: &Health, kind: ResourceKind) -> (crate::theme::Rgba, crate::theme::Rgba) {
+    if kind != ResourceKind::Container {
+        return (T.bg.hover, T.text.secondary);
+    }
+    match health {
+        Health::Running | Health::Healthy => (T.bg.ok, T.status.ok),
+        Health::Starting | Health::Restarting | Health::Degraded { .. } => {
+            (T.bg.warn, T.status.warn)
+        }
+        Health::Exited {
+            code: 0,
+            oom: false,
+        } => (T.bg.hover, T.text.secondary),
+        Health::Exited { .. } | Health::CrashLoop { .. } => (T.bg.error, T.status.error),
+        _ => (T.bg.hover, T.text.secondary),
+    }
+}
+
+struct ResourceIcon {
+    kind: ResourceKind,
+    tint: crate::theme::Rgba,
+}
+
+impl<M> canvas::Program<M> for ResourceIcon {
+    type State = ();
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &iced::Renderer,
+        _: &iced::Theme,
+        bounds: iced::Rectangle,
+        _: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let p = |x: f32, y: f32| Point::new(x * bounds.width / 16., y * bounds.height / 16.);
+        let path = canvas::Path::new(|b| {
+            let line = |b: &mut canvas::path::Builder, x, y, u, v| {
+                b.move_to(p(x, y));
+                b.line_to(p(u, v));
+            };
+            match self.kind {
+                ResourceKind::ComposeProject | ResourceKind::ComposeService => {
+                    b.rectangle(
+                        p(2., 2.5),
+                        Size::new(bounds.width * 12. / 16., bounds.height * 11. / 16.),
+                    );
+                    line(b, 2., 6.5, 14., 6.5);
+                    line(b, 6., 6.5, 6., 13.5);
+                }
+                ResourceKind::Volume => {
+                    for y in [3.5, 8., 12.5] {
+                        b.move_to(p(2.5, y));
+                        b.bezier_curve_to(p(2.5, y + 2.5), p(13.5, y + 2.5), p(13.5, y));
+                    }
+                    b.move_to(p(2.5, 3.5));
+                    b.bezier_curve_to(p(2.5, 1.), p(13.5, 1.), p(13.5, 3.5));
+                    line(b, 2.5, 3.5, 2.5, 12.5);
+                    line(b, 13.5, 3.5, 13.5, 12.5);
+                }
+                ResourceKind::Network => {
+                    for (x, y) in [(8., 3.), (3., 13.), (13., 13.)] {
+                        b.move_to(p(x + 1.5, y));
+                        b.circle(p(x, y), bounds.width * 1.5 / 16.);
+                    }
+                    line(b, 8., 5., 8., 8.);
+                    line(b, 4., 11., 8., 8.);
+                    b.line_to(p(12., 11.));
+                }
+                _ => {
+                    b.move_to(p(8., 1.5));
+                    for (x, y) in [(14., 4.5), (14., 11.5), (8., 14.5), (2., 11.5), (2., 4.5)] {
+                        b.line_to(p(x, y));
+                    }
+                    b.close();
+                    line(b, 2., 4.5, 8., 7.5);
+                    b.line_to(p(14., 4.5));
+                    line(b, 8., 7.5, 8., 14.5);
+                }
+            }
+        });
+        frame.stroke(
+            &path,
+            canvas::Stroke::default()
+                .with_width(1.3)
+                .with_line_cap(canvas::LineCap::Round)
+                .with_line_join(canvas::LineJoin::Round)
+                .with_color(color(self.tint)),
+        );
+        vec![frame.into_geometry()]
+    }
 }
 
 fn descendants(store: &Store, id: &ResourceId, out: &mut Vec<ResourceId>) {
@@ -321,7 +588,7 @@ fn finding_cards<'a, M: Clone + 'a>(
     id: &ResourceId,
     navigate: &impl Fn(ResourceId) -> M,
     show_fix: &impl Fn(&str) -> Option<M>,
-) -> Vec<Element<'a, M>> {
+) -> (Vec<Element<'a, M>>, Vec<Element<'a, M>>) {
     if id.kind == ResourceKind::Container {
         let own: Vec<_> = diagnostics
             .for_resource(id)
@@ -338,7 +605,7 @@ fn finding_cards<'a, M: Clone + 'a>(
             })
             .collect();
         if !own.is_empty() {
-            return own;
+            return (own, Vec::new());
         }
     }
     let mut candidates = Vec::new();
@@ -349,14 +616,15 @@ fn finding_cards<'a, M: Clone + 'a>(
         .worst_of(store, candidates.iter())
         .or_else(|| diagnostics.worst_elsewhere(store, Some(id)));
     let Some((other, finding)) = found else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let name = store.get(&other).map(|s| s.name).unwrap_or_default();
-    vec![card(
+    let elsewhere = vec![card(
         finding,
         Some(&name),
         Some((format!("Show {name}"), navigate(other))),
-    )]
+    )];
+    (Vec::new(), elsewhere)
 }
 
 /// Compose service name of a container, from its label or parent service.
@@ -386,16 +654,12 @@ fn card<'a, M: Clone + 'a>(
     };
     let wrapped = |s: String, tint| {
         text(s)
-            .size(T.fonts.ui_size)
+            .size(T.fonts.log_size)
             .color(color(tint))
             .wrapping(text::Wrapping::WordOrGlyph)
             .width(Length::Fill)
     };
-    let mut lines = column![wrapped(title_text, title).font(iced::Font {
-        weight: iced::font::Weight::Semibold,
-        ..iced::Font::with_name(T.fonts.ui_family)
-    })]
-    .spacing(unit(1.0));
+    let mut lines = column![wrapped(title_text, title).font(font_ui_semibold())].spacing(unit(1.0));
     for line in &finding.evidence {
         lines = lines.push(wrapped(line.clone(), detail));
     }
@@ -403,25 +667,32 @@ fn card<'a, M: Clone + 'a>(
         lines = lines.push(wrapped(suggestion.clone(), detail));
     }
     if let Some((label, message)) = link {
+        let link_tint = if error {
+            T.text.link_on_panel
+        } else {
+            T.text.warn_card_title
+        };
         lines = lines.push(
-            button(text(label).size(T.fonts.ui_size))
-                .padding([unit(1.0), 0.0])
-                .style(|_, _| button::Style {
-                    text_color: color(T.text.link_on_panel),
-                    background: None,
-                    border: iced::Border::default().rounded(unit(0.5)),
-                    snap: false,
-                    shadow: Default::default(),
-                })
+            button(text(label).size(T.fonts.log_size).color(color(link_tint)))
+                .padding([unit(0.75), unit(1.0)])
+                .style(link_button_style(link_tint))
                 .on_press(message),
         );
     }
     container(lines)
-        .padding(unit(3.0))
+        .padding(unit(2.5))
         .width(Length::Fill)
         .style(move |_| container::Style {
             background: Some(color(background).into()),
-            border: iced::Border::default().rounded(unit(1.0)),
+            border: iced::Border {
+                color: color(if error {
+                    T.border.error_hint
+                } else {
+                    T.bg.warn
+                }),
+                width: if error { 1.0 } else { 0.0 },
+                radius: unit(1.5).into(),
+            },
             ..Default::default()
         })
         .into()
@@ -449,18 +720,95 @@ fn section<'a, M: 'a>(s: impl Into<String>) -> Element<'a, M> {
 fn field<'a, M: 'a>(label: impl Into<String>, value: impl Into<String>) -> Element<'a, M> {
     row![
         text(label.into())
-            .size(T.fonts.ui_size)
+            .size(T.fonts.log_size)
             .color(color(T.text.muted))
             .wrapping(text::Wrapping::WordOrGlyph)
             .width(Length::FillPortion(2)),
         text(value.into())
-            .size(T.fonts.ui_size)
-            .color(color(T.text.secondary))
+            .size(T.fonts.log_size)
+            .color(color(T.text.primary))
             .wrapping(text::Wrapping::WordOrGlyph)
-            .width(Length::FillPortion(3))
+            .width(Length::FillPortion(3)),
     ]
     .spacing(unit(2.0))
     .into()
+}
+fn field_mono<'a, M: Clone + 'a>(
+    label: &'static str,
+    value: String,
+    copy: &impl Fn(String, String) -> M,
+) -> Element<'a, M> {
+    copyable_field(label, value.clone(), value, copy, "Click to copy".into())
+}
+fn copyable_field<'a, M: Clone + 'a>(
+    label: &'static str,
+    display_value: String,
+    full_value: String,
+    copy: &impl Fn(String, String) -> M,
+    tip: String,
+) -> Element<'a, M> {
+    let val_el: Element<'a, M> = if full_value == "—" || full_value.is_empty() {
+        text(display_value)
+            .size(T.fonts.log_size)
+            .font(font_code())
+            .color(color(T.text.primary))
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .width(Length::FillPortion(3))
+            .into()
+    } else {
+        container(tooltip(
+            button(
+                text(display_value)
+                    .size(T.fonts.log_size)
+                    .font(font_code())
+                    .color(color(T.text.primary))
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            )
+            .padding([unit(0.25), unit(1.0)])
+            .style(ghost_button_style(false))
+            .on_press(copy(label.to_owned(), full_value)),
+            tooltip_box(tip),
+            tooltip::Position::Top,
+        ))
+        .width(Length::FillPortion(3))
+        .into()
+    };
+    row![
+        text(label)
+            .size(T.fonts.log_size)
+            .color(color(T.text.muted))
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .width(Length::FillPortion(2)),
+        val_el,
+    ]
+    .spacing(unit(2.0))
+    .into()
+}
+fn abbreviated_field<'a, M: Clone + 'a>(
+    label: &'static str,
+    full: &str,
+    copy: &impl Fn(String, String) -> M,
+) -> Element<'a, M> {
+    if full.chars().count() <= 24 {
+        return field_mono(label, full.to_owned(), copy);
+    }
+    let head: String = full.chars().take(12).collect();
+    let tail: String = full
+        .chars()
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let short = format!("{head}…{tail}");
+    copyable_field(
+        label,
+        short,
+        full.to_owned(),
+        copy,
+        format!("Click to copy · {full}"),
+    )
 }
 fn navigate_row<'a, M: Clone + 'a>(
     id: ResourceId,
@@ -474,18 +822,18 @@ fn navigate_row<'a, M: Clone + 'a>(
             text("●").size(T.fonts.log_size).color(color(tint)),
             text(name)
                 .size(T.fonts.ui_size)
-                .color(color(T.text.secondary))
+                .color(color(T.text.primary))
                 .wrapping(text::Wrapping::WordOrGlyph)
                 .width(Length::Fill),
             text(health_label(health))
                 .size(T.fonts.log_size)
-                .color(color(T.text.secondary))
+                .color(color(tint))
                 .wrapping(text::Wrapping::WordOrGlyph),
         ]
         .spacing(unit(1.5))
         .align_y(Alignment::Center),
     )
-    .padding([unit(1.0), 0.0])
+    .padding([unit(1.5), unit(2.0)])
     .width(Length::Fill)
     .style(|_, status| iced::widget::button::Style {
         background: Some(
@@ -496,8 +844,8 @@ fn navigate_row<'a, M: Clone + 'a>(
             })
             .into(),
         ),
-        text_color: color(T.text.secondary),
-        border: iced::Border::default().rounded(unit(0.5)),
+        text_color: color(T.text.primary),
+        border: iced::Border::default().rounded(unit(1.0)),
         ..button::Style::default()
     })
     .on_press(navigate(id))
@@ -512,23 +860,24 @@ fn metric<'a, M: 'a>(
     column![
         row![
             text(label)
-                .size(T.fonts.ui_size)
-                .color(color(T.text.secondary)),
+                .size(T.fonts.log_size)
+                .color(color(T.text.muted)),
+            Space::new().width(Length::Fill),
             text(value)
-                .size(T.fonts.ui_size)
-                .color(color(T.text.primary))
+                .size(T.fonts.log_size)
+                .color(color(T.text.primary)),
         ]
-        .spacing(unit(2.0)),
+        .align_y(Alignment::Center),
         progress_bar(0.0..=1.0, ratio.clamp(0.0, 1.0))
             .length(Length::Fill)
-            .girth(unit(1.5))
+            .girth(unit(1.0))
             .style(move |_| progress_bar::Style {
-                background: color(T.bg.hover).into(),
+                background: color(T.border.divider).into(),
                 bar: color(tint).into(),
                 border: iced::Border::default().rounded(unit(0.5))
             })
     ]
-    .spacing(unit(1.0))
+    .spacing(unit(1.25))
     .into()
 }
 fn string(v: &Value, k: &str) -> String {
@@ -616,5 +965,50 @@ fn health_color(h: &dockyard_core::health::Health) -> crate::theme::Rgba {
         Starting | Restarting | Degraded { .. } => T.status.warn,
         Exited { .. } | CrashLoop { .. } => T.status.error,
         _ => T.text.muted,
+    }
+}
+
+fn relative_age(ts: &str, now: jiff::Timestamp) -> Option<String> {
+    let at: jiff::Timestamp = ts.parse().ok()?;
+    let secs = now.as_second() - at.as_second();
+    if secs < 0 {
+        return None;
+    }
+    if secs < 60 {
+        Some(format!("{secs}s"))
+    } else if secs < 3600 {
+        Some(format!("{}m {}s", secs / 60, secs % 60))
+    } else if secs < 86_400 {
+        Some(format!("{}h {}m", secs / 3600, (secs % 3600) / 60))
+    } else {
+        Some(format!("{}d {}h", secs / 86_400, (secs % 86_400) / 3600))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_age_formats_seconds_minutes_hours_days_and_rejects_future_or_invalid() {
+        let now: jiff::Timestamp = "2026-12-15T12:00:00Z".parse().unwrap();
+        assert_eq!(
+            relative_age("2026-12-15T11:59:48Z", now).as_deref(),
+            Some("12s")
+        );
+        assert_eq!(
+            relative_age("2026-12-15T11:55:42Z", now).as_deref(),
+            Some("4m 18s")
+        );
+        assert_eq!(
+            relative_age("2026-12-15T09:46:00Z", now).as_deref(),
+            Some("2h 14m")
+        );
+        assert_eq!(
+            relative_age("2026-12-12T08:00:00Z", now).as_deref(),
+            Some("3d 4h")
+        );
+        assert_eq!(relative_age("2026-12-15T12:05:00Z", now), None);
+        assert_eq!(relative_age("not-a-timestamp", now), None);
     }
 }

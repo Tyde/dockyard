@@ -132,6 +132,8 @@ pub struct Backgrounds {
     pub brand: Rgba,
     /// Primary button background (white text passes on it; `border.accent` does not).
     pub accent_button: Rgba,
+    /// Primary button hover/pressed background.
+    pub accent_button_hover: Rgba,
 }
 
 /// Text and foreground colours.
@@ -157,6 +159,8 @@ pub struct TextColors {
     pub link_on_panel: Rgba,
     /// Error text (the `status.error` colour is for icons/dots).
     pub error: Rgba,
+    /// Error text on selected rows (`bg.selection`).
+    pub error_on_selection: Rgba,
     /// Warning card title. Also used for warn text on `bg.selection`.
     pub warn_card_title: Rgba,
     /// Warning card body text.
@@ -266,6 +270,7 @@ impl Theme {
                 selection: Rgba::rgb(0x2E436E),
                 brand: Rgba::rgb(0x1F6FEB),
                 accent_button: Rgba::rgb(0x2F6BE8),
+                accent_button_hover: Rgba::rgb(0x255ED9),
             },
             text: TextColors {
                 primary: Rgba::rgb(0xDFE1E5),
@@ -277,6 +282,7 @@ impl Theme {
                 link: Rgba::rgb(0x548AF7),
                 link_on_panel: Rgba::rgb(0x7AA4F9),
                 error: Rgba::rgb(0xF28B95),
+                error_on_selection: Rgba::rgb(0xF8A5AE),
                 warn_card_title: Rgba::rgb(0xF2C46B),
                 warn_card_text: Rgba::rgb(0xE6D3B3),
             },
@@ -408,6 +414,18 @@ impl Theme {
             ("link.on_panel on warn bg", t.link_on_panel, bg.warn),
             ("link.on_panel on error bg", t.link_on_panel, bg.error),
             ("on_accent on accent.button", t.on_accent, bg.accent_button),
+            (
+                "on_accent on accent.button.hover",
+                t.on_accent,
+                bg.accent_button_hover,
+            ),
+            ("on_accent on active", t.on_accent, bg.active),
+            ("on_accent on editor", t.on_accent, bg.editor),
+            (
+                "error.on_selection on selection",
+                t.error_on_selection,
+                bg.selection,
+            ),
             ("on_accent on brand", t.on_accent, bg.brand),
         ];
         const ON_EDITOR: [&str; 6] = [

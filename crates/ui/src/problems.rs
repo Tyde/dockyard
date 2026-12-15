@@ -1,9 +1,9 @@
 //! The Problems panel: runtime container findings first, then issues in the open Compose file.
 
-use crate::{T, color, diagnostics::Diagnostics, logs, shell::tool_style};
+use crate::{T, color, diagnostics::Diagnostics, font_code, font_ui_medium};
 use dockyard_core::{BackendId, ResourceId, ResourceKind, Store};
 use dockyard_diagnostics::Severity;
-use iced::widget::{Space, button, column, container, row, scrollable, text};
+use iced::widget::{button, column, container, row, scrollable, text};
 use iced::{Center, Element, Fill};
 
 const U: f32 = T.sizes.unit;
@@ -28,7 +28,6 @@ pub(crate) struct Row {
 #[derive(Clone, Debug)]
 pub(crate) enum Message {
     Open(Target),
-    Logs,
 }
 
 /// Rows for every container finding of at least Warning severity, then the file issues.
@@ -115,120 +114,104 @@ pub(crate) fn count(rows: &[Row]) -> Count {
     }
 }
 
-fn label<'a, M: 'a>(count: Count) -> Element<'a, M> {
+pub(crate) fn label<'a, M: 'a>(count: Count) -> Element<'a, M> {
     row![
         text("Problems").size(T.fonts.ui_size),
-        (count.total > 0).then(
-            || text(count.total.to_string())
-                .size(T.fonts.ui_size)
+        (count.total > 0).then(|| {
+            text(count.total.to_string())
+                .size(T.fonts.log_size)
+                .font(font_ui_medium())
                 .color(color(if count.errors > 0 {
                     T.text.error
                 } else {
                     T.status.warn
                 }))
-        )
+        })
     ]
-    .spacing(U)
+    .spacing(U * 1.5)
     .align_y(Center)
     .into()
 }
 
-/// The "Problems N" tab for the Logs and terminal headers. The count is hidden at zero.
-pub(crate) fn header_button<'a>(count: Count) -> Element<'a, logs::Message> {
-    button(label(count))
-        .style(tool_style(false))
-        .on_press(logs::Message::Problems)
-        .into()
+pub(crate) fn summary_text(rows: &[Row]) -> String {
+    summary(rows)
 }
 
-pub(crate) fn view(rows: &[Row]) -> Element<'static, Message> {
-    let header = row![
-        button(text("Logs").size(T.fonts.ui_size))
-            .style(tool_style(false))
-            .on_press(Message::Logs),
-        column![
-            container(label(count(rows)))
-                .center_x(U * 14.)
-                .center_y(T.sizes.panel_header - U * 0.5),
-            container(Space::new())
-                .width(U * 14.)
-                .height(U * 0.5)
-                .style(|_| container::Style::default().background(color(T.border.accent)))
-        ],
-        text(summary(rows))
-            .size(T.fonts.log_size)
-            .color(color(T.text.muted)),
-    ]
-    .spacing(U * 2.)
-    .align_y(Center);
-    let body: Element<'static, Message> = if rows.is_empty() {
-        container(
+pub(crate) fn body_view(rows: &[Row]) -> Element<'static, Message> {
+    if rows.is_empty() {
+        return container(
             text("No problems detected")
                 .size(T.fonts.log_size)
                 .color(color(T.text.muted)),
         )
-        .padding(U * 3.)
-        .width(Fill)
-        .height(Fill)
-        .into()
-    } else {
+        .center(Fill)
+        .style(|_| container::Style::default().background(color(T.bg.editor)))
+        .into();
+    }
+    container(
         scrollable(column(rows.iter().map(row_view)).width(Fill))
             .width(Fill)
-            .height(Fill)
-            .into()
-    };
-    container(
-        column![
-            container(header)
-                .padding([0., U * 2.])
-                .height(T.sizes.panel_header),
-            body
-        ]
-        .height(T.sizes.logs_height),
+            .height(Fill),
     )
     .width(Fill)
-    .style(|_| container::Style::default().background(color(T.bg.panel)))
+    .height(Fill)
+    .style(|_| container::Style::default().background(color(T.bg.editor)))
     .into()
 }
 
 fn row_view(item: &Row) -> Element<'static, Message> {
-    let mark = match item.severity {
-        Severity::Error => T.status.error,
-        _ => T.status.warn,
+    let is_error = item.severity == Severity::Error;
+    let mark = if is_error {
+        T.status.error
+    } else {
+        T.status.warn
     };
-    button(
-        row![
-            text("●").size(T.fonts.log_size).color(color(mark)),
-            text(item.label.clone())
-                .size(T.fonts.log_size)
-                .color(color(T.text.secondary)),
-            text(item.title.clone())
-                .size(T.fonts.log_size)
-                .color(color(T.text.primary)),
+    let short_color = if is_error {
+        T.text.error
+    } else {
+        T.status.warn
+    };
+    let mut source = text(item.label.clone())
+        .size(T.fonts.log_size)
+        .color(color(T.text.secondary));
+    if matches!(item.target, Target::File(_)) {
+        source = source.font(font_code());
+    }
+    let mut line = row![
+        text("●").size(T.fonts.log_size).color(color(mark)),
+        source,
+        text(item.title.clone())
+            .size(T.fonts.log_size)
+            .color(color(T.text.primary))
+            .width(Fill),
+    ]
+    .spacing(U * 2.)
+    .align_y(Center);
+    if !item.short.is_empty() {
+        line = line.push(
             text(item.short.clone())
                 .size(T.fonts.log_size)
-                .color(color(T.text.secondary)),
-        ]
-        .spacing(U * 2.)
-        .align_y(Center),
-    )
-    .width(Fill)
-    .height(T.sizes.tree_row)
-    .padding([0., U * 2.])
-    .style(|_, status| button::Style {
-        background: Some(
-            color(if status == button::Status::Hovered {
-                T.bg.hover
-            } else {
-                T.bg.panel
-            })
-            .into(),
-        ),
-        text_color: color(T.text.primary),
-        ..Default::default()
-    })
-    .on_press(Message::Open(item.target.clone()))
-    .into()
+                .color(color(short_color)),
+        );
+    }
+    button(line)
+        .width(Fill)
+        .height(T.sizes.tree_row)
+        .padding([0., U * 3.])
+        .style(|_, status| button::Style {
+            background: Some(
+                color(match status {
+                    button::Status::Hovered => T.bg.hover,
+                    button::Status::Pressed => T.bg.active,
+                    _ => T.bg.editor,
+                })
+                .into(),
+            ),
+            text_color: color(T.text.primary),
+            ..Default::default()
+        })
+        .on_press(Message::Open(item.target.clone()))
+        .into()
 }
 
 #[cfg(test)]

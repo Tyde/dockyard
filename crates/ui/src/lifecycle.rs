@@ -1,12 +1,15 @@
 //! Confirm actions against the exact container shown in the inspector.
-use crate::{T, color, compose::action_style, shell::DockerActions};
+use crate::{
+    T, color, danger_button_style, font_ui_medium, font_ui_semibold, primary_button_style,
+    secondary_button_style, shell::DockerActions,
+};
 use dockyard_core::{
     Command, CommandEnvelope, CommandId, ConnState, Health, ResourceId, ResourceKind,
     ResourceSnapshot, Store,
 };
 use iced::{
-    Element,
-    widget::{button, column, row, text},
+    Element, Fill,
+    widget::{Space, button, column, container, row, text},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +115,10 @@ impl Controls {
         self.pending.is_some()
     }
 
+    pub fn has_confirmation(&self) -> bool {
+        self.confirmation.is_some()
+    }
+
     pub fn refresh(&mut self, store: &Store, selected: Option<&ResourceId>) {
         self.confirmation = self
             .confirmation
@@ -180,7 +187,14 @@ impl Controls {
         }
     }
 
-    pub fn view(&self, store: &Store, s: &ResourceSnapshot, enabled: bool) -> Element<'_, Message> {
+    pub fn view<'a, M: Clone + 'a>(
+        &self,
+        store: &Store,
+        s: &ResourceSnapshot,
+        enabled: bool,
+        launch: Option<Element<'a, M>>,
+        map: fn(Message) -> M,
+    ) -> Element<'a, M> {
         let u = T.sizes.unit;
         let small = |label| text(label).size(T.fonts.log_size);
         let mut body = column![].spacing(u * 2.);
@@ -193,63 +207,137 @@ impl Controls {
                 r.name,
                 self.docker.endpoint
             );
-            body = body.push(
+            let is_interrupt = r.action != Action::Start;
+            let mut card_col = column![
                 text(question)
-                    .size(T.fonts.ui_size)
-                    .color(color(T.text.primary)),
-            );
-            if r.action != Action::Start {
-                body = body
-                    .push(small("This interrupts running processes.").color(color(T.status.warn)));
+                    .size(T.fonts.log_size)
+                    .font(font_ui_semibold())
+                    .color(color(if is_interrupt {
+                        T.text.warn_card_title
+                    } else {
+                        T.text.primary
+                    })),
+            ]
+            .spacing(u * 1.5);
+            if is_interrupt {
+                card_col = card_col.push(
+                    small("This interrupts running processes.").color(color(T.text.warn_card_text)),
+                );
             }
+            let confirm_style = if r.action == Action::Stop {
+                danger_button_style
+            } else {
+                primary_button_style
+            };
+            let confirm_btn = button(
+                container(small("Confirm").font(font_ui_medium()))
+                    .center_x(Fill)
+                    .center_y(u * 7.0),
+            )
+            .padding(0)
+            .width(Fill)
+            .height(u * 7.0)
+            .style(confirm_style)
+            .on_press_maybe(enabled.then(|| map(Message::Confirm(r.clone()))));
+            let cancel_btn = button(container(small("Cancel")).center_x(Fill).center_y(u * 7.0))
+                .padding(0)
+                .width(Fill)
+                .height(u * 7.0)
+                .style(secondary_button_style)
+                .on_press(map(Message::Cancel));
+            card_col = card_col.push(row![confirm_btn, cancel_btn].spacing(u * 1.5));
+            let bg = if is_interrupt { T.bg.warn } else { T.bg.hover };
             body = body.push(
-                row![
-                    button(small("Confirm"))
-                        .style(action_style)
-                        .on_press_maybe(enabled.then(|| Message::Confirm(r.clone()))),
-                    button(small("Cancel"))
-                        .style(action_style)
-                        .on_press(Message::Cancel)
-                ]
-                .spacing(u * 2.),
+                container(card_col)
+                    .padding(u * 2.5)
+                    .width(Fill)
+                    .style(move |_| container::Style {
+                        background: Some(color(bg).into()),
+                        border: iced::border::rounded(u * 1.5),
+                        ..Default::default()
+                    }),
             );
         } else {
-            let mut buttons = row![].spacing(u * 2.);
             let version = store.first_seen_version(&s.id);
-            for action in [Action::Start, Action::Stop, Action::Restart] {
+            let action_btn = |action: Action, primary: bool, danger: bool| {
                 let request = version
                     .filter(|_| enabled && !self.busy() && action.available(s))
                     .map(|version| {
-                        Message::Ask(Request {
+                        map(Message::Ask(Request {
                             id: s.id.clone(),
                             name: s.name.clone(),
                             action,
                             version,
-                        })
+                        }))
                     });
-                buttons = buttons.push(
-                    button(small(action.label()))
-                        .style(action_style)
-                        .on_press_maybe(request),
-                );
+                let style = if primary {
+                    primary_button_style
+                } else if danger {
+                    danger_button_style
+                } else {
+                    secondary_button_style
+                };
+                let label = if primary || danger {
+                    small(action.label()).font(font_ui_medium())
+                } else {
+                    small(action.label())
+                };
+                button(container(label).center_x(Fill).center_y(u * 7.5))
+                    .padding(0)
+                    .width(Fill)
+                    .height(u * 7.5)
+                    .style(style)
+                    .on_press_maybe(request)
+                    .into()
+            };
+            let mut action_btns: Vec<Element<'a, M>> = Vec::with_capacity(4);
+            if Action::Start.available(s) {
+                action_btns.push(action_btn(Action::Start, true, false));
+                if let Some(exec) = launch {
+                    action_btns.push(exec);
+                }
+                action_btns.push(action_btn(Action::Restart, false, false));
+                action_btns.push(action_btn(Action::Stop, false, false));
+            } else if s.health == Health::Restarting {
+                action_btns.push(action_btn(Action::Stop, false, true));
+                if let Some(exec) = launch {
+                    action_btns.push(exec);
+                }
+                action_btns.push(action_btn(Action::Restart, false, false));
+                action_btns.push(action_btn(Action::Start, false, false));
+            } else {
+                if let Some(exec) = launch {
+                    action_btns.push(exec);
+                }
+                action_btns.push(action_btn(Action::Restart, false, false));
+                action_btns.push(action_btn(Action::Stop, false, false));
+                action_btns.push(action_btn(Action::Start, false, false));
             }
-            body = body.push(buttons);
-        }
-        if self.docker.fake {
-            body = body.push(small("SIMULATION").color(color(T.status.warn)));
+            let mut grid = column![].spacing(u * 1.5);
+            let mut iter = action_btns.into_iter();
+            while let Some(left) = iter.next() {
+                let right = iter
+                    .next()
+                    .unwrap_or_else(|| Space::new().width(Fill).into());
+                grid = grid.push(row![left, right].spacing(u * 1.5));
+            }
+            body = body.push(grid);
         }
         if let Some((id, label, failed)) = &self.feedback
             && *id == s.id
         {
             let suffix = if self.busy() { " …" } else { "" };
+            let status_color = if *failed {
+                T.text.error
+            } else if !self.busy() && label.ends_with(" · completed") {
+                T.status.ok
+            } else {
+                T.text.secondary
+            };
             body = body.push(
                 text(format!("{label}{suffix}"))
                     .size(T.fonts.log_size)
-                    .color(color(if *failed {
-                        T.text.error
-                    } else {
-                        T.text.secondary
-                    })),
+                    .color(color(status_color)),
             );
         }
         body.into()

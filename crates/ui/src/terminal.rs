@@ -1,9 +1,8 @@
 //! Each tab owns its emulator and stays bound to its original container.
 mod screen;
 use crate::{
-    T, color,
-    lifecycle::can_exec,
-    shell::{DockerActions, tool_style},
+    T, color, lifecycle::can_exec, primary_button_style, secondary_button_style,
+    shell::DockerActions,
 };
 use dockyard_core::{
     Command, CommandEnvelope, CommandId, ConnState, ExecOpts, ExecSessionId as Id, ResourceId,
@@ -11,14 +10,13 @@ use dockyard_core::{
 };
 use dockyard_terminal::Terminal;
 use iced::{
-    Center, Element, Fill,
-    widget::{button, canvas, column, container, row, scrollable, text},
+    Element, Fill,
+    widget::{button, canvas, container, text},
 };
 const U: f32 = T.sizes.unit;
 
 #[derive(Clone, Debug)]
 pub(crate) enum Message {
-    Logs(crate::logs::Message),
     Open(ResourceId, u64),
     Select(Option<Id>),
     Close(Id),
@@ -127,31 +125,32 @@ impl Tabs {
         store: &Store,
         s: &ResourceSnapshot,
         enabled: bool,
+        primary: bool,
     ) -> Element<'static, Message> {
         let open = store
             .first_seen_version(&s.id)
             .filter(|_| enabled && can_exec(s))
             .map(|version| Message::Open(s.id.clone(), version));
-        button(text("Exec shell").size(T.fonts.ui_size))
-            .style(|_, status| button::Style {
-                background: Some(
-                    color(if status == button::Status::Disabled {
-                        T.bg.hover
-                    } else {
-                        T.bg.accent_button
-                    })
-                    .into(),
-                ),
-                text_color: color(if status == button::Status::Disabled {
-                    T.text.secondary
-                } else {
-                    T.text.on_accent
-                }),
-                border: iced::border::rounded(U),
-                ..Default::default()
-            })
-            .on_press_maybe(open)
-            .into()
+        let style = if primary && open.is_some() {
+            primary_button_style
+        } else {
+            secondary_button_style
+        };
+        button(
+            container(
+                text("Exec shell")
+                    .size(T.fonts.log_size)
+                    .font(crate::font_ui_medium()),
+            )
+            .center_x(Fill)
+            .center_y(U * 7.5),
+        )
+        .padding(0)
+        .width(Fill)
+        .height(U * 7.5)
+        .style(style)
+        .on_press_maybe(open)
+        .into()
     }
     pub fn refresh(&mut self, store: &Store) {
         for tab in &mut self.tabs {
@@ -167,7 +166,6 @@ impl Tabs {
         enabled: bool,
     ) {
         match msg {
-            Message::Logs(_) => unreachable!(),
             Message::Open(target, version) => {
                 let Some(snapshot) = store.get(&target) else {
                     return;
@@ -278,45 +276,16 @@ impl Tabs {
         }
     }
 
-    pub fn view<'a>(
-        &'a self,
-        logs: Element<'a, Message>,
-        problems: crate::problems::Count,
-    ) -> Element<'a, Message> {
-        if self.tabs.is_empty() {
-            return logs;
-        }
-        let mut bar = row![
-            button(text("Logs").size(T.fonts.ui_size))
-                .style(tool_style(self.active.is_none()))
-                .on_press(Message::Select(None))
-        ]
-        .spacing(U)
-        .align_y(Center);
-        for tab in &self.tabs {
-            let active = self.active == Some(tab.id);
-            bar = bar
-                .push(
-                    button(text(&tab.name).size(T.fonts.ui_size))
-                        .style(tool_style(active))
-                        .on_press(Message::Select(Some(tab.id))),
-                )
-                .push(
-                    button(text("×").size(T.fonts.ui_size))
-                        .style(tool_style(false))
-                        .on_press(Message::Close(tab.id)),
-                );
-        }
-        bar = bar.push(crate::problems::header_button(problems).map(Message::Logs));
-        let header = container(
-            scrollable(bar).direction(scrollable::Direction::Horizontal(Default::default())),
-        )
-        .padding(U)
-        .width(Fill)
-        .style(|_| container::Style::default().background(color(T.bg.panel)));
-        let Some(tab) = self.tabs.iter().find(|t| self.active == Some(t.id)) else {
-            return column![header, logs].height(T.sizes.logs_height).into();
-        };
+    pub fn tab_entries(&self) -> Vec<(Id, &str, bool)> {
+        self.tabs
+            .iter()
+            .map(|tab| (tab.id, tab.name.as_str(), self.active == Some(tab.id)))
+            .collect()
+    }
+
+    pub fn active_status(&self) -> Option<(String, bool)> {
+        let tab = self.tabs.iter().find(|t| self.active == Some(t.id))?;
+        let is_error = tab.ended.is_some() || tab.warning.is_some();
         let status =
             tab.ended
                 .as_deref()
@@ -326,28 +295,25 @@ impl Tabs {
                 } else {
                     "Click terminal to type"
                 });
-        let hint = format!(
-            "{}  ·  {}  ·  /bin/sh  ·  {status}",
-            self.docker.endpoint, tab.name
-        );
-        column![
-            header,
-            container(
-                column![
-                    text(hint)
-                        .size(T.fonts.log_size)
-                        .color(color(T.text.secondary)),
-                    canvas(screen::Screen(tab)).width(Fill).height(Fill)
-                ]
-                .spacing(U)
-            )
-            .padding(U * 2.)
-            .width(Fill)
-            .height(Fill)
-            .style(|_| container::Style::default().background(color(T.bg.editor)))
-        ]
-        .height(T.sizes.logs_height)
-        .into()
+        Some((
+            format!(
+                "{} · {} · /bin/sh · {status}",
+                self.docker.endpoint, tab.name
+            ),
+            is_error,
+        ))
+    }
+
+    pub fn active_body(&self) -> Option<Element<'_, Message>> {
+        let tab = self.tabs.iter().find(|t| self.active == Some(t.id))?;
+        Some(
+            container(canvas(screen::Screen(tab)).width(Fill).height(Fill))
+                .padding(U * 2.)
+                .width(Fill)
+                .height(Fill)
+                .style(|_| container::Style::default().background(color(T.bg.editor)))
+                .into(),
+        )
     }
 }
 

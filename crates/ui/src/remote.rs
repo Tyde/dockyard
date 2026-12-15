@@ -1,6 +1,9 @@
 //! SSH stack previews are separate from the editable local Compose workspace.
 //! They behave like preview tabs: one replaceable tab, any number of pinned ones.
-use crate::{T, color, editor, shell::DockerActions};
+use crate::{
+    T, color, editor, ghost_button_style, h_divider, link_button_style, shell::DockerActions,
+    tooltip_box,
+};
 use dockyard_core::{
     Command, CommandEnvelope, CommandId, ConnState, ResourceId, ResourceKind, Store,
 };
@@ -402,27 +405,22 @@ impl Preview {
                 } else {
                     tooltip(
                         select,
-                        container(
-                            text("Preview · replaced by the next stack you select. Double-click to keep open.")
-                                .size(T.fonts.log_size),
-                        )
-                        .padding(U * 2.)
-                        .style(|_| container::Style::default().background(color(T.bg.hover))),
+                        tooltip_box(
+                            "Preview · replaced by the next stack you select. Double-click to keep open.",
+                        ),
                         tooltip::Position::Bottom,
                     )
                     .into()
                 };
                 let close: Element<'_, Message> = button(text("×").size(T.fonts.ui_size))
-                    .padding([0., U])
-                    .style(button::text)
+                    .padding([U / 2., U * 1.5])
+                    .style(ghost_button_style(false))
                     .on_press(Message::Close(index))
                     .into();
                 let close = if files > 1 {
                     tooltip(
                         close,
-                        container(text(format!("Closes {}", p.id.key)).size(T.fonts.log_size))
-                            .padding(U * 2.)
-                            .style(|_| container::Style::default().background(color(T.bg.hover))),
+                        tooltip_box(format!("Closes {}", p.id.key)),
                         tooltip::Position::Bottom,
                     )
                     .into()
@@ -456,18 +454,22 @@ impl Preview {
         {
             controls = controls.push(
                 button(text("Keep open").size(T.fonts.log_size))
-                    .style(button::text)
+                    .padding([U, U * 2.])
+                    .style(link_button_style(T.text.link_on_panel))
                     .on_press(Message::Pin(index)),
             );
         }
-        row![
-            scrollable(tabs)
-                .direction(scrollable::Direction::Horizontal(Default::default()))
-                .width(Fill),
-            container(controls).padding([0., U * 2.])
+        column![
+            row![
+                scrollable(tabs)
+                    .direction(scrollable::Direction::Horizontal(Default::default()))
+                    .width(Fill),
+                container(controls).padding([0., U * 2.])
+            ]
+            .height(T.sizes.panel_header)
+            .align_y(iced::Alignment::Center),
+            h_divider(),
         ]
-        .height(T.sizes.panel_header)
-        .align_y(iced::Alignment::Center)
         .into()
     }
 
@@ -476,39 +478,57 @@ impl Preview {
         let mut panel = column![self.strip()]
             .width(Length::FillPortion(2))
             .height(Fill);
-        let mut header = column![].spacing(U);
-        let mut notes = false;
         if let Some(stale) = &p.stale {
-            notes = true;
-            header = header.push(
-                text(stale)
-                    .size(T.fonts.log_size)
-                    .color(color(T.status.warn)),
-            );
+            panel = panel
+                .push(
+                    container(
+                        text(stale)
+                            .size(T.fonts.log_size)
+                            .color(color(T.text.warn_card_title)),
+                    )
+                    .padding([U * 1.5, U * 3.])
+                    .width(Fill)
+                    .style(|_| container::Style::default().background(color(T.bg.warn))),
+                )
+                .push(h_divider());
         }
         if p.pending {
-            notes = true;
-            header = header.push(text("Loading Compose files…").size(T.fonts.log_size));
+            panel = panel
+                .push(
+                    container(
+                        text("Loading Compose files…")
+                            .size(T.fonts.log_size)
+                            .color(color(T.text.secondary)),
+                    )
+                    .padding([U * 1.5, U * 3.])
+                    .width(Fill)
+                    .style(|_| container::Style::default().background(color(T.bg.panel))),
+                )
+                .push(h_divider());
         }
         if !p.errors.is_empty() {
-            notes = true;
-            header = header.push(
+            let mut err_col = column![
                 text(p.errors.join("\n"))
                     .size(T.fonts.log_size)
                     .color(color(T.text.error)),
-            );
+            ]
+            .spacing(U);
             if self.can_reload(store) {
-                header = header.push(text("Choose Reload YAML to retry.").size(T.fonts.log_size));
+                err_col = err_col.push(
+                    text("Choose Reload YAML to retry.")
+                        .size(T.fonts.log_size)
+                        .color(color(T.text.secondary)),
+                );
             }
-        }
-        if notes {
-            panel = panel.push(
-                container(scrollable(header))
-                    .max_height(T.sizes.logs_height / 2.)
-                    .padding(U * 2.)
-                    .width(Fill)
-                    .style(|_| container::Style::default().background(color(T.bg.panel))),
-            );
+            panel = panel
+                .push(
+                    container(scrollable(err_col))
+                        .max_height(T.sizes.logs_height / 2.)
+                        .padding([U * 1.5, U * 3.])
+                        .width(Fill)
+                        .style(|_| container::Style::default().background(color(T.bg.error))),
+                )
+                .push(h_divider());
         }
         if let Some(editor) = &p.editor {
             let request = p.request;

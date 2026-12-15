@@ -1,7 +1,10 @@
 //! The native editor owns shaping, selection, clipboard and viewport state per tab.
 mod overlay;
 mod yaml;
-use crate::{T, color};
+use crate::{
+    T, color, font_code, font_ui_medium, ghost_button_style, h_divider, link_button_style,
+    secondary_button_style, tooltip_box,
+};
 use dockyard_core::{BackendId, ResourceId, Store};
 use dockyard_editor::lsp;
 use dockyard_editor::{Decorations, Document, Mapping, Provider};
@@ -18,7 +21,7 @@ use std::cell::Cell;
 use std::{ops::Range, sync::Arc};
 
 const U: f32 = T.sizes.unit;
-const GUTTER: f32 = U * 15.;
+const GUTTER: f32 = U * 16.5;
 const PAD: f32 = U * 3.;
 const ROW: f32 = T.sizes.log_row;
 // JetBrains Mono advances 600 units per em.
@@ -243,7 +246,7 @@ pub(crate) fn tab_style(
             .into(),
         ),
         text_color: color(if active {
-            T.text.primary
+            T.text.on_accent
         } else {
             T.text.secondary
         }),
@@ -599,10 +602,29 @@ impl Editor {
                 if duplicate { &tab.name } else { basename },
                 if tab.history.is_dirty() { "  •" } else { "" }
             );
+            let file_dot = if tab.name.ends_with(".yml") || tab.name.ends_with(".yaml") {
+                T.syntax.key
+            } else {
+                T.syntax.number
+            };
             let label = column![
-                container(text(title).size(T.fonts.ui_size))
-                    .padding([0., U * 3.])
-                    .center_y(T.sizes.panel_header - U / 2.),
+                container(
+                    row![
+                        container(Space::new())
+                            .width(U * 1.5)
+                            .height(U * 1.5)
+                            .style(move |_| container::Style {
+                                background: Some(color(file_dot).into()),
+                                border: iced::border::rounded(U),
+                                ..Default::default()
+                            }),
+                        text(title).size(T.fonts.ui_size),
+                    ]
+                    .spacing(U * 1.5)
+                    .align_y(Center),
+                )
+                .padding([0., U * 3.])
+                .center_y(T.sizes.panel_header - U / 2.),
                 tab_underline(active)
             ]
             .width(Length::Shrink);
@@ -613,9 +635,7 @@ impl Editor {
             tabs = if basename != tab.name && !duplicate {
                 tabs.push(tooltip(
                     select,
-                    container(text(&tab.name).size(T.fonts.log_size))
-                        .padding(U * 2.)
-                        .style(|_| container::Style::default().background(color(T.bg.hover))),
+                    tooltip_box(&tab.name),
                     tooltip::Position::Bottom,
                 ))
             } else {
@@ -633,32 +653,38 @@ impl Editor {
             tabs = tabs.push(self.yaml.control());
         }
         if !diagnostics.is_empty() {
-            tabs = tabs.push(
+            tabs = tabs.push(tooltip(
                 button(
-                    text(format!(
-                        "{} issue{}",
-                        diagnostics.len(),
-                        if diagnostics.len() == 1 { "" } else { "s" }
-                    ))
-                    .size(T.fonts.log_size)
-                    .color(color(T.status.warn)),
+                    text(format!("▲ {}", diagnostics.len()))
+                        .size(T.fonts.log_size)
+                        .font(font_ui_medium())
+                        .color(color(T.status.warn)),
                 )
-                .style(button::text)
+                .padding([U, U * 2.])
+                .style(ghost_button_style(false))
                 .on_press(Message::Problem(tab.problem)),
-            );
+                tooltip_box("Jump to next issue"),
+                tooltip::Position::Bottom,
+            ));
+        }
+        if !self.read_only || !diagnostics.is_empty() {
+            tabs = tabs.push(Space::new().width(U * 2.));
         }
         let tabs: Element<'_, Message> = if self.read_only {
             // Remote files are listed in the stack tab strip, so only issues show here.
             if diagnostics.is_empty() {
                 Space::new().height(0).into()
             } else {
-                scrollable(tabs)
-                    .direction(scrollable::Direction::Horizontal(Default::default()))
-                    .width(Fill)
-                    .into()
+                column![
+                    scrollable(tabs)
+                        .direction(scrollable::Direction::Horizontal(Default::default()))
+                        .width(Fill),
+                    h_divider(),
+                ]
+                .into()
             }
         } else {
-            tabs.into()
+            column![tabs, h_divider()].into()
         };
         let read_only = self.read_only;
         let editor = responsive(move |size| {
@@ -685,7 +711,7 @@ impl Editor {
                 .width(width)
                 .wrapping(text::Wrapping::None)
                 .padding(iced::Padding::new(PAD).left(GUTTER))
-                .font(Font::with_name(T.fonts.code_family))
+                .font(font_code())
                 .size(T.fonts.code_size)
                 .line_height(iced::widget::text::LineHeight::Absolute(
                     T.sizes.log_row.into(),
@@ -735,30 +761,52 @@ impl Editor {
         });
         let pos = tab.content.cursor().position;
         let path = tab.syntax.breadcrumb(&tab.source, pos.line, pos.column);
-        let path = if path.is_empty() {
-            tab.name.clone()
+        let segments: Vec<String> = if path.is_empty() {
+            vec![tab.name.clone()]
         } else {
-            path.join("  ›  ")
+            path
         };
+        let mut crumbs = row![].spacing(U * 1.5).align_y(Center);
+        for (i, segment) in segments.iter().enumerate() {
+            if i > 0 {
+                crumbs = crumbs.push(
+                    text("›")
+                        .size(T.fonts.log_size)
+                        .color(color(T.text.line_number)),
+                );
+            }
+            let is_last = i + 1 == segments.len();
+            crumbs = crumbs.push(
+                text(segment.clone())
+                    .size(T.fonts.log_size)
+                    .color(color(if is_last {
+                        T.text.primary
+                    } else {
+                        T.text.secondary
+                    }))
+                    .wrapping(text::Wrapping::None),
+            );
+        }
         let column = tab
             .content
             .line(pos.line)
             .and_then(|line| line.text.get(..pos.column).map(|s| s.chars().count()))
             .unwrap_or(0);
-        let footer = row![
-            text(path)
-                .size(T.fonts.log_size)
-                .color(color(T.text.secondary))
-                .wrapping(text::Wrapping::None),
-            Space::new().width(Fill),
-            text(format!("Ln {}, Col {}", pos.line + 1, column + 1))
-                .size(T.fonts.log_size)
-                .color(color(T.text.secondary)),
-        ]
-        .spacing(U * 2.)
-        .padding([0., U * 3.])
-        .height(T.sizes.status_bar)
-        .align_y(Center);
+        let footer = container(
+            row![
+                crumbs,
+                Space::new().width(Fill),
+                text(format!("Ln {}, Col {}", pos.line + 1, column + 1))
+                    .size(T.fonts.log_size)
+                    .color(color(T.text.muted)),
+            ]
+            .spacing(U * 2.)
+            .padding([0., U * 3.])
+            .height(T.sizes.status_bar)
+            .align_y(Center),
+        )
+        .width(Fill)
+        .style(|_| container::Style::default().background(color(T.bg.editor)));
         let mut body = column![
             tabs,
             container(editor)
@@ -767,27 +815,35 @@ impl Editor {
                 .style(|_| container::Style::default().background(color(T.bg.editor)))
         ];
         if completing {
-            body = body.push(self.yaml.choices());
+            body = body.push(h_divider()).push(self.yaml.choices());
         } else if let Some(d) = diagnostics.get(tab.problem) {
             let mut warning = row![
+                text("▲").size(T.fonts.log_size).color(color(T.status.warn)),
                 button(
                     text(&d.message)
                         .size(T.fonts.log_size)
-                        .color(color(T.text.primary))
+                        .color(color(T.text.warn_card_text))
                 )
-                .style(button::text)
+                .padding(0)
+                .style(link_button_style(T.text.warn_card_text))
                 .on_press(Message::Problem(tab.problem)),
                 Space::new().width(Fill),
             ]
             .align_y(Center)
-            .spacing(U)
-            .padding(U);
+            .spacing(U * 1.5);
             if diagnostics.len() > 1 {
-                warning = warning.push(
-                    button(text("Next").size(T.fonts.log_size))
-                        .style(button::text)
-                        .on_press(Message::Problem((tab.problem + 1) % diagnostics.len())),
-                );
+                warning = warning
+                    .push(
+                        text(format!("{}/{}", tab.problem + 1, diagnostics.len()))
+                            .size(T.fonts.log_size)
+                            .color(color(T.text.warn_card_text)),
+                    )
+                    .push(
+                        button(text("Next").size(T.fonts.log_size))
+                            .padding([U * 0.75, U * 2.])
+                            .style(secondary_button_style)
+                            .on_press(Message::Problem((tab.problem + 1) % diagnostics.len())),
+                    );
             }
             if !self.read_only
                 && let Some(fix) = &d.fix
@@ -795,16 +851,22 @@ impl Editor {
                 warning = warning.push(
                     button(
                         text(&fix.title)
-                            .size(T.fonts.ui_size)
-                            .color(color(T.text.link_on_panel)),
+                            .size(T.fonts.log_size)
+                            .font(font_ui_medium()),
                     )
-                    .style(button::text)
+                    .padding([U * 0.75, U * 2.])
+                    .style(link_button_style(T.text.warn_card_title))
                     .on_press(Message::Apply(tab.problem)),
                 );
             }
-            body = body.push(warning);
+            body = body.push(h_divider()).push(
+                container(warning)
+                    .padding([U * 1.5, U * 3.])
+                    .width(Fill)
+                    .style(|_| container::Style::default().background(color(T.bg.warn))),
+            );
         }
-        container(body.push(footer).height(Fill))
+        container(body.push(h_divider()).push(footer).height(Fill))
             .width(Length::FillPortion(2))
             .height(Fill)
             .style(|_| container::Style::default().background(color(T.bg.panel)))
