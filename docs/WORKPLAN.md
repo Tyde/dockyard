@@ -31,9 +31,10 @@ and `git log -5 --oneline` for newer work. The workflow file exists but there is
   exited containers); zerolog 3-letter (`INF`/`WRN`/…) and Pino numeric (`"level":30`/…) log
   levels observed there were added to `crates/docker`. `--fake` shifts fixture start, finish and
   lifecycle times to launch time so demo exits stay recent.
-- **Current limits** — no file saving, remote Compose writes from the preview, container file
-  browser, image build or push, or Kubernetes backend. A local `--compose` file can still target
-  a remote Engine. Exec opens a real shell immediately on a live container.
+- **Current limits** — no saving in `--fake`/demo mode or remote Compose writes from SSH
+  previews, no container file browser, image build or push, or Kubernetes backend. A local
+  `--compose` file supports conflict-checked Save and single-service Recreate and can target a
+  remote Engine. Exec opens a real shell immediately on a live container.
 - At `ee868c2` the local build, formatting, strict Clippy and 140 workspace tests passed.
   One opt-in language server test was ignored. The read-only Docker integration suite passed
   against Rocky. Lifecycle writes and interactive exec were exercised only in simulation and local stand-ins.
@@ -102,6 +103,8 @@ The other workstreams below remain longer-term goals.
       to pin, close buttons and stale banners. Verified read-only against Rocky.
 - [x] Timestamped Docker `oom`/`die`/`restart` lifecycle events (`BackendEvent::Lifecycle`) with
       10-minute lookback, child-process OOM findings and immediate restart-loop detection.
+- [x] Conflict-checked atomic Save (Cmd/Ctrl+S) and confirmed single-service `Recreate` for
+      local `--compose` files, completing the OOM → `mem_limit` fix → save → recreate flow.
 
 ## Phase 3: features that cross workstreams
 Inline status, diagnostics with quick fixes, live-vs-file diff, jump to definition. Each is a

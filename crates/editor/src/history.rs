@@ -80,6 +80,11 @@ impl<C: Copy> History<C> {
     pub fn is_dirty(&self) -> bool {
         self.text != self.original
     }
+
+    /// Record the current text as the saved baseline without clearing undo/redo history.
+    pub fn mark_saved(&mut self) {
+        self.original = self.text.clone();
+    }
 }
 
 #[cfg(test)]
@@ -108,5 +113,18 @@ mod tests {
         let mut history = History::new("same");
         assert!(!history.record("same", 4));
         assert_eq!(history.undo(4), None);
+    }
+
+    #[test]
+    fn mark_saved_clears_dirty_and_preserves_undo() {
+        let mut history = History::new("a");
+        assert!(history.record("ab", 1));
+        assert!(history.is_dirty());
+        history.mark_saved();
+        assert!(!history.is_dirty());
+        assert_eq!(history.undo(2), Some(("a".into(), 1)));
+        assert!(history.is_dirty());
+        assert_eq!(history.redo(1), Some(("ab".into(), 2)));
+        assert!(!history.is_dirty());
     }
 }

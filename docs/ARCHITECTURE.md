@@ -120,7 +120,10 @@ Gutter arrows select resources, and fixes use the tab’s undo history. Neither 
 
 `cargo run -p app -- --compose path/to/compose.yaml` reads one UTF-8 file at startup.
 Add `--fake` to use the fixture inventory. Only the embedded demo starts a language server.
-Editing a local file affects the in-memory tab until the window closes. Dockyard never writes the file. Opening a file does not run Compose.
+When running without `--fake`, `TrackedFile` tracks the file path and last-known baseline so explicit
+Save (`Save` button or Cmd/Ctrl+S) writes atomically via a sibling temp file after verifying the
+on-disk file still matches that baseline. In `--fake` mode edits remain in memory only. Opening a
+file does not run Compose.
 
 `dockyard_compose::Services` matches `--project-name` first, then a literal top-level
 `name`, then the exact parent directory name when the key is absent. Use the override for
@@ -132,22 +135,26 @@ removes links when the corresponding resources disappear.
 
 ### Compose lifecycle controls
 
-With a local `--compose` file and a valid project name, the toolbar offers Up and Down. Confirm Up to run
-`docker compose up --detach` for the whole project. Down requires typing the displayed
-project name and runs `docker compose down` without volume deletion flags. Both use the
-displayed name, absolute file path and parent directory. Only run trusted configurations.
-The CLI interprets the file and any referenced files, build instructions and environment.
+With a local `--compose` file and a valid project name, the Compose bar offers Save (for live
+files), Up, `Recreate <service>` (when a service or its container in that project is selected), and
+Down. Confirm Up to run `docker compose up --detach` for the whole project, or `Recreate <service>`
+to run `docker compose up --detach <service>`. Down requires typing the displayed project name and
+runs `docker compose down` without volume deletion flags. All actions use the displayed name,
+absolute file path and parent directory. Only run trusted configurations. The CLI interprets the
+file and any referenced files, build instructions and environment.
 
-The editor disables commands while its Compose buffer has unsaved changes. Before launching,
-the worker checks the connection, project identity and main file contents against the original.
-This check does not cover included files or changes made after the check. The worker drains
-stderr, retains its last 8 KiB for errors and returns one CommandDone per request. A timeout
-after five minutes for Up or two for Down can leave changes on the daemon. Inspect the tree
-before retrying. Docker events update the tree independently. Successful Up selects the
-project and its combined logs when it appears.
+The editor disables commands while its Compose buffer has unsaved changes. Saving updates the shared
+`TrackedFile` baseline on success. Before launching, the worker checks the connection, project
+identity and main file contents against `TrackedFile::baseline()`. This check does not cover
+included files or changes made after the check. The worker drains stderr, retains its last 8 KiB
+for errors and returns one CommandDone per request. A timeout after five minutes for Up or two for
+Down can leave changes on the daemon. Inspect the tree before retrying. Docker events update the
+tree independently. Successful Up selects the project and its combined logs when it appears;
+successful `Recreate <service>` selects that service (or its single container) and its logs.
 
 In fake mode the same controls dispatch to FakeBackend. Down removes the fixture project
-subtree. Up restores simulated running services and emits log entries. No CLI is launched.
+subtree. Up restores simulated running services (clearing stale exit/OOM state), recalculates
+aggregate project health on single-service recreates and emits log entries. No CLI is launched.
 
 ### Optional YAML language server
 

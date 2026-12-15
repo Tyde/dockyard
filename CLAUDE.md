@@ -12,8 +12,9 @@ workflow of a JetBrains IDE (New UI, dark theme). Working name: **Dockyard**.
 
 ## Current phase
 **Phase 2 is active. Focus on Docker and Compose usability. Kubernetes is deferred.**
-The latest implementation milestone adds timestamped Docker `oom`/`die`/`restart` lifecycle events
-to drive child-process OOM detection and immediate restart-loop diagnostics, plus concurrent SSH YAML fetches.
+The latest implementation milestone adds conflict-checked local `--compose` saving (`Save`,
+Cmd/Ctrl+S) and confirmed single-service `Recreate <service>` alongside timestamped Docker
+lifecycle events and concurrent SSH YAML fetches.
 See [the handoff](docs/WORKPLAN.md#session-handoff) for the next suggested work and known limits.
 [Current UI behavior](docs/UI-SPEC.md#current-docker-ui) takes precedence over future mockup features.
 Update this section and the work plan when a development step finishes.
@@ -73,11 +74,13 @@ There is no git remote. The GitHub Actions workflow has not run.
   In `--fake`, type `help` for the simulated commands. No local processes are started by the simulation.
 - Dockyard retries the same resolved Docker endpoint after connection or event-stream failure.
   Delays double from 1 second to 30 seconds. A reconnect loads fresh inventory, stats and log tails.
-- Add `--compose PATH` to open a local UTF-8 Compose file in memory. Use `--project-name NAME`
+- Add `--compose PATH` to open a local UTF-8 Compose file. Use `--project-name NAME`
   to override the file's literal top-level name or its parent directory name.
-- With `--compose`, confirmed Up and Down use the Docker Compose plugin and the file on disk.
-  The controls require a connected engine and an unmodified tab. Down requires the project name.
-  Use `--fake` to simulate both actions against the embedded dev-stack project without Docker.
+- With `--compose`, Save (Cmd/Ctrl+S or toolbar Save) atomically writes edits back to disk after
+  checking that the file did not change externally. Confirmed Up, `Recreate <service>` (for a
+  selected service/container) and Down use the Docker Compose plugin and the saved file on disk.
+  Lifecycle controls require a connected engine and a saved tab; Down requires the project name.
+  Use `--fake` to keep edits in memory and simulate Up, Recreate and Down against `dev-stack`.
 - In the embedded `--fake` example, Dockyard looks for `yaml-language-server` on PATH. Set `DOCKYARD_YAML_LANGUAGE_SERVER`
   to an executable or a server JS file to override it. The JS option uses an existing `node` executable.
   Editing and fixture diagnostics work without either tool. Dockyard installs nothing.

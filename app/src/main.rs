@@ -69,10 +69,10 @@ fn run(
                 .filter(|name| dockyard_compose::valid_project_name(name))
                 .map(|name| dockyard_core::ProjectRef {
                     name,
-                    files: vec![absolute],
+                    files: vec![absolute.clone()],
                     workdir,
                 });
-            Ok((name, source, services, project))
+            Ok((name, absolute, source, services, project))
         })
         .transpose()?;
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -105,33 +105,48 @@ fn run(
         fake: options.fake,
     };
     match file {
-        Some((name, source, services, project)) => {
-            let actions = project.and_then(|project| {
-                let (commands, endpoint) = if options.fake {
-                    (commands, "Fixture".to_owned())
-                } else {
-                    let host = host?;
-                    let (tx, rx) = mpsc::channel(1);
-                    let session = dockyard_compose::Session {
-                        backend: id.clone(),
-                        host: host.clone(),
-                        project: project.clone(),
-                        original: source.clone(),
-                    };
-                    rt.spawn(dockyard_compose::run(session, store.clone(), sink, rx));
-                    (tx, host)
-                };
-                Some(dockyard_ui::ComposeActions {
-                    project,
-                    commands,
-                    endpoint,
-                })
-            });
+        Some((name, absolute, source, services, project)) => {
+            let (actions, save) = match project {
+                Some(project) => {
+                    if options.fake {
+                        (
+                            Some(dockyard_ui::ComposeActions {
+                                project,
+                                commands,
+                                endpoint: "Fixture".to_owned(),
+                            }),
+                            None,
+                        )
+                    } else if let Some(host) = host {
+                        let (tx, rx) = mpsc::channel(1);
+                        let tracked = dockyard_compose::TrackedFile::new(absolute, source.clone());
+                        let session = dockyard_compose::Session {
+                            backend: id.clone(),
+                            host: host.clone(),
+                            project: project.clone(),
+                            file: tracked.clone(),
+                        };
+                        rt.spawn(dockyard_compose::run(session, store.clone(), sink, rx));
+                        let save: dockyard_ui::SaveFn =
+                            std::sync::Arc::new(move |text: &str| tracked.save(text));
+                        (
+                            Some(dockyard_ui::ComposeActions {
+                                project,
+                                commands: tx,
+                                endpoint: host,
+                            }),
+                            Some(save),
+                        )
+                    } else {
+                        (None, None)
+                    }
+                }
+                None => (None, None),
+            };
             dockyard_ui::run_compose(
                 store,
                 id,
-                name,
-                source,
+                dockyard_ui::LocalCompose { name, source, save },
                 vec![std::sync::Arc::new(services)],
                 docker,
                 actions,

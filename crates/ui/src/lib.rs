@@ -20,8 +20,8 @@ fn color(c: Rgba) -> iced::Color {
     iced::Color::from_rgba(r, g, b, a)
 }
 pub use shell::{
-    ComposeActions, DockerActions, run, run_compose, run_demo, run_demo_with, run_docker,
-    run_simulation, run_ssh,
+    ComposeActions, DockerActions, LocalCompose, SaveFn, run, run_compose, run_demo, run_demo_with,
+    run_docker, run_simulation, run_ssh,
 };
 
 // UI actions share the upper end of the ID space. Log subscriptions count up from 1.

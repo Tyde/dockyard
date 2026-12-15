@@ -257,6 +257,7 @@ pub enum Message {
     Problem(usize),
     Apply(usize),
     Action(text_editor::Action),
+    Save,
     Undo,
     Redo,
 }
@@ -281,6 +282,9 @@ fn binding(
                 Key::Named(Named::Escape) => return Some(Binding::Custom(Message::Dismiss)),
                 _ => {}
             }
+        }
+        if key.modifiers.command() && key.key.to_latin(key.physical_key) == Some('s') {
+            return Some(Binding::Custom(Message::Save));
         }
         if key.modifiers.command() && key.key.to_latin(key.physical_key) == Some('z') {
             return Some(Binding::Custom(if key.modifiers.shift() {
@@ -348,6 +352,14 @@ impl Editor {
 
     pub fn dirty(&self) -> bool {
         self.tabs[0].history.is_dirty()
+    }
+
+    pub fn text(&self) -> &str {
+        &self.tabs[0].source
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.tabs[0].history.mark_saved();
     }
 
     /// Index of the active tab's diagnostic that carries a quick fix and whose
@@ -473,7 +485,7 @@ impl Editor {
                     tab.replace(item.range, &item.replacement);
                 }
             }
-            Message::Inspect(_) => return Task::none(), // handled by the shell
+            Message::Inspect(_) | Message::Save => return Task::none(), // handled by the shell
             Message::Scrolled(offset) => {
                 tab.scroll = offset;
                 return Task::none();

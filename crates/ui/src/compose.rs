@@ -29,18 +29,27 @@ pub(crate) fn action_style(_: &iced::Theme, status: button::Status) -> button::S
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Focus {
+    Project(String),
+    Service(String, String),
+}
+
 #[derive(Clone, Debug)]
 pub enum Message {
+    Save,
     Up,
+    Recreate(String),
     Down,
     Confirm,
     Cancel,
     TypeProject(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Intent {
     Up,
+    Recreate(String),
     Down,
 }
 
@@ -82,21 +91,65 @@ impl Controls {
         self.pending.is_some()
     }
 
-    pub fn view(&self, enabled: bool) -> Element<'_, Message> {
+    pub fn project_name(&self) -> &str {
+        &self.project.name
+    }
+
+    pub fn saved(&mut self) {
+        self.status = Status::Success {
+            summary: "Saved Compose file".into(),
+            detail: format!("Saved changes for project {}.", self.project.name),
+        };
+    }
+
+    pub fn save_failed(&mut self, detail: String) {
+        self.status = Status::Error {
+            summary: "Could not save Compose file".into(),
+            detail,
+        };
+    }
+
+    pub fn view(
+        &self,
+        enabled: bool,
+        dirty: bool,
+        can_save: bool,
+        service: Option<&str>,
+    ) -> Element<'_, Message> {
         let busy = self.pending.is_some();
         let mut toolbar = row![
             text(format!("Compose · {}", self.project.name))
                 .size(T.fonts.ui_size)
                 .color(color(T.text.primary)),
-            button(text("Up").size(T.fonts.log_size))
-                .style(action_style)
-                .on_press_maybe((enabled && !busy).then_some(Message::Up)),
-            button(text("Down").size(T.fonts.log_size))
-                .style(action_style)
-                .on_press_maybe((enabled && !busy).then_some(Message::Down)),
         ]
         .spacing(T.sizes.unit * 2.0)
         .align_y(iced::Alignment::Center);
+        if can_save {
+            toolbar = toolbar.push(
+                button(text("Save").size(T.fonts.log_size))
+                    .style(action_style)
+                    .on_press_maybe((dirty && !busy).then_some(Message::Save)),
+            );
+        }
+        toolbar = toolbar.push(
+            button(text("Up").size(T.fonts.log_size))
+                .style(action_style)
+                .on_press_maybe((enabled && !busy).then_some(Message::Up)),
+        );
+        if let Some(service) = service {
+            toolbar = toolbar.push(
+                button(text(format!("Recreate {service}")).size(T.fonts.log_size))
+                    .style(action_style)
+                    .on_press_maybe(
+                        (enabled && !busy).then(|| Message::Recreate(service.to_owned())),
+                    ),
+            );
+        }
+        toolbar = toolbar.push(
+            button(text("Down").size(T.fonts.log_size))
+                .style(action_style)
+                .on_press_maybe((enabled && !busy).then_some(Message::Down)),
+        );
         if self.fake {
             toolbar = toolbar.push(
                 text("SIMULATION")
@@ -106,18 +159,26 @@ impl Controls {
         }
         let mut body = column![toolbar].spacing(T.sizes.unit * 1.5);
 
-        if let Some(intent) = self.confirmation {
+        if let Some(intent) = &self.confirmation {
             let (title, impact) = match intent {
                 Intent::Up => (
                     format!("Start project {}?", self.project.name),
                     "Creates or recreates the project's service containers.",
+                ),
+                Intent::Recreate(service) => (
+                    format!("Recreate service {service}?"),
+                    if self.fake {
+                        "Simulates docker compose up --detach for this service."
+                    } else {
+                        "Runs docker compose up --detach for this service using the saved file."
+                    },
                 ),
                 Intent::Down => (
                     format!("Take down project {}?", self.project.name),
                     "Stops and removes the project's containers and networks. Named volumes are kept.",
                 ),
             };
-            let down_confirmation: Element<'_, Message> = if intent == Intent::Down {
+            let down_confirmation: Element<'_, Message> = if matches!(intent, Intent::Down) {
                 column![
                     text("Type the project name to confirm")
                         .size(T.fonts.log_size)
@@ -147,7 +208,7 @@ impl Controls {
                         .on_press_maybe(
                             (enabled
                                 && !busy
-                                && (intent != Intent::Down
+                                && (!matches!(intent, Intent::Down)
                                     || self.typed_project == self.project.name))
                                 .then_some(Message::Confirm),
                         ),
@@ -192,8 +253,15 @@ impl Controls {
 
     pub fn update(&mut self, msg: Message, enabled: bool) {
         match msg {
+            Message::Save => {}
             Message::Up if enabled && self.pending.is_none() => {
                 self.confirmation = Some(Intent::Up);
+                self.status = Status::Idle;
+            }
+            Message::Recreate(service)
+                if enabled && self.pending.is_none() && !service.is_empty() =>
+            {
+                self.confirmation = Some(Intent::Recreate(service));
                 self.status = Status::Idle;
             }
             Message::Down if enabled && self.pending.is_none() => {
@@ -201,7 +269,7 @@ impl Controls {
                 self.typed_project.clear();
                 self.status = Status::Idle;
             }
-            Message::TypeProject(value) if self.confirmation == Some(Intent::Down) => {
+            Message::TypeProject(value) if matches!(self.confirmation, Some(Intent::Down)) => {
                 self.typed_project = value;
             }
             Message::Cancel => {
@@ -209,10 +277,10 @@ impl Controls {
                 self.typed_project.clear();
             }
             Message::Confirm if enabled && self.pending.is_none() => {
-                let Some(intent) = self.confirmation else {
+                let Some(intent) = self.confirmation.clone() else {
                     return;
                 };
-                if intent == Intent::Down && self.typed_project != self.project.name {
+                if matches!(intent, Intent::Down) && self.typed_project != self.project.name {
                     return;
                 }
                 self.send(intent);
@@ -223,17 +291,25 @@ impl Controls {
 
     fn send(&mut self, intent: Intent) {
         let id = crate::next_command_id();
-        let command = match intent {
+        let command = match &intent {
             Intent::Up => Command::ComposeUp(self.project.clone(), Vec::new()),
+            Intent::Recreate(service) => {
+                Command::ComposeUp(self.project.clone(), vec![service.clone()])
+            }
             Intent::Down => Command::ComposeDown(self.project.clone()),
         };
-        let summary = match intent {
+        let summary = match &intent {
             Intent::Up => format!("Starting {}…", self.project.name),
+            Intent::Recreate(service) => format!("Recreating {service}…"),
             Intent::Down => format!("Taking down {}…", self.project.name),
         };
-        let detail = match intent {
+        let detail = match &intent {
             Intent::Up => format!(
                 "Waiting for Compose up to complete for {}.",
+                self.project.name
+            ),
+            Intent::Recreate(service) => format!(
+                "Waiting for Compose up to recreate {service} in {}.",
                 self.project.name
             ),
             Intent::Down => format!(
@@ -264,36 +340,46 @@ impl Controls {
         }
     }
 
-    pub fn refresh(&mut self, store: &Store) -> Option<String> {
+    pub fn refresh(&mut self, store: &Store) -> Option<Focus> {
         let id = self.pending?;
         let result = store.command_result(id)?;
         let intent = self.pending_intent.take();
         self.pending = None;
-        self.status = match result {
-            Ok(()) => {
-                let operation = if intent == Some(Intent::Up) {
-                    "up"
-                } else {
-                    "down"
-                };
-                Status::Success {
-                    summary: format!("Compose {operation} completed"),
-                    detail: format!(
-                        "Compose {operation} completed successfully for project {}.",
-                        self.project.name
-                    ),
-                }
+        let focus = match (&result, &intent) {
+            (Ok(()), Some(Intent::Up)) => Some(Focus::Project(self.project.name.clone())),
+            (Ok(()), Some(Intent::Recreate(service))) => {
+                Some(Focus::Service(self.project.name.clone(), service.clone()))
             }
-            Err(error) => Status::Error {
+            _ => None,
+        };
+        self.status = match (result, intent) {
+            (Ok(()), Some(Intent::Recreate(service))) => Status::Success {
+                summary: format!("Recreated {service}"),
+                detail: format!(
+                    "Compose up completed for service {service} in {}.",
+                    self.project.name
+                ),
+            },
+            (Ok(()), Some(Intent::Up)) => Status::Success {
+                summary: "Compose up completed".into(),
+                detail: format!(
+                    "Compose up completed successfully for project {}.",
+                    self.project.name
+                ),
+            },
+            (Ok(()), _) => Status::Success {
+                summary: "Compose down completed".into(),
+                detail: format!(
+                    "Compose down completed successfully for project {}.",
+                    self.project.name
+                ),
+            },
+            (Err(error), _) => Status::Error {
                 summary: "Compose command failed".into(),
                 detail: error.to_string(),
             },
         };
-        if matches!(self.status, Status::Success { .. }) && intent == Some(Intent::Up) {
-            Some(self.project.name.clone())
-        } else {
-            None
-        }
+        focus
     }
 }
 
@@ -335,8 +421,54 @@ mod tests {
 
         let store = Store::new(Default::default());
         store.apply(BackendEvent::CommandDone(command.id, Ok(())));
-        assert_eq!(controls.refresh(&store).as_deref(), Some("dev-stack"));
+        assert_eq!(
+            controls.refresh(&store),
+            Some(Focus::Project("dev-stack".into()))
+        );
         assert!(matches!(controls.status, Status::Success { .. }));
+    }
+
+    #[tokio::test]
+    async fn recreate_service_confirms_dispatches_single_service_and_focuses_it() {
+        let (mut controls, mut rx) = controls();
+        controls.saved();
+        assert!(matches!(controls.status, Status::Success { .. }));
+        controls.save_failed("changed on disk".into());
+        assert!(matches!(
+            &controls.status,
+            Status::Error { detail, .. } if detail == "changed on disk"
+        ));
+
+        controls.update(Message::Recreate("redis".into()), false);
+        assert!(controls.confirmation.is_none());
+        controls.update(Message::Recreate("redis".into()), true);
+        assert_eq!(
+            controls.confirmation,
+            Some(Intent::Recreate("redis".into()))
+        );
+        controls.update(Message::Confirm, true);
+        let command = rx.recv().await.unwrap();
+        assert_eq!(
+            command.cmd,
+            Command::ComposeUp(
+                ProjectRef {
+                    name: "dev-stack".into(),
+                    files: vec![],
+                    workdir: ".".into(),
+                },
+                vec!["redis".into()]
+            )
+        );
+        let store = Store::new(Default::default());
+        store.apply(BackendEvent::CommandDone(command.id, Ok(())));
+        assert_eq!(
+            controls.refresh(&store),
+            Some(Focus::Service("dev-stack".into(), "redis".into()))
+        );
+        assert!(matches!(
+            &controls.status,
+            Status::Success { summary, .. } if summary == "Recreated redis"
+        ));
     }
 
     #[tokio::test]

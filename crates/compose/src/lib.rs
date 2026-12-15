@@ -3,7 +3,7 @@ mod model;
 mod runner;
 pub use runner::valid_project_name;
 mod worker;
-pub use worker::{Session, run};
+pub use worker::{Session, TrackedFile, run};
 
 use dockyard_core::{Health, ResourceId, ResourceKind, Store};
 use dockyard_editor::{Decorations, Diagnostic, Document, Gutter, Inlay, Provider, QuickFix};

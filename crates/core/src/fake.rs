@@ -263,7 +263,7 @@ impl FakeBackend {
             .collect();
 
         let selected: Vec<_> = if requested.is_empty() {
-            services
+            services.clone()
         } else {
             let mut selected = Vec::with_capacity(requested.len());
             for name in requested {
@@ -286,7 +286,24 @@ impl FakeBackend {
 
         let mut restored = Vec::with_capacity(1 + selected.len() * 2);
         let mut project_snapshot = project_template.clone();
-        project_snapshot.health = Health::Running;
+        let mut ready = 0u32;
+        let mut want = 0u32;
+        for service in &services {
+            if selected.iter().any(|s| s.id == service.id) {
+                ready += 1;
+                want += 1;
+            } else if let Some(existing) = state.get(&service.id) {
+                want += 1;
+                if matches!(existing.health, Health::Running | Health::Healthy) {
+                    ready += 1;
+                }
+            }
+        }
+        project_snapshot.health = if want > 0 && ready == want {
+            Health::Running
+        } else {
+            Health::Degraded { ready, want }
+        };
         restored.push(project_snapshot);
         for service in selected {
             let mut service_snapshot = service.clone();
@@ -304,6 +321,17 @@ impl FakeBackend {
                     .map(|mut container| {
                         container.health = Health::Running;
                         set_detail(&mut container, "running", true.into());
+                        set_detail(&mut container, "oom_killed", false.into());
+                        set_detail(&mut container, "exit_code", 0.into());
+                        set_detail(&mut container, "restart_count", 0.into());
+                        set_detail(
+                            &mut container,
+                            "started_at",
+                            jiff::Timestamp::now().to_string().into(),
+                        );
+                        if let Some(o) = container.detail.as_object_mut() {
+                            o.remove("finished_at");
+                        }
                         container
                     }),
             );
@@ -1113,6 +1141,31 @@ mod tests {
         );
         assert_eq!(h.store.children(&project), vec![api]);
         assert!(h.store.get(&web).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn compose_up_single_service_clears_oom_and_keeps_other_services() {
+        let h = harness(FakeOptions::default()).await;
+        h.send(
+            &docker(),
+            27,
+            Command::ComposeUp(project_ref("dev-stack"), vec!["redis".into()]),
+        )
+        .await;
+        assert_eq!(h.store.command_result(CommandId(27)), Some(Ok(())));
+        let redis = rid(&docker(), ResourceKind::Container, "adef13485ae5");
+        let snap = h.store.get(&redis).unwrap();
+        assert_eq!(snap.health, Health::Running);
+        assert_eq!(snap.detail["oom_killed"], false);
+        assert_eq!(snap.detail["exit_code"], 0);
+        assert!(snap.detail.get("finished_at").is_none());
+        let worker = rid(&docker(), ResourceKind::Container, "8c50613b59ea");
+        assert_eq!(h.store.get(&worker).unwrap().health, Health::Restarting);
+        let project = rid(&docker(), ResourceKind::ComposeProject, "dev-stack");
+        assert_eq!(
+            h.store.get(&project).unwrap().health,
+            Health::Degraded { ready: 4, want: 5 }
+        );
     }
 
     #[tokio::test(start_paused = true)]

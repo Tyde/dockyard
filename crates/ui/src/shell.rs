@@ -89,6 +89,14 @@ pub struct ComposeActions {
     pub endpoint: String,
 }
 
+pub type SaveFn = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
+pub struct LocalCompose {
+    pub name: String,
+    pub source: String,
+    pub save: Option<SaveFn>,
+}
+
 #[derive(Clone)]
 enum Workspace {
     Remote(remote::ProviderFor),
@@ -99,6 +107,7 @@ enum Workspace {
         providers: Providers,
         fake: bool,
         actions: Option<ComposeActions>,
+        save: Option<SaveFn>,
     },
 }
 
@@ -107,8 +116,7 @@ enum Workspace {
 pub fn run_compose(
     store: Store,
     backend: BackendId,
-    name: String,
-    source: String,
+    file: LocalCompose,
     providers: Providers,
     docker: DockerActions,
     actions: Option<ComposeActions>,
@@ -117,11 +125,12 @@ pub fn run_compose(
         store,
         backend,
         Some(Workspace::Compose {
-            name,
-            source: source.into(),
+            name: file.name,
+            source: file.source.into(),
             providers,
             fake: docker.fake,
             actions,
+            save: file.save,
         }),
         Some(docker),
     )
@@ -176,11 +185,13 @@ struct Shell {
     editor: Option<editor::Editor>,
     remote: Option<remote::Preview>,
     fake: bool,
+    save: Option<SaveFn>,
+    save_error: Option<String>,
     controls: Option<compose::Controls>,
     terminals: Option<terminal::Tabs>,
     lifecycle: Option<lifecycle::Controls>,
     endpoint: Option<String>,
-    focus_project: Option<String>,
+    focus_target: Option<compose::Focus>,
     tree: tree::Tree,
     diagnostics: diagnostics::Diagnostics,
     logs: logs::Logs,
@@ -204,6 +215,7 @@ enum Message {
     Remote(remote::Message),
     /// Show the editor diagnostic whose message starts with this prefix.
     ShowFix(String),
+    Save,
     Compose(compose::Message),
     Lifecycle(lifecycle::Message),
     Terminal(terminal::Message),
@@ -281,11 +293,11 @@ impl Shell {
                 rx,
             ))
         });
-        let (editor, yaml, fake, actions) = match workspace {
+        let (editor, yaml, fake, actions, save) = match workspace {
             Some(Workspace::Examples(providers, actions)) => {
                 let mut editor = editor::Editor::examples(providers);
                 let yaml = editor.start_yaml();
-                (Some(editor), yaml, true, actions)
+                (Some(editor), yaml, true, actions, None)
             }
             Some(Workspace::Compose {
                 name,
@@ -293,13 +305,15 @@ impl Shell {
                 providers,
                 fake,
                 actions,
+                save,
             }) => (
                 Some(editor::Editor::compose(&name, &source, providers)),
                 Task::none(),
                 fake,
                 actions,
+                save,
             ),
-            None | Some(Workspace::Remote(_)) => (None, Task::none(), false, None),
+            None | Some(Workspace::Remote(_)) => (None, Task::none(), false, None, None),
         };
         (
             Self {
@@ -308,6 +322,8 @@ impl Shell {
                 editor,
                 remote,
                 fake,
+                save,
+                save_error: None,
                 endpoint: docker
                     .as_ref()
                     .map(|a| a.endpoint.clone())
@@ -315,7 +331,7 @@ impl Shell {
                 terminals: docker.clone().map(terminal::Tabs::new),
                 lifecycle: docker.map(lifecycle::Controls::new),
                 controls: actions.map(|a| compose::Controls::new(a.project, a.commands, fake)),
-                focus_project: None,
+                focus_target: None,
                 tree: Default::default(),
                 diagnostics: Default::default(),
                 logs: Default::default(),
@@ -377,7 +393,57 @@ impl Shell {
         }
         self.logs.select(&self.store, Some(&id));
         self.selected = Some(id);
-        self.focus_project = None;
+        self.focus_target = None;
+    }
+
+    fn selected_compose_service(&self) -> Option<String> {
+        let project = self.controls.as_ref()?.project_name();
+        let selected = self.selected.as_ref()?;
+        let service_id = match selected.kind {
+            ResourceKind::ComposeService => selected.clone(),
+            ResourceKind::Container => self
+                .store
+                .get(selected)?
+                .parent
+                .filter(|p| p.kind == ResourceKind::ComposeService)?,
+            _ => return None,
+        };
+        let service = self.store.get(&service_id)?;
+        let parent = service
+            .parent
+            .as_ref()
+            .and_then(|p| self.store.get(p))
+            .filter(|p| p.id.kind == ResourceKind::ComposeProject)?;
+        (parent.name == project).then_some(service.name)
+    }
+
+    fn save_compose(&mut self) {
+        if self.controls.as_ref().is_some_and(compose::Controls::busy) {
+            return;
+        }
+        let (Some(save), Some(editor)) = (&self.save, &mut self.editor) else {
+            return;
+        };
+        if !editor.dirty() {
+            return;
+        }
+        match save(editor.text()) {
+            Ok(()) => {
+                editor.mark_saved();
+                editor.refresh(&self.store, &self.backend);
+                self.save_error = None;
+                if let Some(controls) = &mut self.controls {
+                    controls.saved();
+                }
+            }
+            Err(error) => {
+                if let Some(controls) = &mut self.controls {
+                    controls.save_failed(error);
+                } else {
+                    self.save_error = Some(error);
+                }
+            }
+        }
     }
 
     fn update(&mut self, msg: Message) -> Task<Message> {
@@ -448,8 +514,10 @@ impl Shell {
                     controls.update(msg, &self.store, self.selected.as_ref(), enabled);
                 }
             }
+            Message::Save => self.save_compose(),
+            Message::Compose(compose::Message::Save) => self.save_compose(),
             Message::Compose(msg) => {
-                self.focus_project = None;
+                self.focus_target = None;
                 let enabled = self.actions_enabled();
                 if let Some(controls) = &mut self.controls {
                     controls.update(msg, enabled);
@@ -467,9 +535,9 @@ impl Shell {
                     tabs.refresh(&self.store);
                 }
                 if let Some(controls) = &mut self.controls
-                    && let Some(name) = controls.refresh(&self.store)
+                    && let Some(focus) = controls.refresh(&self.store)
                 {
-                    self.focus_project = Some(name);
+                    self.focus_target = Some(focus);
                 }
                 // Memory pressure depends on stats, so stats-only changes recompute findings and
                 // rebuild the tree only when a finding changed. With the editor enabled, stats
@@ -482,13 +550,30 @@ impl Shell {
                     self.tree
                         .refresh(&self.store, &self.backend, &self.diagnostics);
                 }
-                if let Some(name) = &self.focus_project
-                    && let Some(id) = self
+                let focus = match &self.focus_target {
+                    Some(compose::Focus::Project(name)) => self
                         .store
                         .by_kind(&self.backend, ResourceKind::ComposeProject)
                         .into_iter()
-                        .find(|id| self.store.get(id).is_some_and(|s| s.name == *name))
-                {
+                        .find(|id| self.store.get(id).is_some_and(|s| s.name == *name)),
+                    Some(compose::Focus::Service(project, service)) => {
+                        let key = format!("{project}/{service}");
+                        self.store
+                            .by_kind(&self.backend, ResourceKind::ComposeService)
+                            .into_iter()
+                            .find(|id| id.key == key)
+                            .map(|sid| {
+                                let children = self.store.children(&sid);
+                                if children.len() == 1 {
+                                    children.into_iter().next().unwrap_or(sid)
+                                } else {
+                                    sid
+                                }
+                            })
+                    }
+                    None => None,
+                };
+                if let Some(id) = focus {
                     self.select(id, true);
                     self.show_logs = true;
                     self.show_problems = false;
@@ -537,9 +622,10 @@ impl Shell {
                     self.tree.reveal(&id);
                     self.logs.select(&self.store, Some(&id));
                     self.selected = Some(id);
-                    self.focus_project = None;
+                    self.focus_target = None;
                 }
             }
+            Message::Editor(editor::Message::Save) => self.save_compose(),
             Message::ShowFix(prefix) => {
                 if let Some(editor) = &mut self.editor
                     && let Some(task) = editor.focus_diagnostic(&prefix, &self.store, &self.backend)
@@ -569,7 +655,7 @@ impl Shell {
                 if let Some(tabs) = &mut self.terminals {
                     tabs.show_logs();
                 }
-                self.focus_project = None;
+                self.focus_target = None;
                 self.logs.select(&self.store, None);
                 self.show_logs = true;
                 self.show_problems = false;
@@ -655,14 +741,44 @@ impl Shell {
                 .background(color(T.bg.brand))
                 .border(iced::border::rounded(U))
         });
+        let dirty = self.editor.as_ref().is_some_and(editor::Editor::dirty);
+        let service = self.selected_compose_service();
         let actions: Element<'_, Message> = if let Some(controls) = &self.controls {
-            controls.view(self.actions_enabled()).map(Message::Compose)
+            controls
+                .view(
+                    self.actions_enabled(),
+                    dirty,
+                    self.save.is_some(),
+                    service.as_deref(),
+                )
+                .map(Message::Compose)
         } else {
             Space::new().into()
         };
         let compact = self.compact();
         let show_inspector = !compact || self.prefer_inspector;
         let show_editor = !compact || !self.prefer_inspector;
+        let toolbar_note = if self.controls.is_none()
+            && let Some(err) = &self.save_error
+        {
+            err.as_str()
+        } else if self.controls.is_some() && dirty {
+            if self.save.is_some() {
+                "Unsaved edits · save to run Compose"
+            } else {
+                "Undo Compose edits to run"
+            }
+        } else if self.save.is_some() {
+            ""
+        } else if self.fake {
+            "Demo · edits in memory only"
+        } else if self.editor.is_some() {
+            "Edits in memory only"
+        } else if self.lifecycle.is_some() {
+            ""
+        } else {
+            "Read only"
+        };
         let toolbar = row![
             logo,
             text("Dockyard").size(T.fonts.ui_size).font(Font {
@@ -676,21 +792,18 @@ impl Shell {
             ))
             .size(T.fonts.ui_size),
             Space::new().width(Fill),
-            text(
-                if self.controls.is_some() && self.editor.as_ref().is_some_and(|e| e.dirty()) {
-                    "Undo Compose edits to run"
-                } else if self.fake {
-                    "Demo · edits in memory only"
-                } else if self.editor.is_some() {
-                    "Edits in memory only"
-                } else if self.lifecycle.is_some() {
-                    ""
+            text(toolbar_note).size(T.fonts.log_size).color(color(
+                if self.controls.is_none() && self.save_error.is_some() {
+                    T.text.error
                 } else {
-                    "Read only"
+                    T.text.secondary
                 }
-            )
-            .size(T.fonts.log_size)
-            .color(color(T.text.secondary)),
+            )),
+            (self.controls.is_none() && self.save.is_some()).then(|| {
+                button(text("Save").size(T.fonts.ui_size))
+                    .on_press_maybe(dirty.then_some(Message::Save))
+                    .style(tool_style(false))
+            }),
             self.remote
                 .as_ref()
                 .filter(|remote| remote.visible())
@@ -1101,6 +1214,7 @@ mod tests {
                     workdir: Default::default(),
                 },
             }),
+            save: None,
         };
         let (mut shell, _) = Shell::boot(store.clone(), backend.id(), Some(workspace), None);
         assert!(!shell.actions_enabled());
@@ -1138,6 +1252,106 @@ mod tests {
             stats: false,
         });
         assert_eq!(shell.selected.as_ref(), Some(&project.id));
+        assert!(shell.show_logs);
+    }
+
+    #[test]
+    fn save_local_compose_enables_recreate_and_handles_conflict() {
+        use compose::Message::{Confirm, Recreate};
+        use iced::widget::text_editor::{Action, Edit};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let store = Store::new(Default::default());
+        let backend = FakeBackend::mockup(Default::default()).remove(0);
+        store.apply(BackendEvent::Connection(
+            backend.id(),
+            backend.data().connection.clone(),
+        ));
+        for snapshot in &backend.data().resources {
+            store.apply(BackendEvent::Upsert(snapshot.clone()));
+        }
+        let (commands, mut rx) = tokio::sync::mpsc::channel(2);
+        let allow_save = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&allow_save);
+        let saved_text = Arc::new(std::sync::Mutex::new(String::new()));
+        let saved_slot = Arc::clone(&saved_text);
+        let save: SaveFn = Arc::new(move |text: &str| {
+            if !flag.load(Ordering::SeqCst) {
+                return Err("Compose file changed on disk".into());
+            }
+            *saved_slot.lock().unwrap() = text.to_owned();
+            Ok(())
+        });
+        let workspace = Workspace::Compose {
+            name: "compose.yaml".into(),
+            source: "name: dev-stack\nservices:\n  redis: {}\n".into(),
+            fake: false,
+            providers: vec![],
+            actions: Some(ComposeActions {
+                commands,
+                endpoint: "unix:///var/run/docker.sock".into(),
+                project: dockyard_core::ProjectRef {
+                    name: "dev-stack".into(),
+                    files: vec![],
+                    workdir: Default::default(),
+                },
+            }),
+            save: Some(save),
+        };
+        let (mut shell, _) = Shell::boot(store.clone(), backend.id(), Some(workspace), None);
+        let redis_container = backend
+            .data()
+            .resources
+            .iter()
+            .find(|r| r.name == "dev-stack-redis-1")
+            .unwrap()
+            .id
+            .clone();
+        shell.select(redis_container.clone(), false);
+        assert_eq!(shell.selected_compose_service().as_deref(), Some("redis"));
+
+        // Edit makes buffer dirty and disables Compose actions.
+        let _ = shell.update(Message::Editor(editor::Message::Action(Action::Edit(
+            Edit::Insert('#'),
+        ))));
+        assert!(!shell.actions_enabled());
+
+        // Conflicting save keeps buffer dirty and actions disabled.
+        let _ = shell.update(Message::Editor(editor::Message::Save));
+        assert!(shell.editor.as_ref().unwrap().dirty());
+        assert!(!shell.actions_enabled());
+
+        // Successful save marks clean, stores text, and enables Recreate.
+        allow_save.store(true, Ordering::SeqCst);
+        let _ = shell.update(Message::Compose(compose::Message::Save));
+        assert!(!shell.editor.as_ref().unwrap().dirty());
+        assert!(shell.actions_enabled());
+        assert!(saved_text.lock().unwrap().starts_with('#'));
+
+        // Recreate dispatches single-service ComposeUp and focuses redis on completion.
+        let _ = shell.update(Message::Compose(Recreate("redis".into())));
+        let _ = shell.update(Message::Compose(Confirm));
+        let command = rx.try_recv().unwrap();
+        assert_eq!(
+            command.cmd,
+            dockyard_core::Command::ComposeUp(
+                dockyard_core::ProjectRef {
+                    name: "dev-stack".into(),
+                    files: vec![],
+                    workdir: Default::default(),
+                },
+                vec!["redis".into()],
+            )
+        );
+        store.apply(BackendEvent::CommandDone(command.id, Ok(())));
+        shell.selected = None;
+        shell.show_logs = false;
+        let _ = shell.update(Message::Refresh {
+            resources: true,
+            logs: false,
+            stats: false,
+        });
+        assert_eq!(shell.selected, Some(redis_container));
         assert!(shell.show_logs);
     }
 
