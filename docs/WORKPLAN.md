@@ -3,7 +3,7 @@
 ## Session handoff
 
 Phase 1 is complete. Phase 2 continues with Docker and Compose. Keep Kubernetes on hold.
-The latest implementation commit is `791362f` on local `main`. Check `git status --short --branch`
+The latest implementation commit is `2635b4e` on local `main`. Check `git status --short --branch`
 and `git log -5 --oneline` for newer work. The workflow file exists but there is no remote or active CI.
 
 - Start with [CLAUDE.md](../CLAUDE.md), the [current UI](UI-SPEC.md#current-docker-ui) and
@@ -25,6 +25,16 @@ and `git log -5 --oneline` for newer work. The workflow file exists but there is
 - **SSH YAML tabs** follow the JetBrains preview-tab model: one preview tab, pinned tabs up to
   ten, staleness banners instead of closing. `Store` now keeps a per-command Compose inbox
   (with concurrent backend reads) so loading one SSH YAML tab no longer interrupts another.
+- **Local Compose workflow & bidirectional jump are complete.** Live `--compose` files support
+  conflict-checked atomic Save (Cmd/Ctrl+S or toolbar Save, backed by `TrackedFile`) and confirmed
+  single-service `Recreate <service>` (`docker compose up --detach <service>`). Double-clicking a
+  Compose project, service or container in Services (or clicking "Show in Compose" in the
+  inspector) jumps straight to its line across local, demo and multi-file SSH Compose tabs.
+- **Suggested next steps, pending user direction**: (1) manual native-window visual check on
+  `ssh://rocky` for the single remote tab row, concurrent fetches, zerolog/Pino/Postgres log
+  colours, quieted old exits and jump-to-definition; (2) read-only Container `Files…` browser
+  (propose additive `core` contract first); or (3) Phase 3 diagnostics rules / live-vs-file Compose
+  diff and tree context menus.
 - **Polish after a real-host review (2026-12-12 & 2026-12-15)**: log levels are detected from text, old
   exits no longer fill the inspector, and remote YAML uses one tab row. On 2026-12-15 Rocky was
   reachable and verified read-only (`integration`, `compose_files`, sample log prefixes and old
@@ -35,9 +45,11 @@ and `git log -5 --oneline` for newer work. The workflow file exists but there is
   previews, no container file browser, image build or push, or Kubernetes backend. A local
   `--compose` file supports conflict-checked Save and single-service Recreate and can target a
   remote Engine. Exec opens a real shell immediately on a live container.
-- At `ee868c2` the local build, formatting, strict Clippy and 140 workspace tests passed.
-  One opt-in language server test was ignored. The read-only Docker integration suite passed
-  against Rocky. Lifecycle writes and interactive exec were exercised only in simulation and local stand-ins.
+- At `2635b4e` the local build, formatting, strict Clippy and 208 workspace tests passed
+  (1 opt-in language server test ignored). All 5 Docker stand-in integration tests (`replay`,
+  `lifecycle`, `exec`) and `sh crates/docker/tests/ssh-replay.sh` passed. The read-only Rocky
+  `integration` and `compose_files` suites passed at `91ace26`. Lifecycle writes and interactive
+  exec were exercised only in simulation and local stand-ins.
 
 ## Phase 0: contracts + framework spike (1–2 weeks)
 - [x] Cargo workspace with empty crates (see ARCHITECTURE.md § Workspace layout)
@@ -164,7 +176,9 @@ the exited count, check Redis and its logs, filter Services, collapse and expand
 and resize the window. Automated screenshot tests, Docker-in-Docker CI and kind remain future work.
 
 ## Risks
-- **Editor scope** is currently YAML and Dockerfile. Saving and applying edited files need a separate design.
+- **Editor scope** is currently YAML and Dockerfile. Local `--compose` files support
+  conflict-checked Save and Up/Recreate/Down; saving other files (Dockerfiles, remote SSH previews,
+  Kubernetes manifests) still needs a separate design.
 - **Framework**: iced 0.14 is pre-1.0; pin the version, keep the `ui` wrapper thin. No
   screen-reader support yet (no accesskit integration): track upstream, needed by Phase 4.
 - **Startup**: the iced spike missed the 500 ms startup target on the tree screen (674 ms).

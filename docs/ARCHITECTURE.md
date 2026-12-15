@@ -57,10 +57,10 @@ See [contract changes](#contract-changes) for the history.
   `first_seen_version` distinguishes a reinserted resource from a previous instance with the
   same ID. Removing a parent removes its subtree. Views subscribe to the `StoreChange`
   broadcast and reread the displayed state on lag.
-- The store retains up to 20,000 log lines and 600 stats samples per resource by default.
-  `logs_after` returns a cursor, the oldest retained sequence and new lines in arrival order.
-  The UI evicts stale cached lines and merges the current sources for display. Terminal output
-  and remote Compose responses have separate opt-in inboxes described below.
+- The store retains up to 20,000 log lines, 600 stats samples and 128 lifecycle events per
+  resource by default. `logs_after` returns a cursor, the oldest retained sequence and new lines
+  in arrival order. The UI evicts stale cached lines and merges the current sources for display.
+  Terminal output and remote Compose responses have separate opt-in inboxes described below.
 
 `FakeBackend` replays `crates/core/fixtures/mockup.json`, which reproduces the mockup: compose
 project `dev-stack` (api, web, postgres running; worker restarting; redis exited 137 OOM),
@@ -71,9 +71,10 @@ CrashLoopBackOff, cart-worker 2/2), plus the log lines shown in the mockup.
 
 ### Docker
 
-The Docker backend uses Bollard 0.22.0. Docker events keep inventory current. Running containers
-stream stats about once a second. The backend supports log following, interactive TTY exec and
-container Start, Stop and Restart. Podman compatibility remains unverified.
+The Docker backend uses Bollard 0.22.0. Docker events keep inventory current and record
+timestamped container `oom`/`die`/`restart` lifecycle events (with a 10-minute lookback on
+connect). Running containers stream stats about once a second. The backend supports log following,
+interactive TTY exec and container Start, Stop and Restart. Podman compatibility remains unverified.
 
 Dockyard resolves the explicit `--host` first, then Bollard's `DOCKER_HOST`, Docker context
 and platform default. The Engine client and Compose worker share the resolved endpoint.
@@ -114,7 +115,9 @@ Each `dockyard_editor::Provider` receives the current source, YAML mappings, sto
 Gutter and inlay lines are zero-based. Diagnostics and their optional replacements use absolute
 UTF-8 byte ranges. Providers run synchronously on edits and store refreshes, so keep them local
 and free of blocking I/O. The demo binds the example to the fixture project `dev-stack`.
-Gutter arrows select resources, and fixes use the tab’s undo history. Neither sends commands.
+Gutter arrows select resources, double-clicking a Compose resource in Services or clicking "Show in
+Compose" in the inspector jumps back to its line across local, demo and multi-file remote tabs,
+and fixes use the tab’s undo history. Neither gutter arrows nor fixes send commands.
 
 ### Local Compose files
 
@@ -173,8 +176,8 @@ If the server is absent or exits, the editor keeps local highlighting and diagno
 ## Threading and performance
 
 - tokio multi-thread runtime for backends; UI thread owns view state.
-- The bounded event channel uses awaited sends for state changes and terminal output.
-  `send_lossy` drops incoming log or stats events when the channel is full. Separately,
+- The bounded event channel uses awaited sends for state changes, lifecycle events and terminal
+  output. `send_lossy` drops incoming log or stats events when the channel is full. Separately,
   the store evicts the oldest entries when its per-resource buffers reach capacity.
 - Log views render only visible rows; filtering runs on the buffer, not in the view.
 - Stats sampled about 1 Hz; keep ~10 minutes of history per container.

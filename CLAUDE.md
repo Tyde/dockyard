@@ -59,12 +59,14 @@ There is no git remote. The GitHub Actions workflow has not run.
   Use an existing trusted host with non-interactive authentication and remote Docker CLI access.
   `--host` cannot be combined with `--fake`. It overrides `DOCKER_HOST` and the Docker context. Compose uses the same destination.
 - On SSH connections, select a Compose project, service or container to view its remote YAML
-  in a preview tab that the next stack replaces. Double-click the tab or choose Keep open to
-  keep it. Other selections leave the tabs alone. Choose Reload YAML to reload. Dockyard can read host files via SSH and Dockhand stack
+  in a preview tab that the next stack replaces; concurrent YAML fetches do not interrupt each
+  other. Double-click the tab or choose Keep open to keep it. Other selections leave the tabs
+  alone. Choose Reload YAML to reload. Dockyard can read host files via SSH and Dockhand stack
   files via the Docker archive API. Pass `--compose` to use an explicit local file instead.
-- Single-container Compose services use one tree row. Select it for the container inspector.
-  Expand a replicated service to inspect individual containers. Collapse or expand all projects
-  from the Services header.
+- Single-container Compose services use one tree row. Select it for the container inspector, or
+  double-click a Compose project, service or container (or click "Show in Compose" in the
+  inspector) to jump to its line in the open Compose tab. Expand a replicated service to inspect
+  individual containers. Collapse or expand all projects from the Services header.
 - Filter Services by name or status. Click a status bar count to cycle through matching
   containers and show their logs. On narrow windows, switch between the editor and inspector
   with the toolbar button.
