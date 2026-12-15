@@ -10,14 +10,14 @@ and `git log -5 --oneline` for newer work. The workflow file exists but there is
   [architecture decisions](ARCHITECTURE.md#decision-log), including [contract changes](ARCHITECTURE.md#contract-changes).
 - Run `cargo run -p app -- --fake` for development. The last visual pass used simulated projects
   at 1440×900 and 900×720. The additional crowded inventory was temporary.
-- **Docker diagnostics milestone is complete.** Snapshot-based rules in `crates/diagnostics`
-  cover OOM kills (only when Docker reports one), SIGKILL without OOM, error exits, restart
-  loops, exhausted retries, memory pressure against the configured limit and failing health
-  checks. The tree and inspector show them, and OOM or pressure cards link to the Compose
-  `mem_limit` fix. Restart loops need a few minutes of observation unless Docker already
-  reports a high restart count. A `core` event for `oom`, `die` and `restart` is deferred, so
-  child-process OOM kills without a container exit stay hidden. The OOM editor warning is
-  dropped once the file limit differs from the deployed one.
+- **Docker diagnostics and lifecycle events are complete.** Snapshot-based rules in `crates/diagnostics`
+  cover OOM kills, SIGKILL without OOM, error exits, restart loops, exhausted retries, memory
+  pressure against the configured limit and failing health checks. `BackendEvent::Lifecycle` adds
+  timestamped Docker `oom`, `die` and `restart` events (with a 10-minute lookback on connect), so
+  child-process OOM kills on running containers and rapid restart loops are detected immediately.
+  The tree and inspector show them, and OOM or pressure cards link to the Compose `mem_limit` fix.
+  The OOM editor warning clears once the file limit differs from the deployed one or once the
+  container restarts after the event.
 - **Problems tab is done.** The bottom panel switches between Logs, shell tabs and Problems.
   Problems lists container findings (errors first) and the open local Compose tab's issues
   with file and line. Rows select the container or jump to the issue. The Problems header does
@@ -25,14 +25,12 @@ and `git log -5 --oneline` for newer work. The workflow file exists but there is
 - **SSH YAML tabs** follow the JetBrains preview-tab model: one preview tab, pinned tabs up to
   ten, staleness banners instead of closing. `Store` now keeps a per-command Compose inbox
   (with concurrent backend reads) so loading one SSH YAML tab no longer interrupts another.
-- **Polish after a real-host review (2026-12-12)**: log levels are detected from text, old
-  exits no longer fill the inspector, and remote YAML uses one tab row. Rocky was unreachable
-  both on 2026-12-12 and on 2026-12-15 when checking `791362f`, so the remote tab row and real
-  log colours remain checked by tests only. `--fake` shifts fixture start and finish times to
-  launch time so the demo exits stay recent.
-- **Suggested next step, pending user direction**: the deferred Docker event contract for
-  `oom`, `die` and `restart` with timestamps, so restart loops and child-process OOM kills are
-  detected without waiting for repeated snapshots.
+- **Polish after a real-host review (2026-12-12 & 2026-12-15)**: log levels are detected from text, old
+  exits no longer fill the inspector, and remote YAML uses one tab row. On 2026-12-15 Rocky was
+  reachable and verified read-only (`integration`, `compose_files`, sample log prefixes and old
+  exited containers); zerolog 3-letter (`INF`/`WRN`/…) and Pino numeric (`"level":30`/…) log
+  levels observed there were added to `crates/docker`. `--fake` shifts fixture start, finish and
+  lifecycle times to launch time so demo exits stay recent.
 - **Current limits** — no file saving, remote Compose writes from the preview, container file
   browser, image build or push, or Kubernetes backend. A local `--compose` file can still target
   a remote Engine. Exec opens a real shell immediately on a live container.
@@ -102,6 +100,8 @@ The other workstreams below remain longer-term goals.
       Compose issues. Verified on FakeBackend at 1440×900 and 900×720.
 - [x] SSH Compose previews keep tabs open: a replaceable preview tab, Keep open or double-click
       to pin, close buttons and stale banners. Verified read-only against Rocky.
+- [x] Timestamped Docker `oom`/`die`/`restart` lifecycle events (`BackendEvent::Lifecycle`) with
+      10-minute lookback, child-process OOM findings and immediate restart-loop detection.
 
 ## Phase 3: features that cross workstreams
 Inline status, diagnostics with quick fixes, live-vs-file diff, jump to definition. Each is a

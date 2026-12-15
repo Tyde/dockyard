@@ -33,7 +33,13 @@ impl Diagnostics {
             {
                 self.history.observe(id, count, now);
             }
-            let found = container_findings(&snapshot, &store.stats(id), &self.history, now);
+            let found = container_findings(
+                &snapshot,
+                &store.stats(id),
+                &store.lifecycle(id),
+                &self.history,
+                now,
+            );
             if !found.is_empty() {
                 next.insert(id.clone(), found);
             }
@@ -164,5 +170,27 @@ mod tests {
         diagnostics.refresh(&store, &backend, "2026-12-11T00:00:00Z".parse().unwrap());
         assert!(diagnostics.for_resource(&redis).is_empty());
         assert!(!diagnostics.for_resource(&worker).is_empty());
+    }
+
+    #[test]
+    fn lifecycle_oom_event_surfaces_finding_for_running_container() {
+        let (store, backend) = fixture();
+        let api = container(&store, &backend, "api-1");
+        let now: jiff::Timestamp = "2026-12-11T00:00:00Z".parse().unwrap();
+        store.apply(BackendEvent::Lifecycle(
+            api.clone(),
+            dockyard_core::LifecycleEvent {
+                at: now,
+                kind: dockyard_core::LifecycleKind::Oom,
+                exit_code: None,
+                detail: None,
+            },
+        ));
+        let mut diagnostics = Diagnostics::default();
+        diagnostics.refresh(&store, &backend, now);
+        assert_eq!(
+            worst(diagnostics.for_resource(&api)).unwrap().kind,
+            FindingKind::OomKilled
+        );
     }
 }

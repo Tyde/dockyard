@@ -10,6 +10,7 @@ mod streams;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 const MAX_CONCURRENT_READS: usize = 4;
+const LIFECYCLE_LOOKBACK_SECS: i64 = 600;
 
 use async_trait::async_trait;
 use bollard::{
@@ -22,7 +23,8 @@ use bollard::{
 };
 use dockyard_core::{
     Backend, BackendError, BackendEvent, BackendId, Command, CommandEnvelope, ConnState, EventSink,
-    ExecSessionId, LogOpts, ResourceId, ResourceKind, ResourceSnapshot,
+    ExecSessionId, LifecycleEvent, LifecycleKind, LogOpts, ResourceId, ResourceKind,
+    ResourceSnapshot,
 };
 use futures_util::{StreamExt, TryStreamExt, stream};
 use tokio::{sync::mpsc, task::JoinHandle};
@@ -86,16 +88,22 @@ impl DockerBackend {
     ) -> Result<(), String> {
         let docker = self.connect().await?;
         let version = docker.version().await.map_err(reason)?;
-        // Replay changes from before the list so nothing can fall into the list/watch gap.
-        let since = docker
+        // Replay changes from before the list so nothing can fall into the list/watch gap,
+        // plus a 10-minute lookback window so recent oom/die/restart bursts appear at launch.
+        let daemon_now = docker
             .info()
             .await
             .map_err(reason)?
             .system_time
             .as_deref()
             .and_then(|s| s.parse::<jiff::Timestamp>().ok())
-            .unwrap_or_else(jiff::Timestamp::now)
+            .unwrap_or_else(jiff::Timestamp::now);
+        let connected_since =
+            jiff::Timestamp::from_second(daemon_now.as_second()).unwrap_or(daemon_now);
+        let since = connected_since
             .as_second()
+            .saturating_sub(LIFECYCLE_LOOKBACK_SECS)
+            .max(0)
             .to_string();
         let options = EventsOptionsBuilder::new().since(&since).build();
         let mut events = Box::pin(docker.events(Some(options)).ready_chunks(256));
@@ -168,16 +176,90 @@ impl DockerBackend {
                 }
                 batch = events.next() => {
                     let mut changes = Changes::default();
+                    let mut lifecycle = Vec::new();
+                    let backend = self.id();
                     for event in batch.ok_or("Docker event stream ended")? {
-                        changes.record(event.map_err(reason)?);
+                        let event = event.map_err(reason)?;
+                        let ts = event_timestamp(&event);
+                        if let Some(item) = parse_lifecycle(&backend, &event) {
+                            lifecycle.push(item);
+                        }
+                        if ts.is_none_or(|at| at >= connected_since) {
+                            changes.record(event);
+                        }
                     }
                     if changes != Changes::default() {
-                        state.refresh(&docker, sink, &self.id(), changes).await?;
+                        state.refresh(&docker, sink, &backend, changes).await?;
+                    }
+                    for (id, ev) in lifecycle {
+                        if state.inventory.contains_key(&id) {
+                            sink.send(BackendEvent::Lifecycle(id, ev))
+                                .await
+                                .map_err(reason)?;
+                        }
                     }
                 }
             }
         }
     }
+}
+
+fn event_timestamp(event: &bollard::models::EventMessage) -> Option<jiff::Timestamp> {
+    event
+        .time_nano
+        .filter(|ns| *ns > 0)
+        .and_then(|ns| jiff::Timestamp::from_nanosecond(i128::from(ns)).ok())
+        .or_else(|| {
+            event
+                .time
+                .filter(|s| *s > 0)
+                .and_then(|s| jiff::Timestamp::from_second(s).ok())
+        })
+}
+
+fn parse_lifecycle(
+    backend: &BackendId,
+    event: &bollard::models::EventMessage,
+) -> Option<(ResourceId, LifecycleEvent)> {
+    if event.typ != Some(Kind::CONTAINER) {
+        return None;
+    }
+    let kind = match event.action.as_deref()? {
+        "oom" => LifecycleKind::Oom,
+        "die" => LifecycleKind::Die,
+        "restart" => LifecycleKind::Restart,
+        _ => return None,
+    };
+    let actor = event.actor.as_ref()?;
+    let key = actor.id.as_deref().filter(|id| !id.is_empty())?;
+    let attrs = actor.attributes.as_ref();
+    let exit_code = (kind == LifecycleKind::Die)
+        .then(|| attrs?.get("exitCode")?.trim().parse::<i64>().ok())
+        .flatten();
+    let detail = attrs
+        .and_then(|a| a.get("signal"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let mut text = format!("signal {s}");
+            if text.len() > 64 {
+                let mut end = 64;
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.truncate(end);
+            }
+            text
+        });
+    Some((
+        ResourceId::new(backend, ResourceKind::Container, key),
+        LifecycleEvent {
+            at: event_timestamp(event).unwrap_or_else(jiff::Timestamp::now),
+            kind,
+            exit_code,
+            detail,
+        },
+    ))
 }
 
 fn reason(e: impl std::fmt::Display) -> String {
@@ -696,5 +778,66 @@ mod tests {
             ))
         );
         assert!(events.recv().await.is_none());
+    }
+
+    #[test]
+    fn parses_container_lifecycle_events_and_timestamps() {
+        let backend = BackendId("docker:local".into());
+        let oom: bollard::models::EventMessage = serde_json::from_value(serde_json::json!({
+            "Type": "container",
+            "Action": "oom",
+            "Actor": {"ID": "c1", "Attributes": {}},
+            "time": 1700000000,
+            "timeNano": 1_700_000_000_123_456_789_i64
+        }))
+        .unwrap();
+        let (id, ev) = parse_lifecycle(&backend, &oom).unwrap();
+        assert_eq!(id.key, "c1");
+        assert_eq!(ev.kind, LifecycleKind::Oom);
+        assert_eq!(
+            ev.at,
+            jiff::Timestamp::from_nanosecond(1_700_000_000_123_456_789).unwrap()
+        );
+        assert_eq!(ev.exit_code, None);
+
+        let die: bollard::models::EventMessage = serde_json::from_value(serde_json::json!({
+            "Type": "container",
+            "Action": "die",
+            "Actor": {"ID": "c1", "Attributes": {"exitCode": "137", "signal": "9"}},
+            "time": 1700000005
+        }))
+        .unwrap();
+        let (_, ev) = parse_lifecycle(&backend, &die).unwrap();
+        assert_eq!(ev.kind, LifecycleKind::Die);
+        assert_eq!(ev.at, jiff::Timestamp::from_second(1700000005).unwrap());
+        assert_eq!(ev.exit_code, Some(137));
+        assert_eq!(ev.detail.as_deref(), Some("signal 9"));
+
+        let restart: bollard::models::EventMessage = serde_json::from_value(serde_json::json!({
+            "Type": "container",
+            "Action": "restart",
+            "Actor": {"ID": "c2"},
+            "time": 1700000010
+        }))
+        .unwrap();
+        let (id, ev) = parse_lifecycle(&backend, &restart).unwrap();
+        assert_eq!(id.key, "c2");
+        assert_eq!(ev.kind, LifecycleKind::Restart);
+
+        let ignored: bollard::models::EventMessage = serde_json::from_value(serde_json::json!({
+            "Type": "network",
+            "Action": "destroy",
+            "Actor": {"ID": "n1"}
+        }))
+        .unwrap();
+        assert!(parse_lifecycle(&backend, &ignored).is_none());
+
+        let missing_id: bollard::models::EventMessage = serde_json::from_value(serde_json::json!({
+            "Type": "container",
+            "Action": "oom",
+            "Actor": {"ID": ""}
+        }))
+        .unwrap();
+        assert!(parse_lifecycle(&backend, &missing_id).is_none());
     }
 }

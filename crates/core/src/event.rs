@@ -111,6 +111,30 @@ impl std::fmt::Debug for ComposeFile {
     }
 }
 
+/// Container/resource lifecycle transition reported by a backend's event stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleKind {
+    Oom,
+    Die,
+    Restart,
+    /// Forward-compatibility for newer producers.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LifecycleEvent {
+    pub at: jiff::Timestamp,
+    pub kind: LifecycleKind,
+    /// Exit code when reported (e.g. Docker `die` `exitCode` attribute).
+    #[serde(default)]
+    pub exit_code: Option<i64>,
+    /// Optional short detail (e.g. signal or reason), capped by producer.
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum BackendEvent {
@@ -118,6 +142,7 @@ pub enum BackendEvent {
     Removed(ResourceId),
     Stats(ResourceId, StatsSample),
     Log(ResourceId, LogLine),
+    Lifecycle(ResourceId, LifecycleEvent),
     Connection(BackendId, ConnState),
     ComposeFiles(CommandId, Vec<ComposeFile>),
     CommandDone(CommandId, Result<(), BackendError>),
@@ -319,11 +344,31 @@ mod tests {
             BackendEvent::CommandDone(CommandId(1), Ok(())),
             BackendEvent::CommandDone(CommandId(2), Err(BackendError::NotFound(rid("z")))),
             BackendEvent::CommandDone(CommandId(3), Err(BackendError::Disconnected)),
+            BackendEvent::Lifecycle(
+                rid("a"),
+                LifecycleEvent {
+                    at: jiff::Timestamp::UNIX_EPOCH,
+                    kind: LifecycleKind::Die,
+                    exit_code: Some(137),
+                    detail: Some("signal 9".into()),
+                },
+            ),
         ];
         for ev in evs {
             let json = serde_json::to_string(&ev).unwrap();
             let back: BackendEvent = serde_json::from_str(&json).unwrap();
             assert_eq!(ev, back, "json: {json}");
         }
+    }
+
+    #[test]
+    fn lifecycle_kind_unknown_and_defaults() {
+        let kind: LifecycleKind = serde_json::from_str("\"evicted\"").unwrap();
+        assert_eq!(kind, LifecycleKind::Unknown);
+        let ev: LifecycleEvent =
+            serde_json::from_str(r#"{"at":"1970-01-01T00:00:00Z","kind":"oom"}"#).unwrap();
+        assert_eq!(ev.kind, LifecycleKind::Oom);
+        assert_eq!(ev.exit_code, None);
+        assert_eq!(ev.detail, None);
     }
 }

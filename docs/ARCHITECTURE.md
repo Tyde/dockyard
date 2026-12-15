@@ -220,6 +220,14 @@ If the server is absent or exits, the editor keeps local highlighting and diagno
 
 ## Contract changes
 
+- Phase 2 Docker lifecycle events add `LifecycleKind` (`Oom`, `Die`, `Restart`, `#[serde(other)] Unknown`),
+  `LifecycleEvent { at, kind, exit_code, detail }`, `BackendEvent::Lifecycle(ResourceId, LifecycleEvent)`
+  (sent via lossless `EventSink::send`), `StoreChange::Lifecycle(ResourceId)`, `StoreConfig::lifecycle_cap`
+  (default `128`), and `Store::lifecycle(&ResourceId) -> Vec<LifecycleEvent>`. `Store` clears retained
+  events on removal and ignores late events while tombstoned. `DockerBackend` queries `/events` with
+  a 10-minute bounded lookback (`since = connected_since - 600s`, skipping inventory refreshes for
+  historical events before `connected_since`) and emits container `oom`/`die`/`restart` events with
+  timestamps and exit codes.
 - Phase 2 Docker diagnostics: `StatsSample::mem_bytes` now excludes inactive file cache
   (`inactive_file` on cgroup v2, `total_inactive_file` on v1), matching `docker stats`. Peaks
   and the Compose `mem_limit` check use this working set. Container details add

@@ -12,7 +12,8 @@ use parking_lot::RwLock;
 use tokio::sync::{broadcast, mpsc};
 
 use crate::event::{
-    BackendError, BackendEvent, ComposeFile, ConnState, LogLine, ResourceSnapshot, StatsSample,
+    BackendError, BackendEvent, ComposeFile, ConnState, LifecycleEvent, LogLine, ResourceSnapshot,
+    StatsSample,
 };
 use crate::health::HealthClass;
 use crate::ids::{BackendId, CommandId, ExecSessionId, ResourceId, ResourceKind};
@@ -21,10 +22,11 @@ use crate::ids::{BackendId, CommandId, ExecSessionId, ResourceId, ResourceKind};
 pub struct StoreConfig {
     pub log_cap: usize,
     pub stats_cap: usize,
+    pub lifecycle_cap: usize,
     pub change_buffer: usize,
     /// Max stored command results; oldest evicted first.
     pub command_cap: usize,
-    /// Max remembered removed ids (late Log/Stats for them are ignored).
+    /// Max remembered removed ids (late Log/Stats/Lifecycle for them are ignored).
     pub tombstone_cap: usize,
 }
 
@@ -33,6 +35,7 @@ impl Default for StoreConfig {
         Self {
             log_cap: 20_000,
             stats_cap: 600,
+            lifecycle_cap: 128,
             change_buffer: 1024,
             command_cap: 1024,
             tombstone_cap: 4096,
@@ -46,6 +49,7 @@ pub enum StoreChange {
     Removed(ResourceId),
     Stats(ResourceId),
     Logs(ResourceId),
+    Lifecycle(ResourceId),
     Connection(BackendId),
     CommandDone(CommandId),
     Exec(ExecSessionId),
@@ -83,6 +87,7 @@ struct Inner {
     children: HashMap<ResourceId, BTreeSet<ResourceId>>,
     logs: HashMap<ResourceId, VecDeque<(u64, LogLine)>>,
     stats: HashMap<ResourceId, VecDeque<StatsSample>>,
+    lifecycle: HashMap<ResourceId, VecDeque<LifecycleEvent>>,
     connections: BTreeMap<BackendId, ConnState>,
     commands: HashMap<CommandId, Result<(), BackendError>>,
     command_order: VecDeque<CommandId>,
@@ -209,8 +214,8 @@ impl Store {
         }
     }
 
-    /// Applies all events under one write lock, then notifies subscribers. `Logs(id)` and
-    /// `Stats(id)` are sent once per id per batch; other changes are kept in order.
+    /// Applies all events under one write lock, then notifies subscribers. `Logs(id)`,
+    /// `Stats(id)` and `Lifecycle(id)` are sent once per id per batch; other changes are kept in order.
     pub fn apply_batch(&self, events: impl IntoIterator<Item = BackendEvent>) {
         let mut notes: Vec<StoreChange> = Vec::new();
         {
@@ -221,7 +226,10 @@ impl Store {
         }
         let mut seen: HashSet<StoreChange> = HashSet::new();
         for n in notes {
-            if matches!(n, StoreChange::Logs(_) | StoreChange::Stats(_)) && !seen.insert(n.clone())
+            if matches!(
+                n,
+                StoreChange::Logs(_) | StoreChange::Stats(_) | StoreChange::Lifecycle(_)
+            ) && !seen.insert(n.clone())
             {
                 continue;
             }
@@ -273,11 +281,14 @@ impl Store {
                         g.children.remove(&rid);
                         g.logs.remove(&rid);
                         g.stats.remove(&rid);
+                        g.lifecycle.remove(&rid);
                         g.bury(rid.clone(), self.cfg.tombstone_cap);
                         notes.push(StoreChange::Removed(rid));
                     }
                 }
-                BackendEvent::Stats(id, _) | BackendEvent::Log(id, _)
+                BackendEvent::Stats(id, _)
+                | BackendEvent::Log(id, _)
+                | BackendEvent::Lifecycle(id, _)
                     if g.tombstones.contains(&id) =>
                 {
                     tracing::trace!(?id, "ignoring late event for removed resource");
@@ -295,6 +306,11 @@ impl Store {
                         cap,
                     );
                     notes.push(StoreChange::Logs(id));
+                }
+                BackendEvent::Lifecycle(id, ev) => {
+                    let cap = self.cfg.lifecycle_cap;
+                    push_capped(g.lifecycle.entry(id.clone()).or_default(), ev, cap);
+                    notes.push(StoreChange::Lifecycle(id));
                 }
                 BackendEvent::Connection(b, state) => {
                     g.connections.insert(b.clone(), state);
@@ -456,6 +472,15 @@ impl Store {
     pub fn latest_stats(&self, id: &ResourceId) -> Option<StatsSample> {
         let g = self.inner.read();
         g.stats.get(id)?.back().cloned()
+    }
+
+    /// Lifecycle events of one resource, oldest first.
+    pub fn lifecycle(&self, id: &ResourceId) -> Vec<LifecycleEvent> {
+        let g = self.inner.read();
+        g.lifecycle
+            .get(id)
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     pub fn counts_by_health(
@@ -1203,5 +1228,80 @@ mod compose_tests {
             store.take_compose(CommandId(5)),
             vec![file("/e/compose.yaml", "e")]
         );
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use crate::event::LifecycleKind;
+    use crate::health::Health;
+
+    fn bid() -> BackendId {
+        BackendId("docker:local".into())
+    }
+
+    fn cid(key: &str) -> ResourceId {
+        ResourceId::new(&bid(), ResourceKind::Container, key)
+    }
+
+    fn snap(id: &ResourceId) -> ResourceSnapshot {
+        ResourceSnapshot {
+            id: id.clone(),
+            parent: None,
+            name: id.key.clone(),
+            health: Health::Running,
+            labels: BTreeMap::new(),
+            detail: serde_json::Value::Null,
+        }
+    }
+
+    fn ev(sec: i64, kind: LifecycleKind, exit_code: Option<i64>) -> LifecycleEvent {
+        LifecycleEvent {
+            at: jiff::Timestamp::from_second(sec).unwrap(),
+            kind,
+            exit_code,
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn lifecycle_cap_removal_tombstones_and_batch_dedup() {
+        let s = Store::new(StoreConfig {
+            lifecycle_cap: 2,
+            ..Default::default()
+        });
+        let id = cid("c");
+        s.apply(BackendEvent::Upsert(snap(&id)));
+
+        let mut rx = s.subscribe();
+        s.apply_batch([
+            BackendEvent::Lifecycle(id.clone(), ev(1, LifecycleKind::Die, Some(1))),
+            BackendEvent::Lifecycle(id.clone(), ev(2, LifecycleKind::Restart, None)),
+            BackendEvent::Lifecycle(id.clone(), ev(3, LifecycleKind::Oom, None)),
+        ]);
+        let retained = s.lifecycle(&id);
+        assert_eq!(retained.len(), 2);
+        assert_eq!(retained[0].kind, LifecycleKind::Restart);
+        assert_eq!(retained[1].kind, LifecycleKind::Oom);
+        assert_eq!(rx.try_recv().unwrap(), StoreChange::Lifecycle(id.clone()));
+        assert!(rx.try_recv().is_err());
+
+        s.apply(BackendEvent::Removed(id.clone()));
+        assert!(s.lifecycle(&id).is_empty());
+        // Late events while tombstoned are ignored.
+        s.apply(BackendEvent::Lifecycle(
+            id.clone(),
+            ev(4, LifecycleKind::Oom, None),
+        ));
+        assert!(s.lifecycle(&id).is_empty());
+
+        // Re-upsert clears the tombstone.
+        s.apply(BackendEvent::Upsert(snap(&id)));
+        s.apply(BackendEvent::Lifecycle(
+            id.clone(),
+            ev(5, LifecycleKind::Die, Some(137)),
+        ));
+        assert_eq!(s.lifecycle(&id).len(), 1);
     }
 }

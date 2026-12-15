@@ -2,7 +2,9 @@
 
 use std::collections::HashMap;
 
-use dockyard_core::{Health, ResourceId, ResourceKind, ResourceSnapshot, StatsSample};
+use dockyard_core::{
+    Health, LifecycleEvent, LifecycleKind, ResourceId, ResourceKind, ResourceSnapshot, StatsSample,
+};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
 
@@ -22,29 +24,34 @@ fn plural(n: i64, unit: &str) -> String {
     format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
 
-/// Readable phrase for when a container exited, relative to `now`.
-/// Returns `None` when `finished_at` is not a valid RFC 3339 timestamp.
-pub fn exit_phrase(finished_at: &str, now: Timestamp) -> Option<String> {
-    let at: Timestamp = finished_at.parse().ok()?;
+/// Readable phrase for when an event happened, relative to `now`.
+fn relative_phrase(prefix: &str, at: Timestamp, now: Timestamp) -> String {
     let age = now.duration_since(at);
     let secs = age.as_secs();
-    Some(if secs < 60 {
-        "Exited just now".to_string()
+    if secs < 60 {
+        format!("{prefix} just now")
     } else if secs < 3600 {
-        format!("Exited {}", plural(secs / 60, "minute"))
+        format!("{prefix} {}", plural(secs / 60, "minute"))
     } else if secs < 86_400 {
-        format!("Exited {}", plural(secs / 3600, "hour"))
+        format!("{prefix} {}", plural(secs / 3600, "hour"))
     } else if secs < 30 * 86_400 {
-        format!("Exited {}", plural(secs / 86_400, "day"))
+        format!("{prefix} {}", plural(secs / 86_400, "day"))
     } else {
         let date = jiff::tz::Offset::UTC.to_datetime(at).date();
         format!(
-            "Exited on {} {} {}",
+            "{prefix} on {} {} {}",
             date.day(),
             MONTHS[date.month() as usize - 1],
             date.year()
         )
-    })
+    }
+}
+
+/// Readable phrase for when a container exited, relative to `now`.
+/// Returns `None` when `finished_at` is not a valid RFC 3339 timestamp.
+pub fn exit_phrase(finished_at: &str, now: Timestamp) -> Option<String> {
+    let at: Timestamp = finished_at.parse().ok()?;
+    Some(relative_phrase("Exited", at, now))
 }
 
 /// True when the container exited more than 24 hours before `now`.
@@ -154,10 +161,85 @@ fn get_str<'a>(d: &'a Value, key: &str) -> Option<&'a str> {
     d.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
+/// True when the snapshot reports an OOM kill or a container `oom` lifecycle event
+/// occurred at or after the container's current `started_at`.
+pub fn has_recent_oom(snapshot: &ResourceSnapshot, events: &[LifecycleEvent]) -> bool {
+    let snapshot_oom = matches!(snapshot.health, Health::Exited { oom: true, .. })
+        || snapshot.detail.get("oom_killed").and_then(Value::as_bool) == Some(true);
+    if snapshot_oom {
+        return true;
+    }
+    let started_at =
+        get_str(&snapshot.detail, "started_at").and_then(|s| s.parse::<Timestamp>().ok());
+    events
+        .iter()
+        .any(|e| e.kind == LifecycleKind::Oom && started_at.is_none_or(|start| e.at >= start))
+}
+
+fn recent_crash_restarts(
+    events: &[LifecycleEvent],
+    window: SignedDuration,
+    now: Timestamp,
+) -> (u64, Option<i64>, bool) {
+    let Ok(cutoff) = now.checked_sub(window) else {
+        return (0, None, false);
+    };
+    let pair_window = SignedDuration::from_secs(2);
+    let in_window: Vec<&LifecycleEvent> = events.iter().filter(|e| e.at >= cutoff).collect();
+    let die_times: Vec<Timestamp> = in_window
+        .iter()
+        .filter(|e| e.kind == LifecycleKind::Die)
+        .map(|e| e.at)
+        .collect();
+    let mut non_clean_dies = 0u64;
+    let mut last_die: Option<(Timestamp, i64)> = None;
+    let mut unpaired_restarts = 0u64;
+    let mut latest_oom: Option<Timestamp> = None;
+    for ev in in_window {
+        match ev.kind {
+            LifecycleKind::Die => {
+                if !matches!(ev.exit_code, Some(0 | 143)) {
+                    non_clean_dies += 1;
+                    if let Some(code) = ev.exit_code
+                        && last_die.is_none_or(|(t, _)| ev.at >= t)
+                    {
+                        last_die = Some((ev.at, code));
+                    }
+                }
+            }
+            LifecycleKind::Restart => {
+                let paired = die_times
+                    .iter()
+                    .any(|&die_at| ev.at.duration_since(die_at).abs() <= pair_window);
+                if !paired {
+                    unpaired_restarts += 1;
+                }
+            }
+            LifecycleKind::Oom => {
+                if latest_oom.is_none_or(|t| ev.at > t) {
+                    latest_oom = Some(ev.at);
+                }
+            }
+            LifecycleKind::Unknown => {}
+        }
+    }
+    let had_oom = latest_oom.is_some_and(|oom_at| {
+        last_die.is_none_or(|(die_at, code)| {
+            code == 137 && die_at.duration_since(oom_at).abs() <= pair_window || oom_at > die_at
+        })
+    });
+    (
+        non_clean_dies + unpaired_restarts,
+        last_die.map(|(_, c)| c),
+        had_oom,
+    )
+}
+
 /// Findings for one container, most severe first, otherwise in rule order.
 pub fn container_findings(
     snapshot: &ResourceSnapshot,
     stats: &[StatsSample],
+    events: &[LifecycleEvent],
     history: &RestartHistory,
     now: Timestamp,
 ) -> Vec<Finding> {
@@ -172,8 +254,14 @@ pub fn container_findings(
     let exit_code: Option<i64> = exited
         .map(|(c, _)| c)
         .or_else(|| d.get("exit_code").and_then(Value::as_i64));
-    let oom = d.get("oom_killed").and_then(Value::as_bool) == Some(true)
+    let snapshot_oom = d.get("oom_killed").and_then(Value::as_bool) == Some(true)
         || matches!(exited, Some((_, true)));
+    let started_at = get_str(d, "started_at").and_then(|s| s.parse::<Timestamp>().ok());
+    let oom_events: Vec<&LifecycleEvent> = events
+        .iter()
+        .filter(|e| e.kind == LifecycleKind::Oom && started_at.is_none_or(|start| e.at >= start))
+        .collect();
+    let oom = snapshot_oom || !oom_events.is_empty();
     let limit = get_u64(d, "mem_limit_bytes").filter(|l| *l > 0);
     let restart_count = get_u64(d, "restart_count");
     let policy = get_str(d, "restart");
@@ -181,8 +269,8 @@ pub fn container_findings(
     let old_exit = exited.is_some() && exited_long_ago(finished_at, now);
     let mut out = Vec::new();
 
-    // 1. OOM
-    if oom {
+    // 1. OOM (container exit or child-process OOM kill since container start)
+    if snapshot_oom {
         let mut ev = Vec::new();
         if let Some(c) = exit_code {
             ev.push(format!("Exit code {c}"));
@@ -196,11 +284,55 @@ pub fn container_findings(
         if let Some(peak) = stats.iter().map(|s| s.mem_bytes).max() {
             ev.push(format!("Peak working set {}", mib(peak)));
         }
+        if oom_events.len() > 1 {
+            ev.push(format!("{} OOM events recorded", oom_events.len()));
+        } else if finished_at.is_none()
+            && let Some(last) = oom_events.iter().map(|e| e.at).max()
+        {
+            ev.push(relative_phrase("OOM kill", last, now));
+        }
         out.push(Finding {
             kind: FindingKind::OomKilled,
             severity: downgrade(Severity::Error, old_exit),
             short: "OOM killed".into(),
             title: "The kernel OOM killer stopped this container.".into(),
+            evidence: ev,
+            suggestion: Some(
+                if limit.is_some() {
+                    "Raise the memory limit above the observed peak."
+                } else {
+                    "Set a memory limit or reduce memory use on the host."
+                }
+                .into(),
+            ),
+        });
+    } else if !oom_events.is_empty() {
+        let last = oom_events.iter().map(|e| e.at).max().unwrap();
+        let old_oom = now.duration_since(last) > RECENT_EXIT;
+        let mut ev = vec![relative_phrase("Last OOM kill", last, now)];
+        match limit {
+            Some(l) => ev.push(format!("Memory limit {}", mib(l))),
+            None => {
+                ev.push("No memory limit is configured, so the host ran out of memory.".to_string())
+            }
+        }
+        if let Some(peak) = stats.iter().map(|s| s.mem_bytes).max() {
+            ev.push(format!("Peak working set {}", mib(peak)));
+        }
+        let count = oom_events.len();
+        out.push(Finding {
+            kind: FindingKind::OomKilled,
+            severity: downgrade(Severity::Error, old_oom),
+            short: if count > 1 {
+                format!("OOM ×{count}")
+            } else {
+                "process OOM".into()
+            },
+            title: if count > 1 {
+                format!("The kernel OOM killer stopped {count} processes inside this container.")
+            } else {
+                "The kernel OOM killer stopped a process inside this container.".into()
+            },
             evidence: ev,
             suggestion: Some(
                 if limit.is_some() {
@@ -222,23 +354,32 @@ pub fn container_findings(
     };
 
     // 4. Restart loop
+    let (event_restarts, event_exit_code, event_oom) =
+        recent_crash_restarts(events, LOOP_WINDOW, now);
+    let by_events = event_restarts >= 3;
     let windowed = history.restarts_within(&snapshot.id, LOOP_WINDOW, now);
     let by_history = windowed >= 3;
     let by_state = matches!(snapshot.health, Health::Restarting) && restart_count >= Some(3);
-    let looping = (by_history || by_state) && !gave_up;
+    let looping = (by_events || by_history || by_state) && !gave_up;
     if looping {
-        let n = restart_count.unwrap_or(windowed);
+        let n = if by_events {
+            restart_count.unwrap_or(event_restarts).max(event_restarts)
+        } else {
+            restart_count.unwrap_or(windowed)
+        };
         let mut ev = Vec::new();
-        if by_history {
+        if by_events {
+            ev.push(format!("{event_restarts} restarts in the last 10 minutes"));
+        } else if by_history {
             ev.push(format!("{windowed} restarts in the last 10 minutes"));
         }
         if let Some(p) = policy {
             ev.push(format!("Restart policy: {p}"));
         }
-        if let Some(c) = exit_code.filter(|c| *c != 0) {
+        if let Some(c) = event_exit_code.or(exit_code).filter(|c| *c != 0) {
             ev.push(format!("Last exit code: {c}"));
         }
-        if d.get("oom_killed").and_then(Value::as_bool) == Some(true) {
+        if snapshot_oom || event_oom {
             ev.push("Last exit was an OOM kill.".into());
         }
         out.push(Finding {
@@ -415,7 +556,7 @@ mod tests {
     }
 
     fn run(s: &ResourceSnapshot, st: &[StatsSample]) -> Vec<Finding> {
-        container_findings(s, st, &RestartHistory::default(), t(0))
+        container_findings(s, st, &[], &RestartHistory::default(), t(0))
     }
 
     fn kinds(f: &[Finding]) -> Vec<FindingKind> {
@@ -590,7 +731,7 @@ mod tests {
         let mut h = RestartHistory::default();
         h.observe(&s.id, 6, t(-300));
         h.observe(&s.id, 9, t(-10));
-        let f = container_findings(&s, &[], &h, t(0));
+        let f = container_findings(&s, &[], &[], &h, t(0));
         assert_eq!(
             kinds(&f),
             vec![FindingKind::OomKilled, FindingKind::RestartLoop]
@@ -612,7 +753,7 @@ mod tests {
         h2.observe(&s2.id, 1, t(-300));
         h2.observe(&s2.id, 9, t(-10));
         assert_eq!(
-            kinds(&container_findings(&s2, &[], &h2, t(0))),
+            kinds(&container_findings(&s2, &[], &[], &h2, t(0))),
             vec![FindingKind::RestartLoop]
         );
     }
@@ -623,7 +764,7 @@ mod tests {
         let mut h = RestartHistory::default();
         h.observe(&s.id, 0, t(-200));
         h.observe(&s.id, 4, t(-5));
-        let f = container_findings(&s, &[], &h, t(0));
+        let f = container_findings(&s, &[], &[], &h, t(0));
         assert_eq!(f[0].short, "restarting ×4");
     }
 
@@ -735,7 +876,7 @@ mod tests {
         let mut h = RestartHistory::default();
         h.observe(&s.id, 0, t(-100));
         h.observe(&s.id, 5, t(-1));
-        let f = container_findings(&s, &[], &h, t(0));
+        let f = container_findings(&s, &[], &[], &h, t(0));
         assert_eq!(
             kinds(&f),
             vec![
@@ -826,7 +967,7 @@ mod tests {
         for id in store.by_kind(&backend(), ResourceKind::Container) {
             let snap = store.get(&id).unwrap();
             let stats = store.stats(&id);
-            let f = container_findings(&snap, &stats, &history, now);
+            let f = container_findings(&snap, &stats, &[], &history, now);
             let name = snap.name.as_str();
             if name.ends_with("redis-1") {
                 assert_eq!(worst(&f).unwrap().kind, FindingKind::OomKilled);
@@ -841,5 +982,116 @@ mod tests {
             seen += 1;
         }
         assert_eq!(seen, 5);
+    }
+
+    fn lc(secs: i64, kind: LifecycleKind, exit_code: Option<i64>) -> LifecycleEvent {
+        LifecycleEvent {
+            at: t(secs),
+            kind,
+            exit_code,
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn child_process_oom_events_detect_running_oom_clear_on_restart_and_dedup() {
+        let s = snap(
+            Health::Running,
+            json!({
+                "started_at": t(-100).to_string(),
+                "mem_limit_bytes": 64 * MB,
+            }),
+        );
+        let events = [lc(-30, LifecycleKind::Oom, None)];
+        let f = container_findings(
+            &s,
+            &[sample(t(-20), 60 * MB)],
+            &events,
+            &RestartHistory::default(),
+            t(0),
+        );
+        assert_eq!(kinds(&f), vec![FindingKind::OomKilled]);
+        assert_eq!(f[0].severity, Severity::Error);
+        assert_eq!(f[0].short, "process OOM");
+        assert!(f[0].title.contains("inside this container"));
+        assert!(f[0].evidence[0].contains("Last OOM kill"));
+        assert!(has_recent_oom(&s, &events));
+
+        // Multiple child OOMs show count; older than 24h downgrades to Warning.
+        let many = [
+            lc(-26 * 3600, LifecycleKind::Oom, None),
+            lc(-25 * 3600, LifecycleKind::Oom, None),
+        ];
+        let old_snap = snap(
+            Health::Running,
+            json!({"started_at": t(-30 * 3600).to_string()}),
+        );
+        let f = container_findings(&old_snap, &[], &many, &RestartHistory::default(), t(0));
+        assert_eq!(f[0].short, "OOM ×2");
+        assert_eq!(f[0].severity, Severity::Warning);
+
+        // Once the container restarts after the OOM event, the old event is ignored.
+        let restarted = snap(
+            Health::Running,
+            json!({"started_at": t(0).to_string(), "mem_limit_bytes": 64 * MB}),
+        );
+        assert!(
+            container_findings(&restarted, &[], &events, &RestartHistory::default(), t(5))
+                .is_empty()
+        );
+        assert!(!has_recent_oom(&restarted, &events));
+
+        // When both State.OOMKilled and an OOM event exist, only one OomKilled finding is emitted.
+        let exited = snap(
+            Health::Exited {
+                code: 137,
+                oom: true,
+            },
+            json!({"oom_killed": true, "started_at": t(-100).to_string()}),
+        );
+        let f = container_findings(&exited, &[], &events, &RestartHistory::default(), t(0));
+        assert_eq!(kinds(&f), vec![FindingKind::OomKilled]);
+        assert_eq!(f[0].short, "OOM killed");
+    }
+
+    #[test]
+    fn lifecycle_events_detect_immediate_restart_loop_and_ignore_clean_exits() {
+        let running = snap(Health::Running, json!({"restart_count": 0}));
+        let dies = [
+            lc(-180, LifecycleKind::Die, Some(1)),
+            lc(-120, LifecycleKind::Die, Some(2)),
+            lc(-30, LifecycleKind::Die, Some(137)),
+            // Paired restart within 2s of Die(-30) must not double-count.
+            lc(-29, LifecycleKind::Restart, None),
+        ];
+        let f = container_findings(&running, &[], &dies, &RestartHistory::default(), t(0));
+        assert_eq!(kinds(&f), vec![FindingKind::RestartLoop]);
+        assert_eq!(f[0].short, "restarting ×3");
+        assert!(
+            f[0].evidence
+                .contains(&"3 restarts in the last 10 minutes".to_string())
+        );
+        assert!(f[0].evidence.contains(&"Last exit code: 137".to_string()));
+
+        // Clean exits (0 and 143) do not count toward RestartLoop.
+        let clean = [
+            lc(-180, LifecycleKind::Die, Some(0)),
+            lc(-120, LifecycleKind::Die, Some(143)),
+            lc(-60, LifecycleKind::Die, Some(0)),
+        ];
+        assert!(
+            container_findings(&running, &[], &clean, &RestartHistory::default(), t(0)).is_empty()
+        );
+
+        // Three unpaired Restart events within 10 minutes also trigger RestartLoop; old ones don't.
+        let restarts = [
+            lc(-700, LifecycleKind::Restart, None),
+            lc(-200, LifecycleKind::Restart, None),
+            lc(-100, LifecycleKind::Restart, None),
+            lc(-20, LifecycleKind::Restart, None),
+        ];
+        let f = container_findings(&running, &[], &restarts, &RestartHistory::default(), t(0));
+        assert_eq!(kinds(&f), vec![FindingKind::RestartLoop]);
+        assert_eq!(f[0].short, "restarting ×3");
     }
 }

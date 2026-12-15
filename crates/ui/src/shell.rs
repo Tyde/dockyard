@@ -254,6 +254,10 @@ impl Shell {
                     Some(StoreChange::Stats(_)) => stats = true,
                     Some(StoreChange::Exec(_) | StoreChange::CommandDone(_)) => {}
                     Some(StoreChange::Logs(_)) => logs = true,
+                    Some(StoreChange::Lifecycle(_)) => {
+                        resources = true;
+                        break;
+                    }
                     _ => {
                         resources = true;
                         break;

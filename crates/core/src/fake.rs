@@ -12,8 +12,8 @@ use tokio::sync::mpsc;
 use crate::backend::Backend;
 use crate::command::{Command, CommandEnvelope, ProjectRef};
 use crate::event::{
-    BackendError, BackendEvent, ConnState, EventSink, LogLine, ResourceSnapshot, SinkClosed,
-    StatsSample,
+    BackendError, BackendEvent, ConnState, EventSink, LifecycleEvent, LogLine, ResourceSnapshot,
+    SinkClosed, StatsSample,
 };
 use crate::health::Health;
 use crate::ids::{BackendId, ExecSessionId, ResourceId, ResourceKind};
@@ -44,6 +44,8 @@ pub struct FakeBackendData {
     pub logs: Vec<FakeLog>,
     #[serde(default)]
     pub stats: Vec<FakeStats>,
+    #[serde(default)]
+    pub lifecycle: Vec<FakeLifecycle>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -56,6 +58,12 @@ pub struct FakeLog {
 pub struct FakeStats {
     pub resource: ResourceId,
     pub samples: Vec<StatsSample>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FakeLifecycle {
+    pub resource: ResourceId,
+    pub event: LifecycleEvent,
 }
 
 /// Behaviour switches for [`FakeBackend`].
@@ -122,6 +130,11 @@ impl FakeBackend {
                 {
                     r.detail[key] = serde_json::Value::String(moved.to_string());
                 }
+            }
+        }
+        for entry in &mut self.data.lifecycle {
+            if let Ok(moved) = entry.event.at.checked_add(shift) {
+                entry.event.at = moved;
             }
         }
         self
@@ -393,6 +406,14 @@ impl FakeBackend {
             for sample in &s.samples {
                 events.send_lossy(BackendEvent::Stats(s.resource.clone(), sample.clone()));
             }
+        }
+        for entry in &self.data.lifecycle {
+            events
+                .send(BackendEvent::Lifecycle(
+                    entry.resource.clone(),
+                    entry.event.clone(),
+                ))
+                .await?;
         }
         Ok(())
     }
@@ -1191,5 +1212,40 @@ mod tests {
         let before = h.store.stats(&api).len();
         tokio::time::sleep(Duration::from_millis(3500)).await;
         assert_eq!(h.store.stats(&api).len(), before + 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replays_lifecycle_events_and_shifts_timestamps() {
+        let mut fake = FakeBackend::mockup(FakeOptions::default()).remove(0);
+        let api = fake
+            .data()
+            .resources
+            .iter()
+            .find(|r| r.name == "dev-stack-api-1")
+            .unwrap()
+            .id
+            .clone();
+        fake.data.lifecycle.push(FakeLifecycle {
+            resource: api.clone(),
+            event: LifecycleEvent {
+                at: "2026-12-10T23:16:00Z".parse().unwrap(),
+                kind: crate::event::LifecycleKind::Oom,
+                exit_code: None,
+                detail: None,
+            },
+        });
+        let now: jiff::Timestamp = "2026-12-20T00:00:00Z".parse().unwrap();
+        let fake = fake.with_recent_times(now);
+        let store = Store::new(StoreConfig::default());
+        let (sink, rx) = EventSink::channel(512);
+        let (_tx, commands) = mpsc::channel(8);
+        tokio::spawn(pump(store.clone(), rx));
+        tokio::spawn(async move { fake.run(sink, commands).await });
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        let events = store.lifecycle(&api);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, crate::event::LifecycleKind::Oom);
+        assert!(events[0].at > "2026-12-19T00:00:00Z".parse().unwrap());
     }
 }

@@ -18,8 +18,8 @@ pub mod store;
 pub use backend::Backend;
 pub use command::{Command, CommandEnvelope, ExecOpts, LogOpts, ManifestRef, ProjectRef};
 pub use event::{
-    BackendError, BackendEvent, ComposeFile, ConnState, EventSink, LogLevel, LogLine, LogStream,
-    ResourceSnapshot, SinkClosed, StatsSample,
+    BackendError, BackendEvent, ComposeFile, ConnState, EventSink, LifecycleEvent, LifecycleKind,
+    LogLevel, LogLine, LogStream, ResourceSnapshot, SinkClosed, StatsSample,
 };
 pub use fake::{FakeBackend, FakeError, FakeOptions};
 pub use health::{Health, HealthClass};

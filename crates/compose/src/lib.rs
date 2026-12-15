@@ -122,8 +122,7 @@ impl Provider for Services {
             let file_limit = dockyard_diagnostics::memory_limit_bytes(value);
             let oom = containers.iter().any(|child| {
                 doc.store.get(child).is_some_and(|c| {
-                    (matches!(c.health, Health::Exited { oom: true, .. })
-                        || c.detail["oom_killed"].as_bool() == Some(true))
+                    dockyard_diagnostics::has_recent_oom(&c, &doc.store.lifecycle(child))
                         && c.detail["mem_limit_bytes"]
                             .as_u64()
                             .is_none_or(|limit| Some(limit) == file_limit)
@@ -267,5 +266,58 @@ mod tests {
         assert!(
             output.gutters.is_empty() && output.inlays.is_empty() && output.diagnostics.is_empty()
         );
+    }
+
+    #[test]
+    fn running_container_lifecycle_oom_triggers_compose_fix_and_clears_on_restart() {
+        let store = Store::new(Default::default());
+        let backend = FakeBackend::mockup(Default::default()).remove(0);
+        for snapshot in &backend.data().resources {
+            store.apply(BackendEvent::Upsert(snapshot.clone()));
+        }
+        let api = store
+            .by_kind(&backend.id(), dockyard_core::ResourceKind::Container)
+            .into_iter()
+            .find(|id| store.get(id).is_some_and(|s| s.name == "dev-stack-api-1"))
+            .unwrap();
+        let mut api_snap = store.get(&api).unwrap();
+        api_snap.detail["mem_limit_bytes"] = (64_u64 * 1024 * 1024).into();
+        api_snap.detail["started_at"] = "2026-12-10T23:15:50Z".into();
+        store.apply(BackendEvent::Upsert(api_snap.clone()));
+        store.apply(BackendEvent::Lifecycle(
+            api.clone(),
+            dockyard_core::LifecycleEvent {
+                at: "2026-12-10T23:16:00Z".parse().unwrap(),
+                kind: dockyard_core::LifecycleKind::Oom,
+                exit_code: None,
+                detail: None,
+            },
+        ));
+
+        let source = "name: dev-stack\nservices:\n  api:\n    mem_limit: 64m\n";
+        let mut syntax = Syntax::new(Language::Yaml);
+        syntax.highlight(source);
+        let mappings = syntax.mappings(source);
+        let doc = Document {
+            source,
+            mappings: &mappings,
+            store: &store,
+            backend: &backend.id(),
+        };
+        let mut decorations = Decorations::default();
+        DemoServices.provide(&doc, &mut decorations);
+        assert_eq!(decorations.diagnostics.len(), 1);
+        assert!(decorations.diagnostics[0].message.contains("OOM kill"));
+        assert_eq!(
+            decorations.diagnostics[0].fix.as_ref().unwrap().replacement,
+            "128m"
+        );
+
+        // Newer started_at clears the older lifecycle OOM.
+        api_snap.detail["started_at"] = "2026-12-10T23:17:00Z".into();
+        store.apply(BackendEvent::Upsert(api_snap));
+        let mut cleared = Decorations::default();
+        DemoServices.provide(&doc, &mut cleared);
+        assert!(cleared.diagnostics.is_empty());
     }
 }

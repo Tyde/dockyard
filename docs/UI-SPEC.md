@@ -32,9 +32,10 @@ The sections below this summary describe the target design. Use the Phase 2 chec
   Compose tab can use the optional YAML language server.
 - Container Start, Stop and Restart require confirmation. Exec shell attaches an interactive
   `/bin/sh`. Logs support service chips, text filtering and pause or resume of automatic following.
-  Docker log levels come from the line text (Postgres, logfmt, JSON, bracketed words), not from
-  the stream, so plain stderr is not an error. A leading timestamp that repeats the row time is hidden.
-- Container diagnostics replace the tree status with a short label (`OOM killed`,
+  Docker log levels come from the line text (Postgres, logfmt, JSON including Pino numeric levels,
+  zerolog codes, bracketed words), not from the stream, so plain stderr is not an error. A leading
+  timestamp that repeats the row time is hidden.
+- Container diagnostics replace the tree status with a short label (`OOM killed`, `process OOM`,
   `restarting ×6`, `unhealthy`, `memory 94%`) and are searchable. The inspector shows up to
   three cards for the selected container. Otherwise it shows the worst problem among the
   selection's containers, or the worst current error elsewhere, with a link to that container.
