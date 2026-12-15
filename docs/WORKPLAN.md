@@ -23,13 +23,13 @@ and `git log -5 --oneline` for newer work. The workflow file exists but there is
   with file and line. Rows select the container or jump to the issue. The Problems header does
   not list shell tabs; use Logs or the Terminal strip icon to return to a shell.
 - **SSH YAML tabs** follow the JetBrains preview-tab model: one preview tab, pinned tabs up to
-  ten, staleness banners instead of closing. The store has a single Compose inbox, so starting
-  a fetch interrupts another tab's pending fetch, which then asks for Reload YAML. A per-command
-  inbox in `core` would remove that limit.
+  ten, staleness banners instead of closing. `Store` now keeps a per-command Compose inbox
+  (with concurrent backend reads) so loading one SSH YAML tab no longer interrupts another.
 - **Polish after a real-host review (2026-12-12)**: log levels are detected from text, old
-  exits no longer fill the inspector, and remote YAML uses one tab row. Rocky was unreachable,
-  so the remote tab row and real log colours were checked by tests only. `--fake` shifts fixture
-  start and finish times to launch time so the demo exits stay recent.
+  exits no longer fill the inspector, and remote YAML uses one tab row. Rocky was unreachable
+  both on 2026-12-12 and on 2026-12-15 when checking `791362f`, so the remote tab row and real
+  log colours remain checked by tests only. `--fake` shifts fixture start and finish times to
+  launch time so the demo exits stay recent.
 - **Suggested next step, pending user direction**: the deferred Docker event contract for
   `oom`, `die` and `restart` with timestamps, so restart loops and child-process OOM kills are
   detected without waiting for repeated snapshots.

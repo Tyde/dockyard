@@ -73,7 +73,7 @@ const EXEC_LIMIT: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
 struct Inner {
-    compose: Option<(CommandId, Vec<ComposeFile>)>,
+    compose: HashMap<CommandId, Vec<ComposeFile>>,
     exec: HashMap<ExecSessionId, ExecBatch>,
     resources: HashMap<ResourceId, ResourceSnapshot>,
     first_seen: HashMap<ResourceId, u64>,
@@ -321,10 +321,8 @@ impl Store {
                     }
                 }
                 BackendEvent::ComposeFiles(id, files) => {
-                    // The following CommandDone wakes the view. Ignore superseded reads.
-                    if let Some((request, slot)) = &mut g.compose
-                        && *request == id
-                    {
+                    // The following CommandDone wakes the view. Ignore unwatched reads.
+                    if let Some(slot) = g.compose.get_mut(&id) {
                         *slot = files;
                     }
                 }
@@ -475,17 +473,19 @@ impl Store {
         out
     }
 
-    /// Only keep a response for the current editor request.
+    /// Register a per-command inbox before dispatching ReadCompose so its files are retained.
     pub fn watch_compose(&self, id: CommandId) {
-        self.inner.write().compose = Some((id, Vec::new()));
+        self.inner.write().compose.insert(id, Vec::new());
     }
+
+    /// Consume and return the Compose files buffered for `id`, if any.
     pub fn take_compose(&self, id: CommandId) -> Vec<ComposeFile> {
-        self.inner
-            .write()
-            .compose
-            .take_if(|(request, _)| *request == id)
-            .map(|(_, files)| files)
-            .unwrap_or_default()
+        self.inner.write().compose.remove(&id).unwrap_or_default()
+    }
+
+    /// Discard a watched Compose inbox without consuming its files.
+    pub fn forget_compose(&self, id: CommandId) {
+        self.inner.write().compose.remove(&id);
     }
 
     pub fn command_result(&self, id: CommandId) -> Option<Result<(), BackendError>> {
@@ -1142,5 +1142,66 @@ mod exec_tests {
         store.watch_exec(id);
         store.apply(BackendEvent::ExecOutput(id, vec![0; EXEC_LIMIT + 1]));
         assert!(matches!(store.take_exec(id).unwrap().closed, Some(Err(_))));
+    }
+}
+
+#[cfg(test)]
+mod compose_tests {
+    use super::*;
+
+    fn file(path: &str, source: &str) -> ComposeFile {
+        ComposeFile {
+            path: path.into(),
+            source: Ok(source.into()),
+        }
+    }
+
+    #[test]
+    fn per_command_inboxes_handle_concurrent_fetches_and_cleanup() {
+        let store = Store::new(StoreConfig::default());
+        store.watch_compose(CommandId(1));
+        store.watch_compose(CommandId(2));
+        store.apply(BackendEvent::ComposeFiles(
+            CommandId(2),
+            vec![file("/b/compose.yaml", "b")],
+        ));
+        store.apply(BackendEvent::ComposeFiles(
+            CommandId(1),
+            vec![file("/a/compose.yaml", "a")],
+        ));
+
+        assert_eq!(
+            store.take_compose(CommandId(1)),
+            vec![file("/a/compose.yaml", "a")]
+        );
+        assert_eq!(
+            store.take_compose(CommandId(2)),
+            vec![file("/b/compose.yaml", "b")]
+        );
+        assert!(store.take_compose(CommandId(1)).is_empty());
+        assert!(store.take_compose(CommandId(2)).is_empty());
+
+        store.apply(BackendEvent::ComposeFiles(
+            CommandId(3),
+            vec![file("/c/compose.yaml", "c")],
+        ));
+        assert!(store.take_compose(CommandId(3)).is_empty());
+
+        store.watch_compose(CommandId(4));
+        store.watch_compose(CommandId(5));
+        store.forget_compose(CommandId(4));
+        store.apply(BackendEvent::ComposeFiles(
+            CommandId(4),
+            vec![file("/d/compose.yaml", "d")],
+        ));
+        store.apply(BackendEvent::ComposeFiles(
+            CommandId(5),
+            vec![file("/e/compose.yaml", "e")],
+        ));
+        assert!(store.take_compose(CommandId(4)).is_empty());
+        assert_eq!(
+            store.take_compose(CommandId(5)),
+            vec![file("/e/compose.yaml", "e")]
+        );
     }
 }

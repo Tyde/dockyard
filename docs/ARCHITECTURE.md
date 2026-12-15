@@ -228,8 +228,10 @@ If the server is absent or exits, the editor keeps local highlighting and diagno
   512 bytes).
 - Phase 2 SSH Compose previews add `ReadCompose(ResourceId)` for a Compose project and
   `ComposeFiles(CommandId, Vec<ComposeFile>)` before `CommandDone`. Each file carries its
-  path and either UTF-8 source or an error. The store accepts only the current request
-  and releases its response when consumed. New selections supersede pending requests.
+  path and either UTF-8 source or an error. The store keeps a per-command Compose inbox keyed
+  by `CommandId` (with additive `forget_compose(CommandId)`) and releases each response when
+  consumed. `DockerBackend` runs concurrent `ReadCompose` tasks (bounded to 4 simultaneous reads)
+  instead of superseding previous requests, so loading one SSH YAML tab does not interrupt another.
   Remote content stays in memory and is excluded from debug output and the language server.
   The backend resolves ordered YAML paths from Compose config file and working directory
   labels. It accepts up to 12 files of 1 MiB each. Ordinary paths go to a fixed SSH script

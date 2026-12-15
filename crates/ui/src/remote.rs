@@ -137,7 +137,7 @@ impl Preview {
         if index >= self.tabs.len() {
             return;
         }
-        store.take_compose(self.tabs.remove(index).request);
+        store.forget_compose(self.tabs.remove(index).request);
         match self.active {
             Some(a) if a == index => {
                 self.active = None;
@@ -152,17 +152,10 @@ impl Preview {
         }
     }
 
-    /// Sends a fresh ReadCompose for one tab. The store keeps a single inbox, so any other
-    /// tab still waiting loses its answer and must be reloaded by the user.
+    /// Sends a fresh ReadCompose for one tab without disturbing other pending tabs.
     fn fetch(&mut self, store: &Store, index: usize) {
-        for (i, other) in self.tabs.iter_mut().enumerate() {
-            if i != index && other.pending {
-                other.pending = false;
-                other.errors.push("Interrupted by another request.".into());
-            }
-        }
         let p = &mut self.tabs[index];
-        store.take_compose(p.request);
+        store.forget_compose(p.request);
         let Some(version) = store.first_seen_version(&p.id) else {
             return;
         };
@@ -177,7 +170,7 @@ impl Preview {
             id: p.request,
             cmd: Command::ReadCompose(p.id.clone()),
         }) {
-            store.take_compose(p.request);
+            store.forget_compose(p.request);
             p.pending = false;
             p.unsent = true;
             p.errors
@@ -213,7 +206,7 @@ impl Preview {
             editor: None,
         };
         let index = if let Some(i) = self.tabs.iter().position(|p| !p.pinned) {
-            store.take_compose(self.tabs[i].request);
+            store.forget_compose(self.tabs[i].request);
             self.tabs[i] = tab;
             i
         } else {
@@ -244,7 +237,7 @@ impl Preview {
                 if p.pending {
                     p.pending = false;
                     p.errors.push("The files could not be loaded.".into());
-                    store.take_compose(p.request);
+                    store.forget_compose(p.request);
                 }
                 continue;
             }
@@ -813,5 +806,110 @@ mod tests {
         f.send(Message::Close(0));
         assert_eq!(f.preview.tabs.len(), 1);
         assert_eq!(f.preview.tabs[0].id, other);
+    }
+
+    #[test]
+    fn two_concurrent_fetches_both_complete_without_interrupting_each_other() {
+        let mut f = fixture();
+        let a = f.add_project("a");
+        let b = f.add_project("b");
+
+        f.preview.select(&f.store, &a);
+        let req_a = f.rx.try_recv().unwrap().id;
+        f.send(Message::Pin(0));
+
+        f.preview.select(&f.store, &b);
+        let req_b = f.rx.try_recv().unwrap().id;
+        assert_ne!(req_a, req_b);
+        assert_eq!(f.preview.tabs.len(), 2);
+        assert!(f.preview.tabs[0].pending);
+        assert!(f.preview.tabs[0].errors.is_empty());
+        assert!(f.preview.tabs[1].pending);
+        assert!(f.preview.tabs[1].errors.is_empty());
+
+        // B completes first; A stays pending without errors.
+        f.store.apply(BackendEvent::ComposeFiles(
+            req_b,
+            vec![ComposeFile {
+                path: "/b/compose.yml".into(),
+                source: Ok("services:\n  web: {}\n".into()),
+            }],
+        ));
+        f.store.apply(BackendEvent::CommandDone(req_b, Ok(())));
+        f.preview.refresh(&f.store, false);
+
+        assert!(!f.preview.tabs[1].pending);
+        assert!(f.preview.tabs[1].errors.is_empty());
+        assert_eq!(
+            f.preview.tabs[1].editor.as_ref().unwrap().tab_names(),
+            ["/b/compose.yml"]
+        );
+        assert!(f.preview.tabs[0].pending);
+        assert!(f.preview.tabs[0].errors.is_empty());
+
+        // A completes second; both tabs have their own files.
+        f.store.apply(BackendEvent::ComposeFiles(
+            req_a,
+            vec![ComposeFile {
+                path: "/a/compose.yml".into(),
+                source: Ok("services:\n  api: {}\n".into()),
+            }],
+        ));
+        f.store.apply(BackendEvent::CommandDone(req_a, Ok(())));
+        f.preview.refresh(&f.store, false);
+
+        assert!(!f.preview.tabs[0].pending);
+        assert!(f.preview.tabs[0].errors.is_empty());
+        assert_eq!(
+            f.preview.tabs[0].editor.as_ref().unwrap().tab_names(),
+            ["/a/compose.yml"]
+        );
+        assert_eq!(
+            f.preview.tabs[1].editor.as_ref().unwrap().tab_names(),
+            ["/b/compose.yml"]
+        );
+    }
+
+    #[test]
+    fn replacing_or_closing_one_pending_tab_keeps_other_pending_fetch_alive() {
+        let mut f = fixture();
+        let a = f.add_project("a");
+        let b = f.add_project("b");
+        let c = f.add_project("c");
+
+        f.preview.select(&f.store, &a);
+        let req_a = f.rx.try_recv().unwrap().id;
+        f.send(Message::Pin(0));
+
+        f.preview.select(&f.store, &b);
+        let req_b = f.rx.try_recv().unwrap().id;
+
+        // Selecting C replaces the unpinned preview tab B while A stays pending.
+        f.preview.select(&f.store, &c);
+        let req_c = f.rx.try_recv().unwrap().id;
+        assert_eq!(f.preview.tabs.len(), 2);
+        assert!(f.preview.tabs[0].pending);
+        assert!(f.preview.tabs[0].errors.is_empty());
+        assert!(f.preview.tabs[1].pending);
+        assert!(f.preview.tabs[1].errors.is_empty());
+
+        // Late files for replaced tab B are ignored by its discarded inbox.
+        f.store.apply(BackendEvent::ComposeFiles(
+            req_b,
+            vec![ComposeFile {
+                path: "/b/compose.yml".into(),
+                source: Ok("services:\n  b: {}\n".into()),
+            }],
+        ));
+        assert!(f.store.take_compose(req_b).is_empty());
+
+        f.answer(req_a);
+        f.answer(req_c);
+        assert!(!f.preview.tabs[0].pending);
+        assert!(f.preview.tabs[0].errors.is_empty());
+        assert!(f.preview.tabs[0].editor.is_some());
+        assert!(!f.preview.tabs[1].pending);
+        assert!(f.preview.tabs[1].errors.is_empty());
+        assert!(f.preview.tabs[1].editor.is_some());
     }
 }

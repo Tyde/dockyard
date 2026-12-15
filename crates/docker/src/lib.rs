@@ -7,7 +7,9 @@ mod exec;
 mod mapping;
 mod streams;
 
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+
+const MAX_CONCURRENT_READS: usize = 4;
 
 use async_trait::async_trait;
 use bollard::{
@@ -111,6 +113,7 @@ impl DockerBackend {
         .map_err(reason)?;
         let (finished, mut exits) = mpsc::channel::<exec::Finished>(32);
         let mut reads = tokio::task::JoinSet::new();
+        let read_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_READS));
         state.connected_at = Some(tokio::time::Instant::now());
         loop {
             tokio::select! {
@@ -120,31 +123,40 @@ impl DockerBackend {
                         sink.send(BackendEvent::ExecClosed(id,result)).await.map_err(reason)?;
                     }
                 }
-                Some(response) = reads.join_next() => {
-                    let Some(id) = state.read.take() else { continue };
-                    let result = match response {
+                Some(response) = reads.join_next_with_id() => {
+                    let (task_id, result) = match response {
+                        Ok((task_id, files)) => (task_id, Ok(files)),
+                        Err(err) => (err.id(), Err(())),
+                    };
+                    let Some(id) = state.reads.remove(&task_id) else {
+                        continue;
+                    };
+                    let result = match result {
                         Ok(files) => {
-                            sink.send(BackendEvent::ComposeFiles(id, files)).await.map_err(reason)?;
+                            sink.send(BackendEvent::ComposeFiles(id, files))
+                                .await
+                                .map_err(reason)?;
                             Ok(())
                         }
-                        Err(_) => Err(BackendError::Failed("Compose file reader stopped".into())),
+                        Err(()) => Err(BackendError::Failed("Compose file reader stopped".into())),
                     };
-                    sink.send(BackendEvent::CommandDone(id, result)).await.map_err(reason)?;
+                    sink.send(BackendEvent::CommandDone(id, result))
+                        .await
+                        .map_err(reason)?;
                 }
                 envelope = commands.recv() => {
                     let Some(envelope) = envelope else { return Ok(()) };
                     let result = if let Command::ReadCompose(project) = envelope.cmd {
-                        if let Some(old) = state.read.take() {
-                            // Drop the previous task and its SSH child before starting a new read.
-                            reads = tokio::task::JoinSet::new();
-                            let error = BackendError::Failed("Another stack was selected".into());
-                            sink.send(BackendEvent::CommandDone(old, Err(error))).await.map_err(reason)?;
-                        }
                         let host = self.host().unwrap_or_default();
                         match compose_files::Request::new(host, &project, &state.inventory) {
                             Ok(request) => {
-                                state.read = Some(envelope.id);
-                                reads.spawn(request.read(docker.clone()));
+                                let permits = Arc::clone(&read_permits);
+                                let client = docker.clone();
+                                let handle = reads.spawn(async move {
+                                    let _permit = permits.acquire_owned().await.ok();
+                                    request.read(client).await
+                                });
+                                state.reads.insert(handle.id(), envelope.id);
                                 continue;
                             }
                             Err(error) => Err(error),
@@ -209,16 +221,17 @@ impl Backend for DockerBackend {
             {
                 delay = Duration::from_secs(1);
             }
-            if let Some(id) = state.read.take()
-                && sink
+            for (_, id) in state.reads.drain() {
+                if sink
                     .send(BackendEvent::CommandDone(
                         id,
                         Err(BackendError::Disconnected),
                     ))
                     .await
                     .is_err()
-            {
-                return;
+                {
+                    return;
+                }
             }
             for (id, session) in state.execs.drain() {
                 drop(session);
@@ -375,7 +388,7 @@ impl Drop for Worker {
 
 #[derive(Default)]
 struct Session {
-    read: Option<dockyard_core::CommandId>,
+    reads: HashMap<tokio::task::Id, dockyard_core::CommandId>,
     connected_at: Option<tokio::time::Instant>,
     inventory: HashMap<ResourceId, ResourceSnapshot>,
     stats: HashMap<ResourceId, Worker>,
