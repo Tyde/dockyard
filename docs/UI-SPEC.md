@@ -84,6 +84,12 @@ The sections below this summary describe the target design. Use the Phase 2 chec
   host-port collision checks, sensitive env masking & URL service detection), Compose Specification
   docs, cross-file jump links, overlapping diagnostics with quick fixes, and cached OCI/Docker Hub
   image tag lookup (simulated offline in `--fake`) with clickable tag update buttons.
+- Compose diagnostics also flag host-port collisions (intra-file and against running containers),
+  unpinned `:latest` or implicit-latest image tags, stale local image tags (`stale image` warning in
+  the tree, inspector, Problems panel, and Compose editor when a running container uses an older
+  digest than the current local tag), `depends_on` `service_healthy` conditions targeting services
+  without health checks (offering a `Change condition to service_started` quick fix), and published
+  services with `restart: always` or `unless-stopped` that lack a `healthcheck:`.
 - Project and branch menus, host switching inside the window, Files, image builds and Kubernetes controls remain design goals.
 
 ## Core rule

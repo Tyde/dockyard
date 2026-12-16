@@ -69,138 +69,176 @@ impl Provider for Services {
     fn provide(&self, doc: &Document<'_>, output: &mut Decorations) {
         let model = Project::parse(doc, self.directory.as_deref());
         let project_name = self.project_override.as_deref().or(model.name.as_deref());
-        let Some(project_name) = project_name else {
-            return;
-        };
-        let project = doc
-            .store
-            .by_kind(doc.backend, ResourceKind::ComposeProject)
-            .into_iter()
-            .find(|id| {
-                doc.store
-                    .get(id)
-                    .is_some_and(|snapshot| snapshot.name == project_name)
-            });
-        let Some(project) = project else { return };
-
-        if let Some(line) = model.services_line {
-            output.gutters.push(Gutter {
-                line,
-                target: project.clone(),
-            });
-        }
-        let services: std::collections::HashMap<_, _> = doc
-            .store
-            .children(&project)
-            .into_iter()
-            .filter(|id| id.kind == ResourceKind::ComposeService)
-            .filter_map(|id| {
-                doc.store
-                    .get(&id)
-                    .map(|service| (service.name.clone(), (id, service.health.clone())))
-            })
-            .collect();
-        // The gutter supports one navigation target per line. Flow-style
-        // mappings can put several services on a single line.
-        let mut lines = std::collections::HashSet::new();
-        let mut ambiguous = std::collections::HashSet::new();
-        for entry in &model.services {
-            if !lines.insert(entry.line) || Some(entry.line) == model.services_line {
-                ambiguous.insert(entry.line);
-            }
-        }
-        for entry in model.services {
-            if ambiguous.contains(&entry.line) {
-                continue;
-            }
-            let name = &entry.name;
-            let Some((service_id, health)) = services.get(name) else {
-                if !entry.optional
-                    && let Some(range) = model::key_range(doc.source, entry.line)
-                {
-                    output.diagnostics.push(Diagnostic {
-                        range,
-                        message: format!(
-                            "{name} drift · not deployed; Compose Up creates this service."
-                        ),
-                        fix: None,
-                    });
-                    output.diffs.push(DiffEntry {
-                        service: name.clone(),
-                        target: None,
-                        field: "service".into(),
-                        line: entry.line,
-                        file: "defined in Compose".into(),
-                        live: None,
-                        revert: None,
-                    });
-                }
-                continue;
-            };
-            output.gutters.push(Gutter {
-                line: entry.line,
-                target: service_id.clone(),
-            });
-            let drift_count = drift(doc, name, service_id, &entry, output);
-            let mut label = service_label(doc.store, service_id, health);
-            if drift_count > 0 {
-                let suffix = if drift_count == 1 {
-                    "1 diff".to_owned()
-                } else {
-                    format!("{drift_count} diffs")
-                };
-                label = format!("{label} · {suffix}");
-            }
-            let inlay_health = if drift_count > 0 && health.class() == HealthClass::Ok {
-                HealthClass::Warn
-            } else {
-                health.class()
-            };
-            output.inlays.push(Inlay {
-                line: entry.line,
-                text: label,
-                health: inlay_health,
-            });
-            let Some(value_range) = entry.memory_limit else {
-                continue;
-            };
-            let Some(value) = doc.source.get(value_range.clone()) else {
-                continue;
-            };
-            let containers = doc.store.children(service_id);
-            let peak = containers
-                .iter()
-                .filter_map(|child| doc.store.stats_peak_mem(child))
-                .max();
-            // An OOM kill stays on the container until it is recreated. Once the
-            // file's limit differs from the limit the container died with, the
-            // fix has been applied (or edited) and the kill no longer applies.
-            let file_limit = dockyard_diagnostics::memory_limit_bytes(value);
-            let oom = containers.iter().any(|child| {
-                doc.store.get(child).is_some_and(|c| {
-                    dockyard_diagnostics::has_recent_oom(&c, &doc.store.lifecycle(child))
-                        && c.detail["mem_limit_bytes"]
-                            .as_u64()
-                            .is_none_or(|limit| Some(limit) == file_limit)
+        let project = project_name.and_then(|name| {
+            doc.store
+                .by_kind(doc.backend, ResourceKind::ComposeProject)
+                .into_iter()
+                .find(|id| {
+                    doc.store
+                        .get(id)
+                        .is_some_and(|snapshot| snapshot.name == name)
                 })
-            });
-            let found = if oom {
-                dockyard_diagnostics::memory_limit_after_oom(value, peak)
-            } else {
-                peak.and_then(|peak| dockyard_diagnostics::memory_limit(value, peak))
-            };
-            let Some((message, replacement)) = found else {
-                continue;
-            };
-            output.diagnostics.push(Diagnostic {
-                range: value_range,
-                message: format!("{name} · {message}"),
-                fix: Some(QuickFix {
-                    title: format!("Set to {replacement}"),
-                    replacement,
-                }),
-            });
+        });
+
+        let mut service_ids: std::collections::HashMap<String, ResourceId> =
+            std::collections::HashMap::new();
+        if let Some(project) = &project {
+            if let Some(line) = model.services_line {
+                output.gutters.push(Gutter {
+                    line,
+                    target: project.clone(),
+                });
+            }
+            let services: std::collections::HashMap<_, _> = doc
+                .store
+                .children(project)
+                .into_iter()
+                .filter(|id| id.kind == ResourceKind::ComposeService)
+                .filter_map(|id| {
+                    doc.store
+                        .get(&id)
+                        .map(|service| (service.name.clone(), (id, service.health.clone())))
+                })
+                .collect();
+            for (svc_name, (id, _)) in &services {
+                service_ids.insert(svc_name.clone(), id.clone());
+            }
+            let images: Vec<_> = doc
+                .store
+                .by_kind(doc.backend, ResourceKind::Image)
+                .into_iter()
+                .filter_map(|id| doc.store.get(&id))
+                .collect();
+            // The gutter supports one navigation target per line. Flow-style
+            // mappings can put several services on a single line.
+            let mut lines = std::collections::HashSet::new();
+            let mut ambiguous = std::collections::HashSet::new();
+            for entry in &model.services {
+                if !lines.insert(entry.line) || Some(entry.line) == model.services_line {
+                    ambiguous.insert(entry.line);
+                }
+            }
+            for entry in &model.services {
+                if ambiguous.contains(&entry.line) {
+                    continue;
+                }
+                let name = &entry.name;
+                let Some((service_id, health)) = services.get(name) else {
+                    if !entry.optional
+                        && let Some(range) = model::key_range(doc.source, entry.line)
+                    {
+                        output.diagnostics.push(Diagnostic {
+                            range,
+                            message: format!(
+                                "{name} drift · not deployed; Compose Up creates this service."
+                            ),
+                            fix: None,
+                        });
+                        output.diffs.push(DiffEntry {
+                            service: name.clone(),
+                            target: None,
+                            field: "service".into(),
+                            line: entry.line,
+                            file: "defined in Compose".into(),
+                            live: None,
+                            revert: None,
+                        });
+                    }
+                    continue;
+                };
+                output.gutters.push(Gutter {
+                    line: entry.line,
+                    target: service_id.clone(),
+                });
+                let drift_count = drift(doc, name, service_id, entry, output);
+                let mut label = service_label(doc.store, service_id, health);
+                if drift_count > 0 {
+                    let suffix = if drift_count == 1 {
+                        "1 diff".to_owned()
+                    } else {
+                        format!("{drift_count} diffs")
+                    };
+                    label = format!("{label} · {suffix}");
+                }
+                let inlay_health = if drift_count > 0 && health.class() == HealthClass::Ok {
+                    HealthClass::Warn
+                } else {
+                    health.class()
+                };
+                output.inlays.push(Inlay {
+                    line: entry.line,
+                    text: label,
+                    health: inlay_health,
+                });
+                let containers = doc.store.children(service_id);
+                let has_image_drift = output
+                    .diffs
+                    .iter()
+                    .any(|d| d.service == *name && d.field == "image");
+                if !has_image_drift
+                    && let Some(image_range) = entry.image.clone()
+                    && let Some(raw_image) = doc.source.get(image_range.clone())
+                {
+                    let stale = containers.iter().any(|child| {
+                        doc.store.get(child).is_some_and(|c| {
+                            dockyard_diagnostics::stale_image_finding(&c, &images).is_some()
+                        })
+                    });
+                    if stale {
+                        let img = model::unquote(raw_image);
+                        output.diagnostics.push(Diagnostic {
+                            range: image_range,
+                            message: format!(
+                                "{name} · Deployed container runs an older image than local `{img}`; recreate {name} to apply it."
+                            ),
+                            fix: None,
+                        });
+                    }
+                }
+                let Some(value_range) = entry.memory_limit.clone() else {
+                    continue;
+                };
+                let Some(value) = doc.source.get(value_range.clone()) else {
+                    continue;
+                };
+                let peak = containers
+                    .iter()
+                    .filter_map(|child| doc.store.stats_peak_mem(child))
+                    .max();
+                // An OOM kill stays on the container until it is recreated. Once the
+                // file's limit differs from the limit the container died with, the
+                // fix has been applied (or edited) and the kill no longer applies.
+                let file_limit = dockyard_diagnostics::memory_limit_bytes(value);
+                let oom = containers.iter().any(|child| {
+                    doc.store.get(child).is_some_and(|c| {
+                        dockyard_diagnostics::has_recent_oom(&c, &doc.store.lifecycle(child))
+                            && c.detail["mem_limit_bytes"]
+                                .as_u64()
+                                .is_none_or(|limit| Some(limit) == file_limit)
+                    })
+                });
+                let found = if oom {
+                    dockyard_diagnostics::memory_limit_after_oom(value, peak)
+                } else {
+                    peak.and_then(|peak| dockyard_diagnostics::memory_limit(value, peak))
+                };
+                let Some((message, replacement)) = found else {
+                    continue;
+                };
+                output.diagnostics.push(Diagnostic {
+                    range: value_range,
+                    message: format!("{name} · {message}"),
+                    fix: Some(QuickFix {
+                        title: format!("Set to {replacement}"),
+                        replacement,
+                    }),
+                });
+            }
         }
+
+        provide_image_tag_diagnostics(doc, &model, output);
+        provide_port_collision_diagnostics(doc, &model, project_name, &service_ids, output);
+        provide_healthcheck_diagnostics(doc, &model, &service_ids, output);
     }
 
     fn hover(&self, doc: &Document<'_>, location: &YamlLocation) -> Option<HoverInfo> {
@@ -218,6 +256,305 @@ impl Provider for Services {
         } else {
             registry::live_lookup()
         })
+    }
+}
+
+fn provide_image_tag_diagnostics(doc: &Document<'_>, model: &Project, output: &mut Decorations) {
+    use dockyard_diagnostics::compose::{UnpinnedTag, unpinned_image_tag};
+    for entry in &model.services {
+        let Some(range) = entry.image.clone() else {
+            continue;
+        };
+        let Some(raw) = doc.source.get(range.clone()) else {
+            continue;
+        };
+        let Some((kind, cleaned)) = unpinned_image_tag(raw) else {
+            continue;
+        };
+        let message = match kind {
+            UnpinnedTag::ImplicitLatest => format!(
+                "{} · Image `{cleaned}` omits a tag and implicitly uses `:latest`; pin a specific version or digest.",
+                entry.name
+            ),
+            UnpinnedTag::ExplicitLatest => format!(
+                "{} · Image `{cleaned}` uses the mutable `:latest` tag; pin a specific version or digest.",
+                entry.name
+            ),
+        };
+        output.diagnostics.push(Diagnostic {
+            range,
+            message,
+            fix: None,
+        });
+    }
+}
+
+fn provide_port_collision_diagnostics(
+    doc: &Document<'_>,
+    model: &Project,
+    project_name: Option<&str>,
+    service_ids: &std::collections::HashMap<String, ResourceId>,
+    output: &mut Decorations,
+) {
+    use dockyard_diagnostics::compose::{live_container_bindings, parse_host_port_binding};
+
+    struct ParsedEntry<'a> {
+        svc_idx: usize,
+        svc_name: &'a str,
+        svc_line: usize,
+        range: Option<std::ops::Range<usize>>,
+        binding: dockyard_diagnostics::compose::HostPortBinding,
+    }
+
+    let mut parsed = Vec::new();
+    for (svc_idx, entry) in model.services.iter().enumerate() {
+        if entry.optional {
+            continue;
+        }
+        let Some(ports) = &entry.ports else {
+            continue;
+        };
+        let Some(entries) = &ports.entries else {
+            continue;
+        };
+        for (idx, raw) in entries.iter().enumerate() {
+            let Some(binding) = parse_host_port_binding(raw) else {
+                continue;
+            };
+            let range = ports
+                .entry_ranges
+                .get(idx)
+                .cloned()
+                .or_else(|| model::key_range(doc.source, ports.line));
+            parsed.push(ParsedEntry {
+                svc_idx,
+                svc_name: &entry.name,
+                svc_line: entry.line,
+                range,
+                binding,
+            });
+        }
+    }
+    if parsed.is_empty() {
+        return;
+    }
+
+    let live_containers: Vec<_> = doc
+        .store
+        .by_kind(doc.backend, ResourceKind::Container)
+        .into_iter()
+        .filter_map(|id| doc.store.get(&id))
+        .map(|c| {
+            let bindings = live_container_bindings(&c);
+            (c, bindings)
+        })
+        .filter(|(_, b)| !b.is_empty())
+        .collect();
+
+    for (i, item) in parsed.iter().enumerate() {
+        let Some(range) = item.range.clone() else {
+            continue;
+        };
+        let mut conflicts = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut push_conflict = |label: String| {
+            if seen.insert(label.clone()) {
+                conflicts.push(label);
+            }
+        };
+
+        for (j, other) in parsed.iter().enumerate() {
+            if i == j || !item.binding.conflicts_with(&other.binding) {
+                continue;
+            }
+            if item.svc_idx == other.svc_idx {
+                push_conflict("duplicate entry in this service".to_owned());
+            } else {
+                push_conflict(format!(
+                    "service {} (line {})",
+                    other.svc_name,
+                    other.svc_line + 1
+                ));
+            }
+        }
+
+        for (container, live_bindings) in &live_containers {
+            if service_ids
+                .get(item.svc_name)
+                .is_some_and(|sid| container.parent.as_ref() == Some(sid))
+            {
+                continue;
+            }
+            if project_name.is_some_and(|pn| {
+                container
+                    .labels
+                    .get("com.docker.compose.project")
+                    .map(String::as_str)
+                    == Some(pn)
+                    && container
+                        .labels
+                        .get("com.docker.compose.service")
+                        .map(String::as_str)
+                        == Some(item.svc_name)
+            }) {
+                continue;
+            }
+            if live_bindings
+                .iter()
+                .any(|lb| item.binding.conflicts_with(lb))
+            {
+                push_conflict(format!("running container {}", container.name));
+            }
+        }
+
+        if !conflicts.is_empty() {
+            output.diagnostics.push(Diagnostic {
+                range,
+                message: format!(
+                    "{} · Host port {} collides with {}.",
+                    item.svc_name,
+                    item.binding.display_port(),
+                    conflicts.join(", ")
+                ),
+                fix: None,
+            });
+        }
+    }
+}
+
+fn provide_healthcheck_diagnostics(
+    doc: &Document<'_>,
+    model: &Project,
+    service_ids: &std::collections::HashMap<String, ResourceId>,
+    output: &mut Decorations,
+) {
+    let service_by_name: std::collections::HashMap<&str, &model::Service> = model
+        .services
+        .iter()
+        .map(|s| (s.name.as_str(), s))
+        .collect();
+
+    for entry in &model.services {
+        for dep in &entry.depends_on {
+            let Some((cond, cond_range)) = &dep.condition else {
+                continue;
+            };
+            if cond != "service_healthy" {
+                continue;
+            }
+            let replacement = quote_like(doc.source.get(cond_range.clone()), "service_started");
+            match service_by_name.get(dep.target.as_str()) {
+                None => {
+                    let range = model::key_range(doc.source, dep.line)
+                        .unwrap_or_else(|| cond_range.clone());
+                    output.diagnostics.push(Diagnostic {
+                        range,
+                        message: format!(
+                            "{} · depends_on references unknown service `{}`.",
+                            entry.name, dep.target
+                        ),
+                        fix: None,
+                    });
+                }
+                Some(target) if target.healthcheck_disabled => {
+                    output.diagnostics.push(Diagnostic {
+                        range: cond_range.clone(),
+                        message: format!(
+                            "{} · depends_on `{}` waits for `service_healthy`, but `{}` disables its healthcheck.",
+                            entry.name, dep.target, target.name
+                        ),
+                        fix: Some(QuickFix {
+                            title: "Change condition to service_started".into(),
+                            replacement,
+                        }),
+                    });
+                }
+                Some(target)
+                    if !target.has_healthcheck
+                        && !service_has_live_healthcheck(
+                            doc.store,
+                            service_ids.get(&target.name),
+                        ) =>
+                {
+                    output.diagnostics.push(Diagnostic {
+                        range: cond_range.clone(),
+                        message: format!(
+                            "{} · depends_on `{}` waits for `service_healthy`, but `{}` has no `healthcheck:` configured.",
+                            entry.name, dep.target, target.name
+                        ),
+                        fix: Some(QuickFix {
+                            title: "Change condition to service_started".into(),
+                            replacement,
+                        }),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        if entry.optional || entry.has_healthcheck || entry.healthcheck_disabled {
+            continue;
+        }
+        let Some(restart_range) = entry.restart.clone() else {
+            continue;
+        };
+        let Some(restart_raw) = doc.source.get(restart_range) else {
+            continue;
+        };
+        if !dockyard_diagnostics::compose::is_always_on_restart(restart_raw) {
+            continue;
+        }
+        let has_published_ports = entry
+            .ports
+            .as_ref()
+            .is_some_and(|p| p.entries.as_ref().is_none_or(|e| !e.is_empty()));
+        if !has_published_ports
+            || service_has_live_healthcheck(doc.store, service_ids.get(&entry.name))
+        {
+            continue;
+        }
+        if let Some(range) = model::key_range(doc.source, entry.line) {
+            let policy = model::unquote(restart_raw).trim();
+            output.diagnostics.push(Diagnostic {
+                range,
+                message: format!(
+                    "{} · Published service with `restart: {policy}` has no `healthcheck:` configured.",
+                    entry.name
+                ),
+                fix: None,
+            });
+        }
+    }
+}
+
+fn service_has_live_healthcheck(store: &Store, service_id: Option<&ResourceId>) -> bool {
+    let Some(service_id) = service_id else {
+        return false;
+    };
+    store
+        .children(service_id)
+        .into_iter()
+        .filter(|id| id.kind == ResourceKind::Container)
+        .filter_map(|id| store.get(&id))
+        .any(|c| {
+            c.detail["health_status"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+                || matches!(
+                    c.health,
+                    Health::Healthy | Health::Starting | Health::Degraded { .. }
+                )
+        })
+}
+
+fn quote_like(existing: Option<&str>, value: &str) -> String {
+    let trimmed = existing.map(str::trim).unwrap_or_default();
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        format!("'{value}'")
+    } else if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        format!("\"{value}\"")
+    } else {
+        value.to_owned()
     }
 }
 
@@ -420,8 +757,25 @@ mod tests {
         };
         let mut output = Decorations::default();
         DemoServices.provide(&renamed_doc, &mut output);
+        assert!(output.gutters.is_empty() && output.inlays.is_empty());
         assert!(
-            output.gutters.is_empty() && output.inlays.is_empty() && output.diagnostics.is_empty()
+            !output
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("OOM kill"))
+        );
+        assert_eq!(output.diagnostics.len(), 2);
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("8080/tcp") && d.message.contains("dev-stack-api-1"))
+        );
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("3000/tcp") && d.message.contains("dev-stack-web-1"))
         );
     }
 
@@ -567,5 +921,240 @@ mod tests {
                 .any(|i| i.text.contains("2 diffs") && i.health == HealthClass::Warn)
         );
         assert!(!multi.diffs.iter().any(|d| d.service == "debug"));
+    }
+
+    #[test]
+    fn warns_on_unpinned_latest_and_implicit_latest_images() {
+        let store = Store::new(Default::default());
+        let backend = dockyard_core::BackendId("docker:test".into());
+        let source = concat!(
+            "name: demo\n",
+            "services:\n",
+            "  proxy:\n",
+            "    image: nginx\n",
+            "  app:\n",
+            "    image: \"ghcr.io/org/app:latest\"\n",
+            "  pinned:\n",
+            "    image: redis:7.4\n",
+            "  digest:\n",
+            "    image: busybox@sha256:1234\n",
+            "  templated:\n",
+            "    image: myorg/app:${TAG}\n",
+        );
+        let mut syntax = Syntax::new(Language::Yaml);
+        syntax.highlight(source);
+        let mappings = syntax.mappings(source);
+        let doc = Document {
+            source,
+            mappings: &mappings,
+            store: &store,
+            backend: &backend,
+        };
+        let out = Decorations::collect(&doc, [&Services::default() as &dyn Provider]);
+        assert_eq!(out.diagnostics.len(), 2);
+        assert!(out.diagnostics[0].message.contains("proxy"));
+        assert!(
+            out.diagnostics[0]
+                .message
+                .contains("implicitly uses `:latest`")
+        );
+        assert!(out.diagnostics[1].message.contains("app"));
+        assert!(out.diagnostics[1].message.contains("mutable `:latest`"));
+    }
+
+    #[test]
+    fn detects_intra_file_and_live_host_port_collisions() {
+        let backend_impl = FakeBackend::mockup(FakeOptions::default())
+            .into_iter()
+            .find(|b| b.id().0 == "docker:local")
+            .unwrap();
+        let store = Store::new(Default::default());
+        for resource in &backend_impl.data().resources {
+            store.apply(BackendEvent::Upsert(resource.clone()));
+        }
+
+        let source = concat!(
+            "name: other-stack\n",
+            "services:\n",
+            "  edge:\n",
+            "    image: nginx:1.27\n",
+            "    ports: [\"8080:80\", \"9000:9000\", \"9000:9001\"]\n",
+            "  admin:\n",
+            "    image: caddy:2.8\n",
+            "    ports:\n",
+            "      - \"9000:80\"\n",
+            "      - \"127.0.0.1:9090:80\"\n",
+            "  metrics:\n",
+            "    image: prom/prometheus:v2.53.0\n",
+            "    ports: [\"127.0.0.2:9090:9090\"]\n",
+            "  disabled:\n",
+            "    image: busybox:1.36\n",
+            "    ports: [\"8080:80\"]\n",
+            "    profiles: [debug]\n",
+        );
+        let mut syntax = Syntax::new(Language::Yaml);
+        syntax.highlight(source);
+        let mappings = syntax.mappings(source);
+        let doc = Document {
+            source,
+            mappings: &mappings,
+            store: &store,
+            backend: &backend_impl.id(),
+        };
+        let out = Decorations::collect(&doc, [&Services::default() as &dyn Provider]);
+        let port_diags: Vec<_> = out
+            .diagnostics
+            .iter()
+            .filter(|d| d.message.contains("Host port"))
+            .collect();
+        // edge: 8080 collides with dev-stack-api-1; edge 9000 (x2) collides with each other and admin;
+        // admin 9000 collides with edge. admin 127.0.0.1:9090 vs metrics 127.0.0.2:9090 do not collide,
+        // and optional profile service `disabled` is ignored.
+        assert_eq!(port_diags.len(), 4, "{port_diags:?}");
+        assert!(port_diags.iter().any(|d| d.message.contains(
+            "edge · Host port 8080/tcp collides with running container dev-stack-api-1"
+        )));
+        assert!(
+            port_diags
+                .iter()
+                .any(|d| d.message.contains("duplicate entry in this service")
+                    && d.message.contains("service admin"))
+        );
+        assert!(port_diags.iter().any(|d| {
+            d.message
+                .contains("admin · Host port 9000/tcp collides with service edge")
+        }));
+    }
+
+    #[test]
+    fn detects_missing_healthcheck_for_service_healthy_with_quick_fix_and_always_on_services() {
+        let store = Store::new(Default::default());
+        let backend = dockyard_core::BackendId("docker:test".into());
+        let source = concat!(
+            "name: demo\n",
+            "services:\n",
+            "  api:\n",
+            "    image: shop/api:1.0\n",
+            "    restart: unless-stopped\n",
+            "    ports: [\"8080:8080\"]\n",
+            "    depends_on:\n",
+            "      db:\n",
+            "        condition: 'service_healthy'\n",
+            "      cache:\n",
+            "        condition: service_healthy\n",
+            "  db:\n",
+            "    image: postgres:16\n",
+            "  cache:\n",
+            "    image: redis:7.4\n",
+            "    healthcheck:\n",
+            "      disable: true\n",
+            "  healthy_svc:\n",
+            "    image: shop/web:1.0\n",
+            "    restart: always\n",
+            "    ports: [\"3000:3000\"]\n",
+            "    healthcheck:\n",
+            "      test: [\"CMD\", \"true\"]\n",
+        );
+        let mut syntax = Syntax::new(Language::Yaml);
+        syntax.highlight(source);
+        let mappings = syntax.mappings(source);
+        let doc = Document {
+            source,
+            mappings: &mappings,
+            store: &store,
+            backend: &backend,
+        };
+        let out = Decorations::collect(&doc, [&Services::default() as &dyn Provider]);
+        // Expected:
+        // 1. api published + restart: unless-stopped without healthcheck
+        // 2. api depends_on db condition: 'service_healthy' (quick fix `'service_started'`)
+        // 3. api depends_on cache condition: service_healthy (disabled; quick fix `service_started`)
+        assert_eq!(out.diagnostics.len(), 3, "{:?}", out.diagnostics);
+        assert!(out.diagnostics.iter().any(|d| {
+            d.message
+                .contains("Published service with `restart: unless-stopped`")
+        }));
+        let db_dep = out
+            .diagnostics
+            .iter()
+            .find(|d| d.message.contains("depends_on `db`"))
+            .unwrap();
+        assert_eq!(
+            db_dep.fix.as_ref().unwrap().replacement,
+            "'service_started'"
+        );
+        let cache_dep = out
+            .diagnostics
+            .iter()
+            .find(|d| d.message.contains("depends_on `cache`"))
+            .unwrap();
+        assert!(cache_dep.message.contains("disables its healthcheck"));
+        assert_eq!(
+            cache_dep.fix.as_ref().unwrap().replacement,
+            "service_started"
+        );
+    }
+
+    #[test]
+    fn detects_stale_local_image_tag_without_duplicating_image_drift() {
+        let backend_impl = FakeBackend::mockup(FakeOptions::default())
+            .into_iter()
+            .find(|b| b.id().0 == "docker:local")
+            .unwrap();
+        let store = Store::new(Default::default());
+        for resource in &backend_impl.data().resources {
+            store.apply(BackendEvent::Upsert(resource.clone()));
+        }
+        // Replace shop/api:1.14.2 image with a different digest while container runs old digest.
+        let old_img = ResourceId::new(
+            &backend_impl.id(),
+            ResourceKind::Image,
+            "sha256:ff0d6ee13a4b",
+        );
+        store.apply(BackendEvent::Removed(old_img));
+        store.apply(BackendEvent::Upsert(dockyard_core::ResourceSnapshot {
+            id: ResourceId::new(
+                &backend_impl.id(),
+                ResourceKind::Image,
+                "sha256:999999999999",
+            ),
+            parent: None,
+            name: "shop/api:1.14.2".into(),
+            health: Health::Unknown,
+            labels: Default::default(),
+            detail: serde_json::json!({"tag": "shop/api:1.14.2"}),
+        }));
+
+        let source = dockyard_editor::EXAMPLES[0].2;
+        let mut syntax = Syntax::new(Language::Yaml);
+        syntax.highlight(source);
+        let mappings = syntax.mappings(source);
+        let doc = Document {
+            source,
+            mappings: &mappings,
+            store: &store,
+            backend: &backend_impl.id(),
+        };
+        let out = Decorations::collect(&doc, [&DemoServices as &dyn Provider]);
+        assert!(out.diagnostics.iter().any(|d| d.message.contains(
+            "api · Deployed container runs an older image than local `shop/api:1.14.2`"
+        )));
+
+        // If the Compose file itself already drifted to a new tag, don't emit StaleImage too.
+        let drifted = source.replacen("shop/api:1.14.2", "shop/api:2.0.0", 1);
+        syntax.highlight(&drifted);
+        let drifted_mappings = syntax.mappings(&drifted);
+        let drifted_doc = Document {
+            source: &drifted,
+            mappings: &drifted_mappings,
+            ..doc
+        };
+        let drifted_out = Decorations::collect(&drifted_doc, [&DemoServices as &dyn Provider]);
+        assert!(
+            !drifted_out
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("older image than local"))
+        );
     }
 }

@@ -2,8 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use dockyard_core::{BackendId, ResourceId, ResourceKind, Store};
-use dockyard_diagnostics::{Finding, RestartHistory, Severity, container_findings, worst};
+use dockyard_core::{BackendId, ResourceId, ResourceKind, ResourceSnapshot, Store};
+use dockyard_diagnostics::{
+    Finding, RestartHistory, Severity, container_findings, stale_image_finding, worst,
+};
 
 #[derive(Default)]
 pub(crate) struct Diagnostics {
@@ -20,6 +22,11 @@ impl Diagnostics {
         now: jiff::Timestamp,
     ) -> bool {
         let ids = store.by_kind(backend, ResourceKind::Container);
+        let images: Vec<ResourceSnapshot> = store
+            .by_kind(backend, ResourceKind::Image)
+            .into_iter()
+            .filter_map(|id| store.get(&id))
+            .collect();
         let mut next = HashMap::new();
         let present: HashSet<ResourceId> = ids.iter().cloned().collect();
         for id in &ids {
@@ -33,13 +40,16 @@ impl Diagnostics {
             {
                 self.history.observe(id, count, now);
             }
-            let found = container_findings(
+            let mut found = container_findings(
                 &snapshot,
                 &store.stats(id),
                 &store.lifecycle(id),
                 &self.history,
                 now,
             );
+            if let Some(stale) = stale_image_finding(&snapshot, &images) {
+                found.push(stale);
+            }
             if !found.is_empty() {
                 next.insert(id.clone(), found);
             }
@@ -192,5 +202,54 @@ mod tests {
             worst(diagnostics.for_resource(&api)).unwrap().kind,
             FindingKind::OomKilled
         );
+    }
+
+    #[test]
+    fn stale_image_finding_surfaces_in_diagnostics_and_problems_without_raising_elsewhere() {
+        let (store, backend) = fixture();
+        let mut diagnostics = Diagnostics::default();
+        let now: jiff::Timestamp = "2026-12-11T00:00:00Z".parse().unwrap();
+        diagnostics.refresh(&store, &backend, now);
+
+        // Unmodified mockup.json has zero StaleImage findings.
+        let api = container(&store, &backend, "api-1");
+        assert!(
+            !diagnostics
+                .for_resource(&api)
+                .iter()
+                .any(|f| f.kind == FindingKind::StaleImage)
+        );
+
+        // Replace shop/api:1.14.2 with a new digest; api-1 now shows StaleImage (Warning).
+        let old_img = ResourceId::new(&backend, ResourceKind::Image, "sha256:ff0d6ee13a4b");
+        store.apply(BackendEvent::Removed(old_img));
+        store.apply(BackendEvent::Upsert(ResourceSnapshot {
+            id: ResourceId::new(&backend, ResourceKind::Image, "sha256:999999999999"),
+            parent: None,
+            name: "shop/api:1.14.2".into(),
+            health: dockyard_core::Health::Unknown,
+            labels: Default::default(),
+            detail: serde_json::json!({"tag": "shop/api:1.14.2"}),
+        }));
+        assert!(diagnostics.refresh(&store, &backend, now));
+
+        let api_findings = diagnostics.for_resource(&api);
+        assert_eq!(api_findings.len(), 1);
+        assert_eq!(api_findings[0].kind, FindingKind::StaleImage);
+        assert_eq!(api_findings[0].severity, Severity::Warning);
+        assert_eq!(api_findings[0].short, "stale image");
+
+        // Warning-only StaleImage on api does not promote it into worst_elsewhere.
+        let redis = container(&store, &backend, "redis-1");
+        let worker = container(&store, &backend, "worker-1");
+        let (elsewhere, _) = diagnostics.worst_elsewhere(&store, None).unwrap();
+        assert!(elsewhere == redis || elsewhere == worker);
+
+        let rows = crate::problems::rows(&store, &backend, &diagnostics, None);
+        assert!(rows.iter().any(|r| {
+            r.label.starts_with("api · ")
+                && r.short == "stale image"
+                && r.severity == Severity::Warning
+        }));
     }
 }

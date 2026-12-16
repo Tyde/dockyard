@@ -4,7 +4,7 @@
 
 Phase 1 is complete. Phase 2 continues with Docker and Compose, and Phase 3 cross-workstream
 features have started. Keep Kubernetes on hold.
-The latest commit before this milestone is `7a5c196` on local `main`. Check `git status --short --branch`
+The latest commit before this milestone is `078efb0` on local `main`. Check `git status --short --branch`
 and `git log -5 --oneline` for newer work. The workflow file exists but there is no remote or active CI.
 
 - Start with [CLAUDE.md](../CLAUDE.md), the [current UI](UI-SPEC.md#current-docker-ui) and
@@ -54,12 +54,18 @@ and `git log -5 --oneline` for newer work. The workflow file exists but there is
   memory/stats, healthchecks), Compose Spec documentation, cross-file jump links, overlapping
   diagnostics with quick fixes, and cached OCI/Docker Hub tag updates (offline simulated catalog in
   `--fake`).
+- **Phase 3 diagnostics for port collisions, image tags and healthchecks are complete**:
+  `crates/diagnostics/src/{compose,container}.rs`, `crates/compose/src/{model,lib}.rs`, and
+  `crates/ui/src/diagnostics.rs` add intra-file and live-container host-port collision checks,
+  unpinned `:latest` / implicit-latest image tag warnings, `FindingKind::StaleImage` warnings when
+  a running container's digest differs from the local tag's current image, `depends_on`
+  `service_healthy` validation with a one-click `Change condition to service_started` quick fix,
+  and missing-healthcheck warnings for always-on (`always` / `unless-stopped`) published services.
 - **Suggested next steps, pending user direction**: (1) manual native-window visual check on
   `ssh://rocky` and `--fake` for Search Everywhere, Live diff, tree context menus, single remote
-  tab row, concurrent fetches, zerolog/Pino/Postgres log colours, quieted old exits and
-  jump-to-definition; (2) read-only Container `Files…` browser (propose additive `core` contract
-  first); or (3) additional Phase 3 diagnostics rules (e.g. missing health checks, `:latest` / tag
-  drift or host-port collisions).
+  tab row, concurrent fetches, zerolog/Pino/Postgres log colours, quieted old exits,
+  jump-to-definition, Compose hover tooltips, and the new diagnostics; or (2) read-only Container
+  `Files…` browser (propose additive `core` contract first).
 - **Polish after a real-host review (2026-12-12 & 2026-12-15)**: log levels are detected from text, old
   exits no longer fill the inspector, and remote YAML uses one tab row. On 2026-12-15 Rocky was
   reachable and verified read-only (`integration`, `compose_files`, sample log prefixes and old
@@ -70,7 +76,7 @@ and `git log -5 --oneline` for newer work. The workflow file exists but there is
   or push, or Kubernetes backend. Both local `--compose` files and SSH Compose stacks support
   conflict-checked Save and confirmed Up / Recreate / Down (with local `--compose` able to target
   a remote Engine). Exec opens a real shell immediately on a live container.
-- At this milestone the local build, formatting, strict Clippy and 253 workspace tests passed
+- At this milestone the local build, formatting, strict Clippy and 264 workspace tests passed
   (1 opt-in language server test ignored). All 5 Docker stand-in integration tests (`replay`,
   `lifecycle`, `exec`), the Dockhand archive/exec stand-in test, and `sh crates/docker/tests/ssh-replay.sh`
   passed. The read-only Rocky `integration` and `compose_files` suites passed earlier at `91ace26`.
@@ -171,6 +177,12 @@ joint ticket with one named owner.
       `crates/ui/src/editor/hover.rs`) combining live Store state, Compose Spec docs, cross-file
       links, overlapping diagnostics with quick fixes, and cached OCI/Docker Hub tag lookup. Covered
       by unit tests; no native-window visual pass yet.
+- [x] Phase 3 Compose & container diagnostics rules (`crates/diagnostics/src/{compose,container}.rs`,
+      `crates/compose/src/{model,lib}.rs`, `crates/ui/src/diagnostics.rs`) covering intra-file and
+      live host-port collisions, unpinned `:latest` / implicit-latest tags, `FindingKind::StaleImage`
+      local tag drift, and missing health checks (broken `depends_on` `service_healthy` with
+      `service_started` quick fix, plus always-on published services). Covered by unit tests; no
+      native-window visual pass yet.
 
 ## Phase 4: hardening
 Large clusters, slow connections, credential plugins, Windows pipes, Podman, accessibility,

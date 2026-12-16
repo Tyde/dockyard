@@ -12,12 +12,7 @@ workflow of a JetBrains IDE (New UI, dark theme). Working name: **Dockyard**.
 
 ## Current phase
 **Phase 2–3 is active. Focus on Docker and Compose usability. Kubernetes is deferred.**
-The latest implementation milestone adds JetBrains-style hover tooltips (and `F1` / `Ctrl+Q` Quick
-Documentation) across Compose YAML files—combining live Docker Store state (projects, services,
-networks, volumes, ports + collisions, memory/stats, healthchecks), Compose Spec docs, cross-file
-references, overlapping diagnostics with quick fixes, and cached container-registry version lookup
-with one-click tag updates—alongside the single-row SSH tab bar, conflict-checked remote Compose
-Save/Up/Recreate/Down, live-vs-file diff, Services context menus, and Search Everywhere (`Cmd/Ctrl+K`).
+The latest implementation milestone adds Phase 3 diagnostics rules (`crates/diagnostics/src/{compose,container}.rs`, `crates/compose/src/{model,lib}.rs`, `crates/ui/src/diagnostics.rs`) covering host-port collisions (across Compose services and running containers), unpinned `:latest` / implicit-latest image tags, stale local image tag drift (`FindingKind::StaleImage`), and missing health checks (broken `depends_on` `service_healthy` conditions with a `service_started` quick fix, plus always-on published services without a health check)—alongside JetBrains-style Compose hover tooltips (`F1` / `Ctrl+Q`), the single-row SSH tab bar, conflict-checked remote Compose Save/Up/Recreate/Down, live-vs-file diff, Services context menus, and Search Everywhere (`Cmd/Ctrl+K`).
 See [the handoff](docs/WORKPLAN.md#session-handoff) for the next suggested work and known limits.
 [Current UI behavior](docs/UI-SPEC.md#current-docker-ui) takes precedence over future mockup features.
 Update this section and the work plan when a development step finishes.

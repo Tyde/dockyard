@@ -85,6 +85,7 @@ pub enum FindingKind {
     GaveUpRestarting,
     MemoryPressure,
     Unhealthy,
+    StaleImage,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -508,6 +509,101 @@ pub fn worst(findings: &[Finding]) -> Option<&Finding> {
         }
     }
     best
+}
+
+/// Detect when a running container uses an older image digest than the local
+/// `ResourceKind::Image` currently holding its tag.
+pub fn stale_image_finding(
+    container: &ResourceSnapshot,
+    images: &[ResourceSnapshot],
+) -> Option<Finding> {
+    if container.id.kind != ResourceKind::Container || !crate::drift::is_running(container) {
+        return None;
+    }
+    let image_ref = get_str(&container.detail, "image")?;
+    if image_ref.starts_with("sha256:") || image_ref.contains('@') {
+        return None;
+    }
+    let container_digest = get_str(&container.detail, "image_digest")?;
+    if !container_digest.starts_with("sha256:") {
+        return None;
+    }
+    let want_tag = crate::drift::normalize_image(image_ref);
+    let matching: Vec<&ResourceSnapshot> = images
+        .iter()
+        .filter(|img| img.id.kind == ResourceKind::Image && image_holds_tag(img, &want_tag))
+        .collect();
+    let first = matching.first()?;
+    if matching
+        .iter()
+        .any(|img| digests_match(&img.id.key, container_digest))
+    {
+        return None;
+    }
+    Some(Finding {
+        kind: FindingKind::StaleImage,
+        severity: Severity::Warning,
+        short: "stale image".into(),
+        title: "Running container uses an older image than the current local tag.".into(),
+        evidence: vec![format!(
+            "Tag {image_ref} now points to {}, while this container runs {}.",
+            short_digest(&first.id.key),
+            short_digest(container_digest)
+        )],
+        suggestion: Some("Recreate the container to pick up the updated image.".into()),
+    })
+}
+
+fn image_holds_tag(image: &ResourceSnapshot, normalized_want: &str) -> bool {
+    let repo_tags: Vec<&str> = image
+        .detail
+        .get("repo_tags")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter(|t| !t.is_empty() && *t != "<none>:<none>")
+                .collect()
+        })
+        .unwrap_or_default();
+    if !repo_tags.is_empty() {
+        return repo_tags
+            .into_iter()
+            .any(|t| crate::drift::normalize_image(t) == normalized_want);
+    }
+    if let Some(tag) = get_str(&image.detail, "tag")
+        && tag != "<none>:<none>"
+        && crate::drift::normalize_image(tag) == normalized_want
+    {
+        return true;
+    }
+    !image.name.is_empty()
+        && image.name != "<none>:<none>"
+        && crate::drift::normalize_image(&image.name) == normalized_want
+}
+
+fn digests_match(a: &str, b: &str) -> bool {
+    let Some(a) = a.strip_prefix("sha256:").map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    let Some(b) = b.strip_prefix("sha256:").map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    if a == b {
+        return true;
+    }
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    short.len() >= 12 && long.starts_with(&short)
+}
+
+fn short_digest(digest: &str) -> String {
+    let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+    let prefix: String = hex.chars().take(12).collect();
+    if digest.starts_with("sha256:") {
+        format!("sha256:{prefix}")
+    } else {
+        prefix
+    }
 }
 
 #[cfg(test)]
@@ -1093,5 +1189,84 @@ mod tests {
         let f = container_findings(&running, &[], &restarts, &RestartHistory::default(), t(0));
         assert_eq!(kinds(&f), vec![FindingKind::RestartLoop]);
         assert_eq!(f[0].short, "restarting ×3");
+    }
+
+    fn img_snap(key: &str, name: &str, detail: Value) -> ResourceSnapshot {
+        ResourceSnapshot {
+            id: ResourceId::new(&backend(), ResourceKind::Image, key),
+            parent: None,
+            name: name.into(),
+            health: Health::Unknown,
+            labels: Default::default(),
+            detail,
+        }
+    }
+
+    #[test]
+    fn stale_image_detects_mismatched_local_tag_and_matches_prefixes() {
+        let full = "sha256:ff0d6ee13a4b095a8ede17e21800a2f74375f241aaf52da1325a8dd4e6898bd0";
+        let container = snap(
+            Health::Healthy,
+            json!({
+                "image": "shop/api:1.14.2",
+                "image_digest": full,
+                "running": true
+            }),
+        );
+
+        // Exact full digest match.
+        let same_full = img_snap(full, "shop/api:1.14.2", json!({"tag": "shop/api:1.14.2"}));
+        assert_eq!(stale_image_finding(&container, &[same_full]), None);
+
+        // 12-hex prefix match (as in mockup.json).
+        let same_prefix = img_snap(
+            "sha256:ff0d6ee13a4b",
+            "shop/api:1.14.2",
+            json!({"tag": "shop/api:1.14.2"}),
+        );
+        assert_eq!(stale_image_finding(&container, &[same_prefix]), None);
+
+        // Unknown local tag -> None.
+        let other_img = img_snap(
+            "sha256:999999999999",
+            "shop/web:1.0",
+            json!({"tag": "shop/web:1.0"}),
+        );
+        assert_eq!(stale_image_finding(&container, &[other_img]), None);
+
+        // Mismatched local tag digest -> Warning StaleImage.
+        let newer = img_snap(
+            "sha256:abcdef0123456789",
+            "shop/api:1.14.2",
+            json!({"repo_tags": ["other/alias:1", "docker.io/shop/api:1.14.2"]}),
+        );
+        let finding = stale_image_finding(&container, &[newer]).unwrap();
+        assert_eq!(finding.kind, FindingKind::StaleImage);
+        assert_eq!(finding.severity, Severity::Warning);
+        assert_eq!(finding.short, "stale image");
+        assert!(finding.evidence[0].contains("sha256:abcdef012345"));
+        assert!(finding.evidence[0].contains("sha256:ff0d6ee13a4b"));
+
+        // Stopped container is skipped.
+        let mut stopped = container.clone();
+        stopped.health = Health::Exited {
+            code: 0,
+            oom: false,
+        };
+        stopped.detail["running"] = Value::Bool(false);
+        let newer2 = img_snap(
+            "sha256:abcdef0123456789",
+            "shop/api:1.14.2",
+            json!({"tag": "shop/api:1.14.2"}),
+        );
+        assert_eq!(
+            stale_image_finding(&stopped, std::slice::from_ref(&newer2)),
+            None
+        );
+
+        // Digest-pinned container ref is skipped.
+        let mut pinned = container;
+        pinned.detail["image"] = json!("shop/api@sha256:ff0d6ee13a4b");
+        assert_eq!(stale_image_finding(&pinned, &[newer2]), None);
     }
 }

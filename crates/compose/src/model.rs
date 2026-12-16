@@ -18,23 +18,36 @@ pub(crate) struct Service {
     pub image: Option<Range<usize>>,
     pub restart: Option<Range<usize>>,
     pub ports: Option<Ports>,
+    pub has_healthcheck: bool,
+    pub healthcheck_disabled: bool,
+    pub depends_on: Vec<Dependency>,
     /// Behind a profile or scaled to zero, so Compose may not create it.
     pub optional: bool,
+}
+
+pub(crate) struct Dependency {
+    pub target: String,
+    pub line: usize,
+    pub condition: Option<(String, Range<usize>)>,
 }
 
 pub(crate) struct Ports {
     pub line: usize,
     /// Short-syntax scalars, or `None` for long syntax and other forms.
     pub entries: Option<Vec<String>>,
+    /// Source byte ranges parallel to `entries` when `entries` is `Some`.
+    pub entry_ranges: Vec<Range<usize>>,
 }
 
-const FIELDS: [&str; 6] = [
+const FIELDS: [&str; 8] = [
     "mem_limit",
     "image",
     "restart",
     "ports",
     "profiles",
     "scale",
+    "healthcheck",
+    "depends_on",
 ];
 
 pub(crate) fn project_name(
@@ -73,6 +86,10 @@ impl Project {
             let mut fields: HashMap<(&str, &str), Option<&Mapping>> = HashMap::new();
             let mut nested_ports = std::collections::HashSet::new();
             let mut zero_replicas = std::collections::HashSet::new();
+            let mut healthcheck_disabled = std::collections::HashSet::new();
+            let mut dep_order: HashMap<&str, Vec<(&str, usize)>> = HashMap::new();
+            let mut dep_seen: HashSet<(&str, &str)> = HashSet::new();
+            let mut dep_conditions: HashMap<(&str, &str), (String, Range<usize>)> = HashMap::new();
             for mapping in doc.mappings {
                 match mapping.path.as_slice() {
                     [root, key] if root == "services" => {
@@ -88,6 +105,32 @@ impl Project {
                             .entry((key.as_str(), field.as_str()))
                             .and_modify(|value| *value = None)
                             .or_insert(Some(mapping));
+                    }
+                    [root, key, field, sub]
+                        if root == "services"
+                            && field == "healthcheck"
+                            && sub == "disable"
+                            && scalar(doc.source, mapping) == Some("true") =>
+                    {
+                        healthcheck_disabled.insert(key.as_str());
+                    }
+                    [root, key, field, dep] if root == "services" && field == "depends_on" => {
+                        if dep_seen.insert((key.as_str(), dep.as_str())) {
+                            dep_order
+                                .entry(key.as_str())
+                                .or_default()
+                                .push((dep.as_str(), mapping.line));
+                        }
+                    }
+                    [root, key, field, dep, prop]
+                        if root == "services" && field == "depends_on" && prop == "condition" =>
+                    {
+                        if let (Some(val), Some(range)) =
+                            (scalar(doc.source, mapping), mapping.value.clone())
+                        {
+                            dep_conditions
+                                .insert((key.as_str(), dep.as_str()), (val.to_owned(), range));
+                        }
                     }
                     [root, key, field, _] if root == "services" && field == "ports" => {
                         nested_ports.insert(key.as_str());
@@ -110,12 +153,55 @@ impl Project {
                     && root == "services"
                     && let Some(Some(line)) = lines.remove(key)
                 {
-                    let ports = field(key, "ports").map(|m| Ports {
-                        line: m.line,
-                        entries: (!nested_ports.contains(key.as_str()))
-                            .then(|| sequence_scalars(doc.source, m.line))
-                            .flatten(),
+                    let ports = field(key, "ports").map(|m| {
+                        let parsed = (!nested_ports.contains(key.as_str()))
+                            .then(|| sequence_scalars_with_ranges(doc.source, m.line))
+                            .flatten();
+                        let (entries, entry_ranges) = match parsed {
+                            Some(pairs) => {
+                                let (entries, ranges): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+                                (Some(entries), ranges)
+                            }
+                            None => (None, Vec::new()),
+                        };
+                        Ports {
+                            line: m.line,
+                            entries,
+                            entry_ranges,
+                        }
                     });
+                    let hc_disabled = healthcheck_disabled.contains(key.as_str());
+                    let has_healthcheck =
+                        fields.contains_key(&(key.as_str(), "healthcheck")) && !hc_disabled;
+                    let depends_on = if let Some(deps) = dep_order.remove(key.as_str()) {
+                        deps.into_iter()
+                            .map(|(target, dep_line)| {
+                                let condition = dep_conditions.remove(&(key.as_str(), target));
+                                Dependency {
+                                    target: target.to_owned(),
+                                    line: dep_line,
+                                    condition,
+                                }
+                            })
+                            .collect()
+                    } else if let Some(dep_field) = field(key, "depends_on")
+                        && let Some(items) =
+                            sequence_scalars_with_ranges(doc.source, dep_field.line)
+                    {
+                        items
+                            .into_iter()
+                            .map(|(item, range)| Dependency {
+                                target: unquote(&item).to_owned(),
+                                line: doc.source[..range.start]
+                                    .bytes()
+                                    .filter(|b| *b == b'\n')
+                                    .count(),
+                                condition: None,
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     services.push(Service {
                         name: key.clone(),
                         line,
@@ -123,6 +209,9 @@ impl Project {
                         image: value(key, "image"),
                         restart: value(key, "restart"),
                         ports,
+                        has_healthcheck,
+                        healthcheck_disabled: hc_disabled,
+                        depends_on,
                         optional: fields.contains_key(&(key.as_str(), "profiles"))
                             || zero_replicas.contains(key.as_str())
                             || field(key, "scale")
@@ -143,15 +232,6 @@ fn scalar<'a>(source: &'a str, mapping: &Mapping) -> Option<&'a str> {
     source
         .get(mapping.value.clone()?)
         .map(|s| s.trim_matches(['\'', '"']))
-}
-
-fn strip_comment(text: &str) -> &str {
-    match text.find(" #") {
-        Some(index) => &text[..index],
-        None if text.trim_start().starts_with('#') => "",
-        None => text,
-    }
-    .trim()
 }
 
 /// Byte offset of each zero-based line start.
@@ -720,32 +800,87 @@ pub(crate) fn parse_short_volume(raw: &str) -> VolumeMount {
     }
 }
 
+fn line_slice(source: &str, start: usize) -> (&str, Option<usize>) {
+    match source[start..].find('\n') {
+        Some(rel) => {
+            let end = start + rel;
+            let text = source[start..end]
+                .strip_suffix('\r')
+                .unwrap_or(&source[start..end]);
+            (text, Some(end + 1))
+        }
+        None => {
+            let text = source[start..]
+                .strip_suffix('\r')
+                .unwrap_or(&source[start..]);
+            (text, None)
+        }
+    }
+}
+
+fn strip_comment_with_offset(text: &str) -> (&str, usize) {
+    let base = match text.find(" #") {
+        Some(index) => &text[..index],
+        None if text.trim_start().starts_with('#') => "",
+        None => text,
+    };
+    let leading = base.len() - base.trim_start().len();
+    (base.trim(), leading)
+}
+
 /// Scalars of a flow (`[a, b]`) or block (`- a`) sequence under the key on
 /// `line`. Returns `None` for nested mappings, multi-line flows or other forms.
 fn sequence_scalars(source: &str, line: usize) -> Option<Vec<String>> {
-    let mut lines = source[line_start(source, line)?..].lines();
-    let first = lines.next()?;
+    Some(
+        sequence_scalars_with_ranges(source, line)?
+            .into_iter()
+            .map(|(item, _)| item)
+            .collect(),
+    )
+}
+
+/// Same as [`sequence_scalars`], also returning each item's exact UTF-8 byte range in `source`.
+fn sequence_scalars_with_ranges(source: &str, line: usize) -> Option<Vec<(String, Range<usize>)>> {
+    let first_start = line_start(source, line)?;
+    let (first, next_start) = line_slice(source, first_start);
     let indent = first.len() - first.trim_start().len();
-    let rest = strip_comment(first.split_once(':')?.1);
-    if let Some(inner) = rest.strip_prefix('[') {
-        let inner = inner.strip_suffix(']')?.trim();
+    let colon_rel = first.find(':')?;
+    let after_colon_offset = first_start + colon_rel + 1;
+    let (rest, rest_rel) = strip_comment_with_offset(&first[colon_rel + 1..]);
+    let rest_abs = after_colon_offset + rest_rel;
+    if let Some(inner_full) = rest.strip_prefix('[') {
+        let inner_no_end = inner_full.strip_suffix(']')?;
+        let inner_trim_lead = inner_no_end.len() - inner_no_end.trim_start().len();
+        let inner = inner_no_end.trim();
         if inner.is_empty() {
             return Some(Vec::new());
         }
-        return inner
-            .split(',')
-            .map(|item| {
-                let item = item.trim();
-                (!item.is_empty() && !item.contains(": ")).then(|| item.to_owned())
-            })
-            .collect();
+        let inner_abs = rest_abs + 1 + inner_trim_lead;
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        for raw_part in inner.split(',') {
+            let part_abs = inner_abs + pos;
+            let lead = raw_part.len() - raw_part.trim_start().len();
+            let item = raw_part.trim();
+            if item.is_empty() || item.contains(": ") {
+                return None;
+            }
+            let start = part_abs + lead;
+            let end = start + item.len();
+            out.push((item.to_owned(), start..end));
+            pos += raw_part.len() + 1;
+        }
+        return Some(out);
     }
     if !rest.is_empty() {
         return None;
     }
     let mut items = Vec::new();
-    for text in lines {
-        let body = strip_comment(text);
+    let mut cursor = next_start;
+    while let Some(cur_start) = cursor {
+        let (text, next) = line_slice(source, cur_start);
+        cursor = next;
+        let (body, _) = strip_comment_with_offset(text);
         if body.is_empty() {
             continue;
         }
@@ -753,11 +888,17 @@ fn sequence_scalars(source: &str, line: usize) -> Option<Vec<String>> {
         if item_indent < indent || (item_indent == indent && !body.starts_with('-')) {
             break;
         }
-        let item = body.strip_prefix('-')?.trim();
+        if !body.starts_with('-') {
+            return None;
+        }
+        let dash_rel = text.find('-')?;
+        let (item, item_rel) = strip_comment_with_offset(&text[dash_rel + 1..]);
         if item.is_empty() || item.contains(": ") || item.ends_with(':') || item.starts_with('{') {
             return None;
         }
-        items.push(item.to_owned());
+        let start = cur_start + dash_rel + 1 + item_rel;
+        let end = start + item.len();
+        items.push((item.to_owned(), start..end));
     }
     Some(items)
 }
@@ -925,5 +1066,32 @@ mod tests {
         let db = index.service("db").unwrap();
         assert!(db.has_healthcheck);
         assert_eq!(db.networks, ["backend"]);
+    }
+
+    #[test]
+    fn sequence_ranges_healthcheck_disable_and_depends_on_work_with_crlf() {
+        let source = "services:\r\n  api:\r\n    ports: [\"8080:80\", 9090]\r\n    depends_on:\r\n      db:\r\n        condition: service_healthy\r\n  worker:\r\n    ports:\r\n      - \"8081:81\" # comment\r\n      - 9091\r\n    healthcheck:\r\n      disable: true\r\n  db:\r\n    healthcheck:\r\n      test: [\"CMD\", \"true\"]\r\n";
+        let project = parse(source);
+        let api = &project.services[0];
+        let api_ports = api.ports.as_ref().unwrap();
+        assert_eq!(api_ports.entry_ranges.len(), 2);
+        assert_eq!(&source[api_ports.entry_ranges[0].clone()], "\"8080:80\"");
+        assert_eq!(&source[api_ports.entry_ranges[1].clone()], "9090");
+        assert_eq!(api.depends_on.len(), 1);
+        assert_eq!(api.depends_on[0].target, "db");
+        let (cond, cond_range) = api.depends_on[0].condition.as_ref().unwrap();
+        assert_eq!(cond, "service_healthy");
+        assert_eq!(&source[cond_range.clone()], "service_healthy");
+
+        let worker = &project.services[1];
+        let worker_ports = worker.ports.as_ref().unwrap();
+        assert_eq!(&source[worker_ports.entry_ranges[0].clone()], "\"8081:81\"");
+        assert_eq!(&source[worker_ports.entry_ranges[1].clone()], "9091");
+        assert!(!worker.has_healthcheck);
+        assert!(worker.healthcheck_disabled);
+
+        let db = &project.services[2];
+        assert!(db.has_healthcheck);
+        assert!(!db.healthcheck_disabled);
     }
 }

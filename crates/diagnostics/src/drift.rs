@@ -204,7 +204,7 @@ pub fn service_drift(spec: &ServiceSpec, containers: &[ResourceSnapshot]) -> Vec
     out
 }
 
-fn is_running(c: &ResourceSnapshot) -> bool {
+pub(crate) fn is_running(c: &ResourceSnapshot) -> bool {
     c.detail["running"].as_bool().unwrap_or(matches!(
         c.health,
         Health::Running | Health::Healthy | Health::Starting | Health::Degraded { .. }
@@ -233,7 +233,7 @@ fn compare(
     })
 }
 
-fn unquote(value: &str) -> &str {
+pub(crate) fn unquote(value: &str) -> &str {
     let v = value.trim();
     if v.len() >= 2
         && let (Some(first), Some(last)) = (v.chars().next(), v.chars().last())
@@ -245,18 +245,19 @@ fn unquote(value: &str) -> &str {
     v
 }
 
-fn comparable(value: &str) -> bool {
+pub(crate) fn comparable(value: &str) -> bool {
     !value.is_empty() && !value.contains('$')
 }
 
 /// `redis` → `redis:latest`, `docker.io/library/redis:7` → `redis:7`.
-fn normalize_image(image: &str) -> String {
+pub(crate) fn normalize_image(image: &str) -> String {
     let mut image = image.trim();
     for prefix in [
         "docker.io/library/",
         "index.docker.io/library/",
         "docker.io/",
         "index.docker.io/",
+        "library/",
     ] {
         if let Some(rest) = image.strip_prefix(prefix) {
             image = rest;
