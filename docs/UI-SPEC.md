@@ -77,6 +77,13 @@ The sections below this summary describe the target design. Use the Phase 2 chec
   (Left/Right collapse and expand, Enter opens). Logs add an All / Warn / Error level filter;
   click a line to select it for Copy, double-click it (or Inspect) to open its container. Inspector fields can be
   copied and timestamps show a relative age. Buttons and tooltips share one set of styles.
+- Hovering over any Compose YAML key, value, or list item (or pressing `F1` / `Ctrl+Q` at the
+  caret) opens an interactive JetBrains-style documentation popup after a short hover delay
+  (450 ms initial, 150 ms switch, 220 ms sticky leave grace). Tooltips combine live Docker state
+  (network driver/subnet/connected containers, volume mountpoints, service health/CPU/memory/ports,
+  host-port collision checks, sensitive env masking & URL service detection), Compose Specification
+  docs, cross-file jump links, overlapping diagnostics with quick fixes, and cached OCI/Docker Hub
+  image tag lookup (simulated offline in `--fake`) with clickable tag update buttons.
 - Project and branch menus, host switching inside the window, Files, image builds and Kubernetes controls remain design goals.
 
 ## Core rule

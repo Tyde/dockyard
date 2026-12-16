@@ -1,13 +1,17 @@
 //! Link Compose source positions to label-derived Docker resources.
+mod hover;
 mod model;
+pub mod registry;
 mod runner;
 pub use runner::valid_project_name;
+mod spec;
 mod worker;
 pub use worker::{Session, TrackedFile, run};
 
 use dockyard_core::{Health, HealthClass, ResourceId, ResourceKind, Store};
 use dockyard_editor::{
-    Decorations, Diagnostic, DiffEntry, Document, Gutter, Inlay, Provider, QuickFix,
+    Decorations, Diagnostic, DiffEntry, Document, Gutter, HoverInfo, ImageLookupFn, Inlay,
+    Provider, QuickFix, YamlLocation,
 };
 use model::Project;
 
@@ -18,12 +22,21 @@ impl Provider for DemoServices {
     fn provide(&self, doc: &Document<'_>, output: &mut Decorations) {
         Services::default().provide(doc, output);
     }
+
+    fn hover(&self, doc: &Document<'_>, location: &YamlLocation) -> Option<HoverInfo> {
+        hover::provide_hover(doc, location, None, None)
+    }
+
+    fn image_lookup(&self) -> Option<ImageLookupFn> {
+        Some(registry::fake_lookup())
+    }
 }
 
 #[derive(Default)]
 pub struct Services {
     project_override: Option<String>,
     directory: Option<String>,
+    fake_registry: bool,
 }
 
 impl Services {
@@ -42,7 +55,13 @@ impl Services {
         Self {
             project_override,
             directory,
+            fake_registry: false,
         }
+    }
+
+    pub fn with_fake_registry(mut self, fake: bool) -> Self {
+        self.fake_registry = fake;
+        self
     }
 }
 
@@ -182,6 +201,23 @@ impl Provider for Services {
                 }),
             });
         }
+    }
+
+    fn hover(&self, doc: &Document<'_>, location: &YamlLocation) -> Option<HoverInfo> {
+        hover::provide_hover(
+            doc,
+            location,
+            self.project_override.as_deref(),
+            self.directory.as_deref(),
+        )
+    }
+
+    fn image_lookup(&self) -> Option<ImageLookupFn> {
+        Some(if self.fake_registry {
+            registry::fake_lookup()
+        } else {
+            registry::live_lookup()
+        })
     }
 }
 

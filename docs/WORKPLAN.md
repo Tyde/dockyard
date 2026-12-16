@@ -4,7 +4,7 @@
 
 Phase 1 is complete. Phase 2 continues with Docker and Compose, and Phase 3 cross-workstream
 features have started. Keep Kubernetes on hold.
-The latest commit before this milestone is `f975a4a` on local `main`. Check `git status --short --branch`
+The latest commit before this milestone is `7a5c196` on local `main`. Check `git status --short --branch`
 and `git log -5 --oneline` for newer work. The workflow file exists but there is no remote or active CI.
 
 - Start with [CLAUDE.md](../CLAUDE.md), the [current UI](UI-SPEC.md#current-docker-ui) and
@@ -45,6 +45,15 @@ and `git log -5 --oneline` for newer work. The workflow file exists but there is
   the inspector shows an "Unapplied Compose changes" card, and Search Everywhere adds
   `Toggle Live Diff`. Right-clicking resource rows in Services opens a clamped context menu
   whose destructive actions route through existing inspector/Compose confirmations.
+- **Single-row SSH tab bar & Compose hover tooltips**:
+  Remote YAML tabs keep a single row (`Live diff · N` and `▲ N` inline only when non-zero) with
+  conflict-checked Save and confirmed `Up` / `Recreate` / `Down`. Hovering any Compose YAML key,
+  value, or sequence item (or pressing `F1` / `Ctrl+Q` at the caret) opens a sticky JetBrains-style
+  popup (`crates/editor/src/hover.rs`, `crates/compose/{spec,registry,hover}.rs`,
+  `crates/ui/src/editor/hover.rs`) showing live Store state (networks, volumes, ports + collisions,
+  memory/stats, healthchecks), Compose Spec documentation, cross-file jump links, overlapping
+  diagnostics with quick fixes, and cached OCI/Docker Hub tag updates (offline simulated catalog in
+  `--fake`).
 - **Suggested next steps, pending user direction**: (1) manual native-window visual check on
   `ssh://rocky` and `--fake` for Search Everywhere, Live diff, tree context menus, single remote
   tab row, concurrent fetches, zerolog/Pino/Postgres log colours, quieted old exits and
@@ -61,7 +70,7 @@ and `git log -5 --oneline` for newer work. The workflow file exists but there is
   or push, or Kubernetes backend. Both local `--compose` files and SSH Compose stacks support
   conflict-checked Save and confirmed Up / Recreate / Down (with local `--compose` able to target
   a remote Engine). Exec opens a real shell immediately on a live container.
-- At this milestone the local build, formatting, strict Clippy and 237 workspace tests passed
+- At this milestone the local build, formatting, strict Clippy and 253 workspace tests passed
   (1 opt-in language server test ignored). All 5 Docker stand-in integration tests (`replay`,
   `lifecycle`, `exec`), the Dockhand archive/exec stand-in test, and `sh crates/docker/tests/ssh-replay.sh`
   passed. The read-only Rocky `integration` and `compose_files` suites passed earlier at `91ace26`.
@@ -157,6 +166,11 @@ joint ticket with one named owner.
       editable remote SSH Compose stacks (`Command::WriteCompose` and `Command::RemoteCompose`
       over SSH and Dockhand archive/exec) with auto-pin on edit, conflict-checked Save, and
       confirmed Up / Recreate / Down. Covered by unit and stand-in tests; no native-window pass yet.
+- [x] JetBrains-style Compose hover tooltips & `F1` / `Ctrl+Q` Quick Documentation
+      (`crates/editor/src/hover.rs`, `crates/compose/{spec,registry,hover}.rs`,
+      `crates/ui/src/editor/hover.rs`) combining live Store state, Compose Spec docs, cross-file
+      links, overlapping diagnostics with quick fixes, and cached OCI/Docker Hub tag lookup. Covered
+      by unit tests; no native-window visual pass yet.
 
 ## Phase 4: hardening
 Large clusters, slow connections, credential plugins, Windows pipes, Podman, accessibility,

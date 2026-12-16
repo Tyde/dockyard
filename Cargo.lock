@@ -631,7 +631,20 @@ dependencies = [
  "dockyard-core",
  "dockyard-diagnostics",
  "dockyard-editor",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "jiff",
+ "parking_lot 0.13.0",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
  "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]

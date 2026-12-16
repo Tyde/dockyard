@@ -256,6 +256,20 @@ impl Preview {
         Some(task.map(move |m| Message::Editor(request, m)))
     }
 
+    pub fn hover_open(&self) -> bool {
+        self.current()
+            .and_then(|p| p.editor.as_ref())
+            .is_some_and(editor::Editor::hover_open)
+    }
+
+    pub fn dismiss_hover(&mut self) {
+        if let Some(index) = self.active
+            && let Some(editor) = self.tabs.get_mut(index).and_then(|p| p.editor.as_mut())
+        {
+            editor.dismiss_hover();
+        }
+    }
+
     pub fn has_diff_context(&self) -> bool {
         self.current()
             .and_then(|p| p.editor.as_ref())
@@ -561,6 +575,7 @@ impl Preview {
                     && let Some(editor) = &mut p.editor
                 {
                     if let editor::Message::Inspect(target) = msg {
+                        editor.dismiss_hover();
                         return (Some(target), Task::none());
                     }
                     let task = editor

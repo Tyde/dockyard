@@ -533,8 +533,26 @@ impl Shell {
         }
     }
 
+    fn editor_hover_open(&self) -> bool {
+        self.editor.as_ref().is_some_and(editor::Editor::hover_open)
+            || self
+                .remote
+                .as_ref()
+                .is_some_and(remote::Preview::hover_open)
+    }
+
+    fn dismiss_editor_hover(&mut self) {
+        if let Some(editor) = &mut self.editor {
+            editor.dismiss_hover();
+        }
+        if let Some(remote) = &mut self.remote {
+            remote.dismiss_hover();
+        }
+    }
+
     fn open_search(&mut self) -> Task<Message> {
         self.menu.close();
+        self.dismiss_editor_hover();
         let problem_rows = self.problem_rows();
         let ctx = self.search_context();
         self.search
@@ -695,6 +713,7 @@ impl Shell {
     }
 
     fn open_context_menu(&mut self, id: ResourceId, pos: Point) {
+        self.dismiss_editor_hover();
         self.select(id.clone(), false);
         let Some(snap) = self.store.get(&id) else {
             return;
@@ -1055,6 +1074,7 @@ impl Shell {
             Message::Resize(size) => {
                 self.window = size;
                 self.menu.close();
+                self.dismiss_editor_hover();
             }
             Message::SwitchPane => self.prefer_inspector = !self.prefer_inspector,
             Message::Reload => {
@@ -1246,6 +1266,7 @@ impl Shell {
                 }
             }
             Message::Editor(editor::Message::Inspect(id)) => {
+                self.dismiss_editor_hover();
                 if self.store.get(&id).is_some() {
                     self.tree.reveal(&id);
                     self.tree.set_selected(Some(&id));
@@ -1446,6 +1467,10 @@ impl Shell {
                     }
                 }
                 if key == Key::Named(Named::Escape) && !captured {
+                    if self.editor_hover_open() {
+                        self.dismiss_editor_hover();
+                        return Task::none();
+                    }
                     if self
                         .active_compose_controls()
                         .is_some_and(compose::Controls::has_confirmation)

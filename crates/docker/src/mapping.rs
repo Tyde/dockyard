@@ -265,7 +265,7 @@ pub(crate) fn snapshots(
             tag.clone(),
             Health::Unknown,
             image.labels.into_iter().collect(),
-            json!({"tag":tag,"size_bytes":image.size,"created":image.created}),
+            json!({"tag":tag,"repo_tags":image.repo_tags,"size_bytes":image.size,"created":image.created}),
         ));
     }
     for volume in volumes {
@@ -294,6 +294,7 @@ pub(crate) fn snapshots(
             Health::Unknown,
             network.labels.unwrap_or_default().into_iter().collect(),
             json!({"driver": network.driver, "scope": network.scope,
+                "internal": network.internal, "attachable": network.attachable,
                 "subnet": config.and_then(|c| c.subnet.as_ref()),
                 "gateway": config.and_then(|c| c.gateway.as_ref())}),
         ));
@@ -418,6 +419,7 @@ mod tests {
         .unwrap();
         let network: Network = serde_json::from_value(json!({
             "Id": "net", "Name": "bridge", "Driver": "bridge", "Scope": "local",
+            "Internal": false, "Attachable": true,
             "IPAM": {"Config": [{"Subnet": "172.17.0.0/16", "Gateway": "172.17.0.1"}]}
         }))
         .unwrap();
@@ -441,6 +443,7 @@ mod tests {
             .find(|r| r.id.kind == ResourceKind::Image)
             .unwrap();
         assert_eq!(image.detail["size_bytes"], 1024);
+        assert_eq!(image.detail["repo_tags"], json!(["image:latest"]));
         assert_eq!(image.labels["owner"], "test");
         let volume = rows
             .iter()
@@ -452,6 +455,8 @@ mod tests {
             .find(|r| r.id.kind == ResourceKind::Network)
             .unwrap();
         assert_eq!(network.detail["gateway"], "172.17.0.1");
+        assert_eq!(network.detail["internal"], false);
+        assert_eq!(network.detail["attachable"], true);
     }
 
     #[test]

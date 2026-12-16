@@ -5,11 +5,19 @@ use iced::advanced::text::{Alignment, LineHeight, Shaping};
 use iced::mouse;
 use iced::widget::canvas::{self, Event};
 use iced::{Font, Pixels, Point, Rectangle, Size, alignment};
+use std::ops::Range;
 
 pub(super) struct Overlay<'a> {
     pub(super) source: &'a str,
     pub(super) decorations: &'a Decorations,
     pub(super) current: usize,
+    pub(super) hovered_range: Option<Range<usize>>,
+}
+
+#[derive(Default)]
+pub(super) struct CursorTrack {
+    last_cell: Option<(usize, usize)>,
+    dragging: bool,
 }
 
 impl Overlay<'_> {
@@ -18,34 +26,78 @@ impl Overlay<'_> {
             .then_some(((y - PAD) / ROW).floor() as usize)
             .filter(|line| *line < self.source.split('\n').count())
     }
+
+    fn cell_at(&self, p: Point) -> Option<(usize, usize)> {
+        if p.x < GUTTER || p.y < PAD {
+            return None;
+        }
+        let line = self.line_at(p.y)?;
+        let col = ((p.x - GUTTER) / CELL).floor() as usize;
+        let line_len = self.source.split('\n').nth(line)?.chars().count();
+        (col < line_len).then_some((line, col))
+    }
 }
 
 impl canvas::Program<Message> for Overlay<'_> {
-    type State = ();
+    type State = CursorTrack;
 
     fn update(
         &self,
-        _: &mut Self::State,
+        state: &mut Self::State,
         event: &Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
-        if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event
-            && let Some(position) = cursor.position_in(bounds)
-            && position.x < GUTTER
-            && let Some(line) = self.line_at(position.y)
-            && let Some(gutter) = self.decorations.gutters.iter().find(|g| g.line == line)
-        {
-            return Some(
-                canvas::Action::publish(Message::Inspect(gutter.target.clone())).and_capture(),
-            );
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let Some(position) = cursor.position_in(bounds) {
+                    if position.x < GUTTER {
+                        if let Some(line) = self.line_at(position.y)
+                            && let Some(gutter) =
+                                self.decorations.gutters.iter().find(|g| g.line == line)
+                        {
+                            return Some(
+                                canvas::Action::publish(Message::Inspect(gutter.target.clone()))
+                                    .and_capture(),
+                            );
+                        }
+                        return None;
+                    }
+                    state.dragging = true;
+                    return Some(canvas::Action::publish(Message::HoverDismiss));
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                state.dragging = false;
+            }
+            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                if state.dragging {
+                    return None;
+                }
+                let next = cursor.position_in(bounds).and_then(|p| self.cell_at(p));
+                if next != state.last_cell {
+                    state.last_cell = next;
+                    let msg = match next {
+                        Some((line, col)) => Message::HoverAt { line, col },
+                        None => Message::HoverLeaveCode,
+                    };
+                    return Some(canvas::Action::publish(msg));
+                }
+            }
+            Event::Mouse(mouse::Event::CursorLeft) => {
+                state.dragging = false;
+                if state.last_cell.take().is_some() {
+                    return Some(canvas::Action::publish(Message::HoverLeaveCode));
+                }
+            }
+            _ => {}
         }
         None
     }
 
     fn draw(
         &self,
-        _: &(),
+        _: &CursorTrack,
         renderer: &iced::Renderer,
         _: &iced::Theme,
         bounds: Rectangle,
@@ -82,6 +134,37 @@ impl canvas::Program<Message> for Overlay<'_> {
                 Size::new((bounds.width - (GUTTER - u)).max(0.0), ROW),
                 iced::Color::from_rgba(0.60, 0.67, 0.85, 0.065),
             );
+        }
+
+        // Subtle JetBrains-style hover highlight under the active hovered token.
+        if let Some(range) = &self.hovered_range
+            && range.start < range.end
+            && self.source.get(range.clone()).is_some()
+        {
+            let mut line_start = 0;
+            for (line, text) in lines.iter().enumerate() {
+                let line_end = line_start + text.len();
+                let from = range.start.max(line_start);
+                let to = range.end.min(line_end);
+                if from < to {
+                    let start_col = self.source[line_start..from].chars().count() as f32;
+                    let end_col = self.source[line_start..to].chars().count() as f32;
+                    let x1 = GUTTER + start_col * CELL;
+                    let x2 = GUTTER + end_col * CELL;
+                    let y = PAD + line as f32 * ROW;
+                    frame.fill_rectangle(
+                        Point::new(x1, y + 1.0),
+                        Size::new((x2 - x1).max(0.0), ROW - 2.0),
+                        iced::Color::from_rgba(0.33, 0.54, 0.97, 0.14),
+                    );
+                    frame.fill_rectangle(
+                        Point::new(x1, y + ROW - 1.5),
+                        Size::new((x2 - x1).max(0.0), 1.0),
+                        iced::Color::from_rgba(0.33, 0.54, 0.97, 0.45),
+                    );
+                }
+                line_start = line_end + 1;
+            }
         }
 
         // 1px vertical gutter divider separating line numbers/icons from code.
@@ -262,7 +345,7 @@ impl canvas::Program<Message> for Overlay<'_> {
 
     fn mouse_interaction(
         &self,
-        _: &(),
+        _: &CursorTrack,
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
@@ -304,6 +387,7 @@ mod tests {
             source: "\nservices:\n  api:\n",
             decorations: &decorations,
             current: 0,
+            hovered_range: None,
         };
         let bounds = Rectangle {
             x: 100.,
@@ -311,19 +395,67 @@ mod tests {
             width: 600.,
             height: 5. * ROW,
         };
-        let click = |x, y| {
+        let mut state = CursorTrack::default();
+        let mut click = |x, y| {
             overlay.update(
-                &mut (),
+                &mut state,
                 &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
                 bounds,
                 mouse::Cursor::Available(Point::new(bounds.x + x, bounds.y + y)),
             )
         };
         let y = PAD + 2.5 * ROW;
-        assert!(click(GUTTER + CELL, y).is_none());
+        let non_gutter = click(GUTTER + CELL, y).unwrap().into_inner();
+        assert_eq!(non_gutter.2, iced::event::Status::Ignored);
+        assert!(matches!(non_gutter.0, Some(Message::HoverDismiss)));
         assert!(click(CELL, y - ROW).is_none());
         let (msg, _, status) = click(CELL, y).unwrap().into_inner();
         assert_eq!(status, iced::event::Status::Captured);
         assert!(matches!(msg,Some(Message::Inspect(id)) if id == target));
+    }
+
+    #[test]
+    fn hover_tracking_is_cell_throttled_and_never_captures() {
+        let decorations = Decorations::default();
+        let overlay = Overlay {
+            source: "services:\n  api:\n",
+            decorations: &decorations,
+            current: 0,
+            hovered_range: None,
+        };
+        let bounds = Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 600.0,
+            height: 200.0,
+        };
+        let mut state = CursorTrack::default();
+        let move_to = |state: &mut CursorTrack, x, y| {
+            overlay.update(
+                state,
+                &Event::Mouse(mouse::Event::CursorMoved {
+                    position: Point::new(x, y),
+                }),
+                bounds,
+                mouse::Cursor::Available(Point::new(x, y)),
+            )
+        };
+
+        // First move onto cell (0, 2) emits HoverAt without capturing.
+        let (msg, _, status) = move_to(&mut state, GUTTER + CELL * 2.2, PAD + 4.0)
+            .unwrap()
+            .into_inner();
+        assert_eq!(status, iced::event::Status::Ignored);
+        assert!(matches!(msg, Some(Message::HoverAt { line: 0, col: 2 })));
+
+        // Small sub-cell move within (0, 2) emits nothing.
+        assert!(move_to(&mut state, GUTTER + CELL * 2.8, PAD + 6.0).is_none());
+
+        // Move past end of line emits HoverLeaveCode without capturing.
+        let (msg, _, status) = move_to(&mut state, GUTTER + CELL * 40.0, PAD + 4.0)
+            .unwrap()
+            .into_inner();
+        assert_eq!(status, iced::event::Status::Ignored);
+        assert!(matches!(msg, Some(Message::HoverLeaveCode)));
     }
 }

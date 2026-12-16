@@ -1,0 +1,204 @@
+//! Framework-neutral hover tooltip data model and async image version lookup contract.
+use std::future::Future;
+use std::ops::Range;
+use std::pin::Pin;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoverSeverity {
+    Info,
+    Ok,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HoverField {
+    pub label: String,
+    pub value: String,
+    pub monospace: bool,
+    pub tone: Option<HoverSeverity>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HoverListItem {
+    pub label: String,
+    pub detail: Option<String>,
+    pub tone: Option<HoverSeverity>,
+    pub jump_line: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HoverSection {
+    Description(String),
+    Fields {
+        title: Option<String>,
+        items: Vec<HoverField>,
+    },
+    List {
+        title: String,
+        items: Vec<HoverListItem>,
+    },
+    Notice {
+        severity: HoverSeverity,
+        text: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HoverAction {
+    Inspect {
+        label: String,
+        target: dockyard_core::ResourceId,
+    },
+    JumpLine {
+        label: String,
+        line: usize,
+    },
+    Copy {
+        label: String,
+        value: String,
+    },
+    Replace {
+        label: String,
+        range: Range<usize>,
+        replacement: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageQuery {
+    /// Original reference in the Compose file (unquoted), e.g. `redis:7.4`.
+    pub image_ref: String,
+    /// Byte range of the scalar value in the source document.
+    pub value_range: Range<usize>,
+    /// Original quote character (`'` or `"`), if the YAML scalar was quoted.
+    pub quote: Option<char>,
+}
+
+impl ImageQuery {
+    /// Build a YAML replacement scalar for `new_tag`, preserving registry, repository, and quotes.
+    pub fn replacement_for_tag(&self, new_tag: &str) -> String {
+        let base = self
+            .image_ref
+            .split_once('@')
+            .map_or(self.image_ref.as_str(), |(before, _)| before);
+        let slash = base.rfind('/');
+        let colon = base.rfind(':');
+        let repo = match (slash, colon) {
+            (Some(s), Some(c)) if c > s => &base[..c],
+            (None, Some(c)) => &base[..c],
+            _ => base,
+        };
+        let updated = format!("{repo}:{new_tag}");
+        match self.quote {
+            Some(q) => format!("{q}{updated}{q}"),
+            None => updated,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImageUpdateStatus {
+    Loading,
+    UpToDate,
+    UpdateAvailable,
+    MutableTag,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageUpdateInfo {
+    pub status: ImageUpdateStatus,
+    pub repository: String,
+    pub current_tag: String,
+    /// Recommended newer tag on the same major/variant track, if any.
+    pub recommended: Option<String>,
+    /// Up to 5 strictly newer tags (recommended first, plus latest per newer minor/major).
+    pub newer_versions: Vec<String>,
+    pub note: Option<String>,
+}
+
+impl ImageUpdateInfo {
+    pub fn loading(repository: impl Into<String>, current_tag: impl Into<String>) -> Self {
+        Self {
+            status: ImageUpdateStatus::Loading,
+            repository: repository.into(),
+            current_tag: current_tag.into(),
+            recommended: None,
+            newer_versions: Vec::new(),
+            note: Some("Checking registry for newer tags…".into()),
+        }
+    }
+}
+
+pub type ImageLookupFuture = Pin<Box<dyn Future<Output = ImageUpdateInfo> + Send>>;
+pub type ImageLookupFn = Arc<dyn Fn(String) -> ImageLookupFuture + Send + Sync>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HoverInfo {
+    /// Byte range of the hovered YAML token (used for highlight & sticky identity).
+    pub range: Range<usize>,
+    /// Header title, usually monospace (`services.api`, `redis:7.4`, `networks.backend`).
+    pub title: String,
+    /// Right-aligned category badge (`Service`, `Image`, `Network`, `Volume`, `Spec`, ...).
+    pub badge: String,
+    /// Optional status pill alongside the title (e.g. `Healthy`, `Exited (137)`).
+    pub status: Option<(String, HoverSeverity)>,
+    pub sections: Vec<HoverSection>,
+    pub actions: Vec<HoverAction>,
+    pub image_query: Option<ImageQuery>,
+    pub image_update: Option<ImageUpdateInfo>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_query_replacement_preserves_registry_port_and_quotes() {
+        let plain = ImageQuery {
+            image_ref: "redis:7.4".into(),
+            value_range: 0..9,
+            quote: None,
+        };
+        assert_eq!(plain.replacement_for_tag("7.4.3"), "redis:7.4.3");
+
+        let untagged = ImageQuery {
+            image_ref: "nginx".into(),
+            value_range: 0..5,
+            quote: None,
+        };
+        assert_eq!(untagged.replacement_for_tag("1.27.3"), "nginx:1.27.3");
+
+        let custom_port_untagged = ImageQuery {
+            image_ref: "localhost:5000/shop/api".into(),
+            value_range: 0..23,
+            quote: Some('"'),
+        };
+        assert_eq!(
+            custom_port_untagged.replacement_for_tag("1.15.0"),
+            "\"localhost:5000/shop/api:1.15.0\""
+        );
+
+        let custom_port_tagged = ImageQuery {
+            image_ref: "ghcr.io/org/app:v1.2.0".into(),
+            value_range: 0..22,
+            quote: Some('\''),
+        };
+        assert_eq!(
+            custom_port_tagged.replacement_for_tag("v1.3.1"),
+            "'ghcr.io/org/app:v1.3.1'"
+        );
+
+        let with_digest = ImageQuery {
+            image_ref: "postgres:16-alpine@sha256:abcdef".into(),
+            value_range: 0..31,
+            quote: None,
+        };
+        assert_eq!(
+            with_digest.replacement_for_tag("16.8-alpine"),
+            "postgres:16.8-alpine"
+        );
+    }
+}

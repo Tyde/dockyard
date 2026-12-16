@@ -63,7 +63,8 @@ fn run(
                 .file_name()
                 .and_then(|s| s.to_str())
                 .map(str::to_owned);
-            let services = dockyard_compose::Services::new(options.project_name, fallback);
+            let services = dockyard_compose::Services::new(options.project_name, fallback)
+                .with_fake_registry(options.fake);
             let project = services
                 .project_name(&source)
                 .filter(|name| dockyard_compose::valid_project_name(name))

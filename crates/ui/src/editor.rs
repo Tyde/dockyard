@@ -1,4 +1,5 @@
 //! The native editor owns shaping, selection, clipboard and viewport state per tab.
+mod hover;
 mod overlay;
 mod yaml;
 use crate::{
@@ -261,6 +262,7 @@ pub struct Editor {
     active: usize,
     providers: Vec<Arc<dyn Provider>>,
     yaml: yaml::Yaml,
+    hover: hover::HoverState,
     read_only: bool,
     external_tabs: bool,
 }
@@ -284,17 +286,35 @@ pub enum Message {
     Save,
     Undo,
     Redo,
+    HoverAt { line: usize, col: usize },
+    HoverAtCaret,
+    HoverLeaveCode,
+    HoverEnterPopup,
+    HoverExitPopup,
+    HoverShow(u64),
+    HoverHide(u64),
+    HoverDismiss,
+    HoverNoop,
+    HoverReplace(Range<usize>, String),
+    HoverCopy(String),
+    ImageVersions(String, dockyard_editor::ImageUpdateInfo),
 }
 
 fn binding(
     key: text_editor::KeyPress,
     yaml: bool,
     completing: bool,
+    hover_open: bool,
 ) -> Option<text_editor::Binding<Message>> {
     use text_editor::{Binding, Status};
     if matches!(key.status, Status::Focused { .. }) {
         if yaml && key.modifiers.control() && key.key == Key::Named(Named::Space) {
             return Some(Binding::Custom(Message::Complete));
+        }
+        if key.key == Key::Named(Named::F1) && key.modifiers.is_empty()
+            || (key.modifiers.control() && key.key.to_latin(key.physical_key) == Some('q'))
+        {
+            return Some(Binding::Custom(Message::HoverAtCaret));
         }
         if completing {
             match key.key {
@@ -306,6 +326,8 @@ fn binding(
                 Key::Named(Named::Escape) => return Some(Binding::Custom(Message::Dismiss)),
                 _ => {}
             }
+        } else if hover_open && key.key == Key::Named(Named::Escape) {
+            return Some(Binding::Custom(Message::HoverDismiss));
         }
         if key.modifiers.command() && key.key.to_latin(key.physical_key) == Some('s') {
             return Some(Binding::Custom(Message::Save));
@@ -333,6 +355,7 @@ impl Editor {
             active: 0,
             providers,
             yaml: Default::default(),
+            hover: Default::default(),
             read_only: false,
             external_tabs: false,
         }
@@ -344,6 +367,7 @@ impl Editor {
             active: 0,
             providers,
             yaml: Default::default(),
+            hover: Default::default(),
             read_only: false,
             external_tabs: false,
         }
@@ -363,6 +387,7 @@ impl Editor {
             active: 0,
             providers,
             yaml: Default::default(),
+            hover: Default::default(),
             read_only: false,
             external_tabs: true,
         }
@@ -479,6 +504,7 @@ impl Editor {
     pub fn focus_definition(&mut self, target: &ResourceId) -> Option<Task<Message>> {
         let (index, line) = self.find_definition(target)?;
         self.yaml.dismiss();
+        self.hover.dismiss();
         self.active = index;
         self.tabs[index].show_diff = false;
         self.tabs[index].jump_line(line);
@@ -486,6 +512,14 @@ impl Editor {
             self.tabs[index].reveal(),
             operation::focus(INPUT_ID),
         ]))
+    }
+
+    pub fn hover_open(&self) -> bool {
+        self.hover.is_open()
+    }
+
+    pub fn dismiss_hover(&mut self) {
+        self.hover.dismiss();
     }
 
     pub fn has_diff_context(&self) -> bool {
@@ -618,6 +652,15 @@ impl Editor {
                 .problem
                 .min(tab.decorations.diagnostics.len().saturating_sub(1));
         }
+        self.hover.refresh_active(
+            self.active,
+            &self.tabs[self.active],
+            hover::HoverContext {
+                providers: &self.providers,
+                store,
+                backend,
+            },
+        );
     }
 
     pub fn update(
@@ -633,12 +676,88 @@ impl Editor {
                 | Message::Problem(_)
                 | Message::Scrolled(_)
                 | Message::ToggleDiff
-                | Message::JumpLine(_) => {}
+                | Message::JumpLine(_)
+                | Message::HoverAt { .. }
+                | Message::HoverAtCaret
+                | Message::HoverLeaveCode
+                | Message::HoverEnterPopup
+                | Message::HoverExitPopup
+                | Message::HoverShow(_)
+                | Message::HoverHide(_)
+                | Message::HoverDismiss
+                | Message::HoverNoop
+                | Message::HoverCopy(_)
+                | Message::ImageVersions(..) => {}
                 _ => return Task::none(),
             }
         }
+        match message {
+            Message::HoverAt { line, col } => {
+                return self.hover.on_move(
+                    self.active,
+                    &self.tabs[self.active],
+                    line,
+                    col,
+                    hover::HoverContext {
+                        providers: &self.providers,
+                        store,
+                        backend,
+                    },
+                );
+            }
+            Message::HoverAtCaret => {
+                let tab = &self.tabs[self.active];
+                let pos = tab.content.cursor().position;
+                let col = tab
+                    .content
+                    .line(pos.line)
+                    .and_then(|l| l.text.get(..pos.column).map(|s| s.chars().count()))
+                    .unwrap_or(0);
+                return self.hover.show_immediate(
+                    self.active,
+                    tab,
+                    pos.line,
+                    col,
+                    hover::HoverContext {
+                        providers: &self.providers,
+                        store,
+                        backend,
+                    },
+                );
+            }
+            Message::HoverLeaveCode => return self.hover.on_leave_code(),
+            Message::HoverEnterPopup => {
+                self.hover.on_enter_popup();
+                return Task::none();
+            }
+            Message::HoverExitPopup => return self.hover.on_exit_popup(),
+            Message::HoverShow(generation) => {
+                return self.hover.on_show(generation, &self.providers);
+            }
+            Message::HoverHide(generation) => {
+                self.hover.on_hide(generation);
+                return Task::none();
+            }
+            Message::HoverDismiss => {
+                self.hover.dismiss();
+                return Task::none();
+            }
+            Message::HoverNoop => return Task::none(),
+            Message::HoverCopy(value) => {
+                self.hover.mark_copied(value.clone());
+                return iced::clipboard::write(value);
+            }
+            Message::ImageVersions(image_ref, info) => {
+                self.hover.on_image_versions(image_ref, info);
+                return Task::none();
+            }
+            _ => {}
+        }
         let tab = &mut self.tabs[self.active];
-        let applying = matches!(message, Message::Apply(_) | Message::Accept);
+        let applying = matches!(
+            message,
+            Message::Apply(_) | Message::Accept | Message::HoverReplace(..)
+        );
         let old = tab.spans.clone();
         let cursor = tab.content.cursor();
         match message {
@@ -650,6 +769,7 @@ impl Editor {
                 return Task::none();
             }
             Message::Complete => {
+                self.hover.dismiss();
                 return if !self.external_tabs && self.active == 0 {
                     self.yaml.request(tab)
                 } else {
@@ -665,19 +785,26 @@ impl Editor {
                 return operation::focus(INPUT_ID);
             }
             Message::Accept => {
+                self.hover.dismiss();
                 if self.active == 0
                     && let Some(item) = self.yaml.take()
                 {
                     tab.replace(item.range, &item.replacement);
                 }
             }
-            Message::Inspect(_) | Message::Save => return Task::none(), // handled by the shell
+            Message::Inspect(_) => {
+                self.hover.dismiss();
+                return Task::none();
+            }
+            Message::Save => return Task::none(), // handled by the shell
             Message::Scrolled(offset) => {
                 tab.scroll = offset;
+                self.hover.dismiss();
                 return Task::none();
             }
             Message::Select(index) => {
                 self.yaml.dismiss();
+                self.hover.dismiss();
                 self.active = index;
                 self.refresh(store, backend);
                 return operation::scroll_to(SCROLL_ID, self.tabs[index].scroll);
@@ -686,6 +813,7 @@ impl Editor {
                 if let Some(d) = tab.decorations.diagnostics.get(index) {
                     tab.show_diff = false;
                     self.yaml.dismiss();
+                    self.hover.dismiss();
                     tab.problem = index;
                     tab.jump(d.range.start);
                     return Task::batch([tab.reveal(), operation::focus(INPUT_ID)]);
@@ -695,17 +823,24 @@ impl Editor {
                 if let Some(d) = tab.decorations.diagnostics.get(index)
                     && let Some(fix) = &d.fix
                 {
+                    self.hover.dismiss();
                     tab.replace(d.range.clone(), &fix.replacement.clone());
                 }
+            }
+            Message::HoverReplace(range, replacement) => {
+                self.hover.dismiss();
+                tab.replace(range, &replacement);
             }
             Message::ToggleDiff => {
                 tab.show_diff = !tab.show_diff;
                 self.yaml.dismiss();
+                self.hover.dismiss();
                 return Task::none();
             }
             Message::JumpLine(line) => {
                 tab.show_diff = false;
                 self.yaml.dismiss();
+                self.hover.dismiss();
                 tab.jump_line(line);
                 return Task::batch([tab.reveal(), operation::focus(INPUT_ID)]);
             }
@@ -716,12 +851,35 @@ impl Editor {
                     .get(index)
                     .and_then(|d| d.revert.clone())
                 {
+                    self.hover.dismiss();
                     tab.replace(range, &replacement);
                 }
             }
-            Message::Action(action) => tab.perform(action),
-            Message::Undo => tab.restore(false),
-            Message::Redo => tab.restore(true),
+            Message::Action(action) => {
+                if action.is_edit() {
+                    self.hover.dismiss();
+                }
+                tab.perform(action);
+            }
+            Message::Undo => {
+                self.hover.dismiss();
+                tab.restore(false);
+            }
+            Message::Redo => {
+                self.hover.dismiss();
+                tab.restore(true);
+            }
+            Message::HoverAt { .. }
+            | Message::HoverAtCaret
+            | Message::HoverLeaveCode
+            | Message::HoverEnterPopup
+            | Message::HoverExitPopup
+            | Message::HoverShow(_)
+            | Message::HoverHide(_)
+            | Message::HoverDismiss
+            | Message::HoverNoop
+            | Message::HoverCopy(_)
+            | Message::ImageVersions(..) => {}
         }
         let changed = old != tab.spans;
         let task = if changed || cursor != tab.content.cursor() {
@@ -864,6 +1022,8 @@ impl Editor {
             column![tabs, h_divider()].into()
         };
         let read_only = self.read_only;
+        let hover_open = self.hover.is_open();
+        let hovered_range = self.hover.highlighted_range(self.active);
         let editor = responsive(move |size| {
             tab.viewport.set(size);
             let columns = tab
@@ -903,7 +1063,7 @@ impl Editor {
                 })
                 .key_binding(move |key| {
                     use text_editor::Binding;
-                    binding(key, yaml, completing).filter(|b| {
+                    binding(key, yaml, completing, hover_open).filter(|b| {
                         !read_only
                             || matches!(
                                 b,
@@ -922,10 +1082,11 @@ impl Editor {
                 source: &tab.source,
                 decorations: &tab.decorations,
                 current: tab.content.cursor().position.line,
+                hovered_range: hovered_range.clone(),
             })
             .width(Fill)
             .height(Fill);
-            scrollable(stack![input, layer].width(width))
+            let scroll_view = scrollable(stack![input, layer].width(width))
                 .direction(scrollable::Direction::Both {
                     horizontal: Default::default(),
                     vertical: Default::default(),
@@ -933,8 +1094,12 @@ impl Editor {
                 .id(SCROLL_ID)
                 .width(Fill)
                 .height(Fill)
-                .on_scroll(|v| Message::Scrolled(v.absolute_offset()))
-                .into()
+                .on_scroll(|v| Message::Scrolled(v.absolute_offset()));
+            if let Some(popup) = self.hover.view(self.active, size, tab.scroll, read_only) {
+                stack![scroll_view, popup].width(Fill).height(Fill).into()
+            } else {
+                scroll_view.into()
+            }
         });
         let pos = tab.content.cursor().position;
         let path = tab.syntax.breadcrumb(&tab.source, pos.line, pos.column);
@@ -1535,5 +1700,116 @@ mod tests {
         assert_eq!(remote.tabs[0].decorations.diffs.len(), 1);
         let _ = remote.update(Message::JumpLine(2), &store, &backend);
         assert!(!remote.tabs[0].show_diff);
+    }
+
+    #[test]
+    fn hover_image_update_replaces_tag_and_supports_undo() {
+        use dockyard_core::{Backend, BackendEvent, FakeBackend};
+        use dockyard_editor::{ImageUpdateInfo, ImageUpdateStatus};
+
+        let fake = FakeBackend::mockup(Default::default()).remove(0);
+        let store = Store::new(Default::default());
+        let backend = fake.id();
+        for resource in &fake.data().resources {
+            store.apply(BackendEvent::Upsert(resource.clone()));
+        }
+        let mut editor = Editor::examples(vec![Arc::new(dockyard_compose::DemoServices)]);
+        editor.refresh(&store, &backend);
+
+        let line = editor.tabs[0]
+            .source
+            .lines()
+            .position(|l| l.contains("image: redis:7.4"))
+            .unwrap();
+        let col = editor.tabs[0]
+            .source
+            .lines()
+            .nth(line)
+            .unwrap()
+            .find("redis:7.4")
+            .unwrap();
+
+        let _ = editor.update(Message::HoverAt { line, col }, &store, &backend);
+        let _ = editor.update(Message::HoverShow(1), &store, &backend);
+        assert!(editor.hover_open());
+        let range = editor.hover.highlighted_range(0).unwrap();
+        assert_eq!(&editor.tabs[0].source[range.clone()], "redis:7.4");
+
+        let _ = editor.update(
+            Message::ImageVersions(
+                "redis:7.4".into(),
+                ImageUpdateInfo {
+                    status: ImageUpdateStatus::UpdateAvailable,
+                    repository: "redis".into(),
+                    current_tag: "7.4".into(),
+                    recommended: Some("7.4.3".into()),
+                    newer_versions: vec!["7.4.3".into(), "8.0.0".into()],
+                    note: None,
+                },
+            ),
+            &store,
+            &backend,
+        );
+
+        let _ = editor.update(
+            Message::HoverReplace(range, "redis:7.4.3".into()),
+            &store,
+            &backend,
+        );
+        assert!(!editor.hover_open());
+        assert!(editor.tabs[0].source.contains("image: redis:7.4.3"));
+        assert!(
+            editor.tabs[0]
+                .decorations
+                .diffs
+                .iter()
+                .any(|d| d.service == "redis" && d.field == "image")
+        );
+
+        let _ = editor.update(Message::Undo, &store, &backend);
+        assert!(editor.tabs[0].source.contains("image: redis:7.4\n"));
+        assert!(
+            !editor.tabs[0]
+                .decorations
+                .diffs
+                .iter()
+                .any(|d| d.service == "redis" && d.field == "image")
+        );
+    }
+
+    #[test]
+    fn hover_mem_limit_and_caret_quick_doc_surface_diagnostics() {
+        use dockyard_core::{Backend, BackendEvent, FakeBackend};
+
+        let fake = FakeBackend::mockup(Default::default()).remove(0);
+        let store = Store::new(Default::default());
+        let backend = fake.id();
+        for resource in &fake.data().resources {
+            store.apply(BackendEvent::Upsert(resource.clone()));
+        }
+        let mut editor = Editor::examples(vec![Arc::new(dockyard_compose::DemoServices)]);
+        editor.refresh(&store, &backend);
+
+        let line = editor.tabs[0]
+            .source
+            .lines()
+            .position(|l| l.contains("mem_limit: 64m"))
+            .unwrap();
+        let col = editor.tabs[0]
+            .source
+            .lines()
+            .nth(line)
+            .unwrap()
+            .find("64m")
+            .unwrap();
+        editor.tabs[0].content.move_to(text_editor::Cursor {
+            position: text_editor::Position { line, column: col },
+            selection: None,
+        });
+
+        let _ = editor.update(Message::HoverAtCaret, &store, &backend);
+        assert!(editor.hover_open());
+        let _ = editor.update(Message::HoverDismiss, &store, &backend);
+        assert!(!editor.hover_open());
     }
 }

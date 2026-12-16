@@ -12,12 +12,12 @@ workflow of a JetBrains IDE (New UI, dark theme). Working name: **Dockyard**.
 
 ## Current phase
 **Phase 2–3 is active. Focus on Docker and Compose usability. Kubernetes is deferred.**
-The latest implementation milestone fixes the SSH tab bar (keeping one tab row with inline
-`Live diff · N` and `▲ N` indicators only when non-zero) and adds conflict-checked editing,
-saving (`Command::WriteCompose`), and confirmed Compose `Up` / `Recreate` / `Down`
-(`Command::RemoteCompose`) for remote SSH stacks (both host paths and Dockhand `/app/data/stacks/`
-containers), alongside the live-vs-file Compose diff, Services tree context menus, Search
-Everywhere (`Cmd/Ctrl+K`), and bidirectional Compose jump-to-definition.
+The latest implementation milestone adds JetBrains-style hover tooltips (and `F1` / `Ctrl+Q` Quick
+Documentation) across Compose YAML files—combining live Docker Store state (projects, services,
+networks, volumes, ports + collisions, memory/stats, healthchecks), Compose Spec docs, cross-file
+references, overlapping diagnostics with quick fixes, and cached container-registry version lookup
+with one-click tag updates—alongside the single-row SSH tab bar, conflict-checked remote Compose
+Save/Up/Recreate/Down, live-vs-file diff, Services context menus, and Search Everywhere (`Cmd/Ctrl+K`).
 See [the handoff](docs/WORKPLAN.md#session-handoff) for the next suggested work and known limits.
 [Current UI behavior](docs/UI-SPEC.md#current-docker-ui) takes precedence over future mockup features.
 Update this section and the work plan when a development step finishes.

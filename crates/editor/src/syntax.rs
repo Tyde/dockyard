@@ -23,6 +23,28 @@ pub struct Mapping {
     pub value: Option<Range<usize>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum YamlPart {
+    Key,
+    Value {
+        raw: String,
+        value: String,
+    },
+    SequenceItem {
+        index: usize,
+        raw: String,
+        value: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct YamlLocation {
+    pub path: Vec<String>,
+    pub range: Range<usize>,
+    pub line: usize,
+    pub part: YamlPart,
+}
+
 pub struct Syntax {
     language: Language,
     parser: Parser,
@@ -155,6 +177,162 @@ impl Syntax {
         let mut mappings = Vec::new();
         collect_mappings(tree.root_node(), source, &mut Vec::new(), &mut mappings);
         mappings
+    }
+
+    /// Resolve the YAML key, scalar value, or sequence item at a UTF-8 byte offset.
+    pub fn yaml_at(&self, source: &str, mut byte: usize) -> Option<YamlLocation> {
+        if self.language != Language::Yaml || byte >= source.len() {
+            return None;
+        }
+        while byte > 0 && !source.is_char_boundary(byte) {
+            byte -= 1;
+        }
+        let tree = self.tree.as_ref()?;
+        let leaf = tree.root_node().descendant_for_byte_range(byte, byte)?;
+
+        // Never treat comments as hoverable YAML elements.
+        let mut check = Some(leaf);
+        while let Some(node) = check {
+            if node.kind() == "comment" {
+                return None;
+            }
+            check = node.parent();
+        }
+
+        // Check if cursor is on a mapping key.
+        let mut cur = Some(leaf);
+        while let Some(node) = cur {
+            if matches!(node.kind(), "block_mapping_pair" | "flow_pair")
+                && let Some(key) = node.child_by_field_name("key")
+                && key.start_byte() <= byte
+                && byte < key.end_byte()
+            {
+                let path = collect_pair_path(node, source);
+                return (!path.is_empty()).then(|| YamlLocation {
+                    path,
+                    range: key.byte_range(),
+                    line: key.start_position().row,
+                    part: YamlPart::Key,
+                });
+            }
+            cur = node.parent();
+        }
+
+        // Otherwise check if cursor is on a scalar token (value or sequence item).
+        let scalar = enclosing_scalar(leaf)?;
+        if !(scalar.start_byte() <= byte && byte < scalar.end_byte()) {
+            return None;
+        }
+        let range = scalar.byte_range();
+        let raw = source.get(range.clone())?.to_owned();
+        let value = decode_key(&raw);
+        let line = scalar.start_position().row;
+
+        let mut seq_index = None;
+        let mut walk = scalar.parent();
+        let mut prev = scalar;
+        while let Some(node) = walk {
+            match node.kind() {
+                "block_sequence_item" => {
+                    if let Some(seq) = node.parent()
+                        && seq.kind() == "block_sequence"
+                    {
+                        let mut cursor = seq.walk();
+                        let idx = seq
+                            .children(&mut cursor)
+                            .filter(|c| c.kind() == "block_sequence_item")
+                            .position(|c| c.id() == node.id())
+                            .unwrap_or(0);
+                        seq_index = Some(idx);
+                    }
+                    let path = collect_pair_path(node, source);
+                    return Some(YamlLocation {
+                        path,
+                        range,
+                        line,
+                        part: YamlPart::SequenceItem {
+                            index: seq_index.unwrap_or(0),
+                            raw,
+                            value,
+                        },
+                    });
+                }
+                "flow_sequence" => {
+                    let mut cursor = node.walk();
+                    let idx = node
+                        .named_children(&mut cursor)
+                        .filter(|c| c.kind() != "comment")
+                        .position(|c| c.id() == prev.id())
+                        .unwrap_or(0);
+                    let path = collect_pair_path(node, source);
+                    return Some(YamlLocation {
+                        path,
+                        range,
+                        line,
+                        part: YamlPart::SequenceItem {
+                            index: idx,
+                            raw,
+                            value,
+                        },
+                    });
+                }
+                "block_mapping_pair" | "flow_pair" => {
+                    let path = collect_pair_path(node, source);
+                    return (!path.is_empty()).then_some(YamlLocation {
+                        path,
+                        range,
+                        line,
+                        part: YamlPart::Value { raw, value },
+                    });
+                }
+                _ => {}
+            }
+            prev = node;
+            walk = node.parent();
+        }
+        None
+    }
+}
+
+fn collect_pair_path(start: tree_sitter::Node<'_>, source: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut cur = Some(start);
+    while let Some(node) = cur {
+        if matches!(node.kind(), "block_mapping_pair" | "flow_pair")
+            && let Some(key) = node.child_by_field_name("key")
+        {
+            let text = source.get(key.byte_range()).unwrap_or_default();
+            keys.push(decode_key(text));
+        }
+        cur = node.parent();
+    }
+    keys.reverse();
+    keys
+}
+
+fn enclosing_scalar<'tree>(mut node: tree_sitter::Node<'tree>) -> Option<tree_sitter::Node<'tree>> {
+    loop {
+        match node.kind() {
+            "string_scalar"
+            | "integer_scalar"
+            | "float_scalar"
+            | "boolean_scalar"
+            | "null_scalar"
+            | "double_quote_scalar"
+            | "single_quote_scalar" => return Some(node),
+            "block_mapping_pair"
+            | "flow_pair"
+            | "block_sequence_item"
+            | "block_sequence"
+            | "flow_sequence"
+            | "block_mapping"
+            | "flow_mapping"
+            | "stream"
+            | "document" => return None,
+            _ => {
+                node = node.parent()?;
+            }
+        }
     }
 }
 
@@ -414,5 +592,155 @@ mod tests {
         let mut dockerfile = Syntax::new(Language::Dockerfile);
         dockerfile.highlight("FROM alpine\n");
         assert!(dockerfile.mappings("FROM alpine\n").is_empty());
+        assert!(dockerfile.yaml_at("FROM alpine\n", 0).is_none());
+    }
+
+    #[test]
+    fn yaml_at_resolves_keys_values_sequences_flow_and_ignores_comments() {
+        let source = concat!(
+            "# comment line\n",
+            "services:\n",
+            "  api:\n",
+            "    image: \"shop/api:1.14.2\"\n",
+            "    ports:\n",
+            "      - \"8080:8080\"\n",
+            "      - 9090\n",
+            "    depends_on:\n",
+            "      postgres: { condition: service_healthy }\n",
+            "    networks: [frontend, backend]\n",
+            "  db:\n",
+            "    ports:\n",
+            "      - target: 5432\n",
+            "        published: '5432'\n",
+            "    environment:\n",
+            "      LABEL: \"café\"\n",
+        );
+        let mut syntax = Syntax::new(Language::Yaml);
+        syntax.highlight(source);
+
+        // Comment returns None
+        assert_eq!(syntax.yaml_at(source, 4), None);
+
+        // Indentation whitespace before "api:" returns None
+        let api_indent = source.find("  api:").unwrap();
+        assert_eq!(syntax.yaml_at(source, api_indent), None);
+
+        // Key "api"
+        let api_pos = source.find("api:").unwrap();
+        let loc = syntax.yaml_at(source, api_pos + 1).unwrap();
+        assert_eq!(loc.path, ["services", "api"]);
+        assert_eq!(loc.part, super::YamlPart::Key);
+        assert_eq!(&source[loc.range], "api");
+
+        // Double-quoted scalar value under image
+        let img_val = source.find("\"shop/api:1.14.2\"").unwrap();
+        let loc = syntax.yaml_at(source, img_val + 3).unwrap();
+        assert_eq!(loc.path, ["services", "api", "image"]);
+        assert_eq!(
+            loc.part,
+            super::YamlPart::Value {
+                raw: "\"shop/api:1.14.2\"".into(),
+                value: "shop/api:1.14.2".into(),
+            }
+        );
+
+        // Block sequence items
+        let p0 = source.find("\"8080:8080\"").unwrap();
+        let loc = syntax.yaml_at(source, p0 + 2).unwrap();
+        assert_eq!(loc.path, ["services", "api", "ports"]);
+        assert_eq!(
+            loc.part,
+            super::YamlPart::SequenceItem {
+                index: 0,
+                raw: "\"8080:8080\"".into(),
+                value: "8080:8080".into(),
+            }
+        );
+
+        let p1 = source.find("9090").unwrap();
+        let loc = syntax.yaml_at(source, p1 + 1).unwrap();
+        assert_eq!(loc.path, ["services", "api", "ports"]);
+        assert_eq!(
+            loc.part,
+            super::YamlPart::SequenceItem {
+                index: 1,
+                raw: "9090".into(),
+                value: "9090".into(),
+            }
+        );
+
+        // Flow mapping key and value
+        let cond_key = source.find("condition:").unwrap();
+        let loc = syntax.yaml_at(source, cond_key + 2).unwrap();
+        assert_eq!(
+            loc.path,
+            ["services", "api", "depends_on", "postgres", "condition"]
+        );
+        assert_eq!(loc.part, super::YamlPart::Key);
+
+        let cond_val = source.find("service_healthy").unwrap();
+        let loc = syntax.yaml_at(source, cond_val + 4).unwrap();
+        assert_eq!(
+            loc.path,
+            ["services", "api", "depends_on", "postgres", "condition"]
+        );
+        assert_eq!(
+            loc.part,
+            super::YamlPart::Value {
+                raw: "service_healthy".into(),
+                value: "service_healthy".into(),
+            }
+        );
+
+        // Flow sequence items
+        let net0 = source.find("frontend").unwrap();
+        let loc = syntax.yaml_at(source, net0 + 2).unwrap();
+        assert_eq!(loc.path, ["services", "api", "networks"]);
+        assert_eq!(
+            loc.part,
+            super::YamlPart::SequenceItem {
+                index: 0,
+                raw: "frontend".into(),
+                value: "frontend".into(),
+            }
+        );
+        let net1 = source.find("backend").unwrap();
+        let loc = syntax.yaml_at(source, net1 + 2).unwrap();
+        assert_eq!(
+            loc.part,
+            super::YamlPart::SequenceItem {
+                index: 1,
+                raw: "backend".into(),
+                value: "backend".into(),
+            }
+        );
+
+        // Mapping inside block sequence (long-syntax ports)
+        let target_key = source.find("target:").unwrap();
+        let loc = syntax.yaml_at(source, target_key + 1).unwrap();
+        assert_eq!(loc.path, ["services", "db", "ports", "target"]);
+        assert_eq!(loc.part, super::YamlPart::Key);
+        let pub_val = source.find("'5432'").unwrap();
+        let loc = syntax.yaml_at(source, pub_val + 2).unwrap();
+        assert_eq!(loc.path, ["services", "db", "ports", "published"]);
+        assert_eq!(
+            loc.part,
+            super::YamlPart::Value {
+                raw: "'5432'".into(),
+                value: "5432".into(),
+            }
+        );
+
+        // Multi-byte UTF-8 boundary snapping
+        let cafe = source.find("café").unwrap();
+        let loc = syntax.yaml_at(source, cafe + 4).unwrap(); // mid-char inside 'é'
+        assert_eq!(loc.path, ["services", "db", "environment", "LABEL"]);
+        assert_eq!(
+            loc.part,
+            super::YamlPart::Value {
+                raw: "\"café\"".into(),
+                value: "café".into(),
+            }
+        );
     }
 }

@@ -13,3 +13,16 @@ dockyard-core.workspace = true
 dockyard-editor.workspace = true
 dockyard-diagnostics.workspace = true
 tokio = { workspace = true, features = ["process", "io-util", "fs"] }
+http = "1.1"
+http-body-util = "0.1"
+hyper = { version = "1.3", features = ["client", "http1"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring"] }
+hyper-util = { version = "0.1.5", features = ["http1", "client-legacy", "tokio"] }
+rustls = { version = "0.23.45", default-features = false, features = ["std", "ring"] }
+rustls-platform-verifier = "0.7.1"
+jiff.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+url = "2.5.9"

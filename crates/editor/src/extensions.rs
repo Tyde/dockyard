@@ -13,6 +13,18 @@ pub struct Document<'a> {
 
 pub trait Provider: Send + Sync {
     fn provide(&self, doc: &Document<'_>, output: &mut Decorations);
+
+    fn hover(
+        &self,
+        _doc: &Document<'_>,
+        _location: &crate::YamlLocation,
+    ) -> Option<crate::HoverInfo> {
+        None
+    }
+
+    fn image_lookup(&self) -> Option<crate::ImageLookupFn> {
+        None
+    }
 }
 
 #[derive(Default)]
