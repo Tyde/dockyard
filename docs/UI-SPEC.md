@@ -66,7 +66,9 @@ The sections below this summary describe the target design. Use the Phase 2 chec
   backdrop or × closes; ArrowUp/Down move rows, Enter opens a file or directory, and Backspace goes
   Up; other editor/search/menu shortcuts are blocked while open and editor focus is restored on
   close. Disconnecting or removing the container closes the modal and cleans up pending responses.
-  Logs support service chips, text filtering and pause or resume of automatic following.
+  Logs support a JetBrains-style container filter dropdown with a searchable checklist popup
+  (All / None / Only toggles, project grouping, and per-container warning/error counts), text
+  filtering, severity filtering (`All` / `Warn+` / `Errors`), and pause or resume of automatic following.
   Docker log levels come from the line text (Postgres, logfmt, JSON including Pino numeric levels,
   zerolog codes, bracketed words), not from the stream, so plain stderr is not an error. A leading
   timestamp that repeats the row time is hidden.

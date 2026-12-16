@@ -1043,6 +1043,7 @@ impl Shell {
 
     fn open_search(&mut self) -> Task<Message> {
         self.menu.close();
+        self.logs.close_picker();
         self.dismiss_editor_hover();
         let problem_rows = self.problem_rows();
         let ctx = self.search_context();
@@ -2039,6 +2040,7 @@ impl Shell {
                 }
             }
             Message::Logs(logs::Message::Problems) => {
+                self.logs.close_picker();
                 self.show_problems = true;
                 self.show_security = false;
                 self.show_logs = true;
@@ -2826,6 +2828,9 @@ impl Shell {
                     self.copied = Some(("log line".into(), std::time::Instant::now()));
                     return clipboard::write(text);
                 }
+                Some(logs::Action::FocusPicker) => {
+                    return iced::widget::operation::focus(logs::PICKER_INPUT_ID);
+                }
                 None => {}
             },
             Message::CopyField(label, value) => {
@@ -2993,6 +2998,20 @@ impl Shell {
                     }
                     return Task::none();
                 }
+                if self.logs.is_picker_open() {
+                    match key {
+                        Key::Named(Named::Escape) => self.logs.close_picker(),
+                        Key::Named(Named::ArrowUp) => self.logs.move_picker(-1),
+                        Key::Named(Named::ArrowDown) => self.logs.move_picker(1),
+                        Key::Named(Named::Enter) if !captured => self.logs.accept_picker(),
+                        _ if modifiers.command() && key.to_latin(physical_key) == Some('k') => {
+                            self.logs.close_picker();
+                            return self.open_search();
+                        }
+                        _ => {}
+                    }
+                    return Task::none();
+                }
                 if self.editor_tags_open() && key == Key::Named(Named::Escape) {
                     if let Some(editor) = &mut self.editor {
                         return editor
@@ -3066,6 +3085,7 @@ impl Shell {
             }
             Message::ShowComposeOutputTab => {
                 if self.compose_output.has_run() {
+                    self.logs.close_picker();
                     self.compose_output.reopen_tab();
                     self.show_problems = false;
                     self.show_security = false;
@@ -3085,6 +3105,7 @@ impl Shell {
                 self.show_compose_output = false;
             }
             Message::ShowTerminalTab(id) => {
+                self.logs.close_picker();
                 self.show_problems = false;
                 self.show_security = false;
                 self.show_logs = true;
@@ -3117,6 +3138,7 @@ impl Shell {
                 }
             }
             Message::Tool(Tool::Problems) => {
+                self.logs.close_picker();
                 self.show_problems = !(self.show_problems && self.show_logs);
                 self.show_logs = self.show_problems;
                 if self.show_problems {
@@ -3125,6 +3147,7 @@ impl Shell {
                 }
             }
             Message::Tool(Tool::Security) => {
+                self.logs.close_picker();
                 self.show_security = !(self.show_security && self.show_logs);
                 self.show_logs = self.show_security;
                 if self.show_security {
@@ -3145,11 +3168,15 @@ impl Shell {
                         .terminals
                         .as_ref()
                         .is_some_and(terminal::Tabs::showing_shell);
+                if !self.show_logs {
+                    self.logs.close_picker();
+                }
                 if let Some(tabs) = &mut self.terminals {
                     tabs.show_logs();
                 }
             }
             Message::Tool(Tool::ComposeOutput) => {
+                self.logs.close_picker();
                 let showing_shell = self
                     .terminals
                     .as_ref()
@@ -3485,6 +3512,7 @@ impl Shell {
                         self.selected.as_ref(),
                         !(self.search.open
                             || self.menu.is_open()
+                            || self.logs.is_picker_open()
                             || self.editor_tags_open()
                             || self.files.is_some()
                             || self
@@ -3886,6 +3914,8 @@ impl Shell {
             stack![root, self.search.view().map(Message::Search)].into()
         } else if let Some(menu) = self.menu.view(self.window) {
             stack![root, menu.map(Message::Menu)].into()
+        } else if let Some(picker) = self.logs.picker_view(self.window) {
+            stack![root, picker.map(Message::Logs)].into()
         } else {
             root
         }
@@ -6443,5 +6473,73 @@ mod files_tests {
         assert!(!shell.show_security);
         assert!(shell.security.report_for(&postgres).is_none());
         assert_eq!(clears.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn logs_picker_keyboard_escape_cmd_k_and_panel_switches_close_picker() {
+        use dockyard_core::{Backend, FakeBackend};
+        let store = Store::new(Default::default());
+        let backend = FakeBackend::mockup(Default::default()).remove(0);
+        for snapshot in &backend.data().resources {
+            store.apply(BackendEvent::Upsert(snapshot.clone()));
+        }
+        for line in &backend.data().logs {
+            store.apply(BackendEvent::Log(line.resource.clone(), line.line.clone()));
+        }
+        let (mut shell, _) = Shell::boot(
+            store.clone(),
+            backend.id(),
+            Some(Workspace::Examples(vec![], None)),
+            None,
+        );
+        let _ = shell.update(Message::Refresh {
+            resources: true,
+            logs: true,
+            stats: false,
+        });
+
+        let _ = shell.update(Message::Logs(logs::Message::TogglePicker));
+        assert!(shell.logs.is_picker_open());
+
+        let _ = shell.update(Message::Key {
+            key: Key::Named(Named::ArrowDown),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::ArrowDown),
+            modifiers: Modifiers::empty(),
+            captured: false,
+        });
+        let _ = shell.update(Message::Key {
+            key: Key::Named(Named::Escape),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            modifiers: Modifiers::empty(),
+            captured: false,
+        });
+        assert!(!shell.logs.is_picker_open());
+
+        // Cmd/Ctrl+K closes picker and opens Search Everywhere.
+        let _ = shell.update(Message::Logs(logs::Message::TogglePicker));
+        assert!(shell.logs.is_picker_open());
+        let _ = shell.update(Message::Key {
+            key: Key::Character("k".into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyK),
+            modifiers: Modifiers::COMMAND,
+            captured: true,
+        });
+        assert!(!shell.logs.is_picker_open());
+        assert!(shell.search.open);
+        shell.search.close();
+
+        // Switching to Problems or Security closes the picker.
+        let _ = shell.update(Message::Logs(logs::Message::TogglePicker));
+        assert!(shell.logs.is_picker_open());
+        let _ = shell.update(Message::Logs(logs::Message::Problems));
+        assert!(!shell.logs.is_picker_open());
+        assert!(shell.show_problems);
+
+        let _ = shell.update(Message::Tool(Tool::Logs));
+        let _ = shell.update(Message::Logs(logs::Message::TogglePicker));
+        assert!(shell.logs.is_picker_open());
+        let _ = shell.update(Message::Tool(Tool::Security));
+        assert!(!shell.logs.is_picker_open());
+        assert!(shell.show_security);
     }
 }

@@ -7,12 +7,18 @@ use dockyard_core::{BackendId, LogLevel, LogLine, ResourceId, ResourceKind, Stor
 use iced::advanced::text::{Alignment, LineHeight, Shaping, Text, Wrapping};
 use iced::advanced::widget::Tree;
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, renderer};
-use iced::widget::{button, container, row, scrollable, text, text_input, tooltip};
-use iced::{Element, Event, Font, Length, Pixels, Point, Rectangle, Size, alignment};
+use iced::widget::{
+    Space, button, column, container, mouse_area, row, scrollable, text, text_input, tooltip,
+};
+use iced::{Element, Event, Font, Length, Padding, Pixels, Point, Rectangle, Size, alignment};
 
-use crate::{T, color, ghost_button_style, secondary_button_style, tooltip_box};
+use crate::{
+    T, click_anchor, color, font_ui_medium, ghost_button_style, h_divider, icons,
+    secondary_button_style, tooltip_box, v_divider,
+};
 
 const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
+pub(crate) const PICKER_INPUT_ID: &str = "logs-source-picker-input";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum LevelFilter {
@@ -27,6 +33,7 @@ pub(crate) enum Action {
     Inspect(ResourceId),
     Copy(String),
     ClearScope,
+    FocusPicker,
 }
 
 #[derive(Debug, Clone)]
@@ -34,8 +41,16 @@ pub(crate) enum Message {
     Filter(String),
     Level(LevelFilter),
     Toggle(ResourceId),
+    Solo(ResourceId),
     AllSources,
     ClearScope,
+    TogglePicker,
+    SetPickerAnchor(Rectangle),
+    ClosePicker,
+    PickerQuery(String),
+    PickerAccept,
+    PickerSelectAll,
+    PickerSelectNone,
     Follow,
     Scroll(f32),
     ClickRow(usize),
@@ -43,6 +58,14 @@ pub(crate) enum Message {
     InspectSelected,
     /// Handled by the shell: open the Problems panel.
     Problems,
+    Noop,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Source {
+    id: ResourceId,
+    name: String,
+    group: Option<String>,
 }
 
 #[derive(Clone)]
@@ -60,7 +83,7 @@ pub(crate) struct Logs {
     entries: Vec<Entry>,
     cursors: HashMap<ResourceId, u64>,
     source_meta: HashMap<ResourceId, (Option<u64>, ResourceId)>,
-    services: Vec<(ResourceId, String)>,
+    services: Vec<Source>,
     disabled: HashSet<ResourceId>,
     query: String,
     level: LevelFilter,
@@ -70,6 +93,10 @@ pub(crate) struct Logs {
     offset: f32,
     follow: bool,
     viewport: Rc<Cell<Size>>,
+    picker_open: bool,
+    picker_anchor: Option<Rectangle>,
+    picker_query: String,
+    picker_selected: usize,
 }
 
 impl Default for Logs {
@@ -91,6 +118,10 @@ impl Default for Logs {
             offset: 0.0,
             follow: true,
             viewport: Rc::new(Cell::new(Size::ZERO)),
+            picker_open: false,
+            picker_anchor: None,
+            picker_query: String::new(),
+            picker_selected: 0,
         }
     }
 }
@@ -101,6 +132,7 @@ impl Logs {
             self.backend = Some(backend.clone());
             self.selected = None;
             self.disabled.clear();
+            self.close_picker();
         }
         let mut ids = if let Some(id) = &self.selected {
             vec![id.clone()]
@@ -123,7 +155,7 @@ impl Logs {
         let mut metadata_changed = self.source_meta.keys().any(|id| !active.contains(id));
         self.source_meta.retain(|id, _| active.contains(id));
         let mut new_entries = Vec::new();
-        let mut services = Vec::new();
+        let mut services: Vec<Source> = Vec::new();
         for id in ids {
             let resource = store.get(&id);
             let service = resource
@@ -139,13 +171,26 @@ impl Logs {
                 metadata_changed = true;
                 self.source_meta.insert(id.clone(), metadata);
             }
-            if batch.oldest.is_some() {
-                let name = store
-                    .get(&service)
-                    .map_or_else(|| service.key.clone(), |r| r.name);
-                if !services.iter().any(|(existing, _)| existing == &service) {
-                    services.push((service.clone(), name));
-                }
+            if batch.oldest.is_some() && !services.iter().any(|existing| existing.id == service) {
+                let svc_res = store.get(&service);
+                let name = svc_res
+                    .as_ref()
+                    .map_or_else(|| service.key.clone(), |r| r.name.clone());
+                let group = (service.kind == ResourceKind::ComposeService)
+                    .then(|| {
+                        svc_res
+                            .as_ref()
+                            .and_then(|r| r.parent.as_ref())
+                            .filter(|p| p.kind == ResourceKind::ComposeProject)
+                            .and_then(|p| store.get(p))
+                            .map(|p| p.name)
+                    })
+                    .flatten();
+                services.push(Source {
+                    id: service.clone(),
+                    name,
+                    group,
+                });
             }
             new_entries.extend(batch.lines.into_iter().map(|(seq, line)| Entry {
                 id: service.clone(),
@@ -154,7 +199,10 @@ impl Logs {
                 line,
             }));
         }
-        let mut changed = self.services != services;
+        let disabled_before = self.disabled.len();
+        self.disabled
+            .retain(|id| services.iter().any(|existing| &existing.id == id));
+        let mut changed = self.services != services || self.disabled.len() != disabled_before;
         if metadata_changed {
             let previous_len = self.entries.len();
             self.entries.retain(|entry| {
@@ -173,6 +221,12 @@ impl Logs {
             }
         }
         self.services = services;
+        if self.services.len() <= 1 {
+            self.close_picker();
+        } else {
+            let max_sel = self.filtered_sources().len().saturating_sub(1);
+            self.picker_selected = self.picker_selected.min(max_sel);
+        }
         new_entries.sort_by_key(|e| (e.line.at, e.seq));
         if !new_entries.is_empty() {
             if self
@@ -220,6 +274,60 @@ impl Logs {
         self.scope_label.as_deref()
     }
 
+    pub(crate) fn is_picker_open(&self) -> bool {
+        self.picker_open && self.services.len() > 1
+    }
+
+    pub(crate) fn close_picker(&mut self) {
+        self.picker_open = false;
+        self.picker_query.clear();
+        self.picker_selected = 0;
+    }
+
+    pub(crate) fn move_picker(&mut self, delta: isize) {
+        let len = self.filtered_sources().len();
+        if len == 0 {
+            self.picker_selected = 0;
+            return;
+        }
+        self.picker_selected =
+            (self.picker_selected as isize + delta).rem_euclid(len as isize) as usize;
+    }
+
+    pub(crate) fn accept_picker(&mut self) {
+        let filtered = self.filtered_sources();
+        if let Some(&svc_idx) = filtered.get(self.picker_selected) {
+            let id = self.services[svc_idx].id.clone();
+            if !self.disabled.remove(&id) {
+                self.disabled.insert(id);
+            }
+            self.refilter();
+        }
+    }
+
+    fn filtered_sources(&self) -> Vec<usize> {
+        let tokens: Vec<String> = self
+            .picker_query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        self.services
+            .iter()
+            .enumerate()
+            .filter(|(_, src)| {
+                if tokens.is_empty() {
+                    return true;
+                }
+                let name = src.name.to_lowercase();
+                let group = src.group.as_deref().unwrap_or("").to_lowercase();
+                tokens
+                    .iter()
+                    .all(|tok| name.contains(tok) || group.contains(tok))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
     pub(crate) fn select(&mut self, store: &Store, id: Option<&ResourceId>) {
         if let Some(id) = id {
             self.backend = Some(id.backend.clone());
@@ -228,6 +336,7 @@ impl Logs {
         self.scope_label = id.and_then(|id| store.get(id)).map(|s| s.name);
         self.selected_entry = None;
         self.last_click = None;
+        self.close_picker();
         let reset = !self.disabled.is_empty();
         self.disabled.clear();
         if let Some(backend) = self.backend.clone() {
@@ -254,8 +363,8 @@ impl Logs {
                 || self
                     .services
                     .iter()
-                    .find(|(id, _)| id == &entry.id)
-                    .is_some_and(|(_, name)| name.to_lowercase().contains(query)))
+                    .find(|src| src.id == entry.id)
+                    .is_some_and(|src| src.name.to_lowercase().contains(query)))
     }
     fn refilter(&mut self) {
         let query = self.query.to_lowercase();
@@ -293,11 +402,69 @@ impl Logs {
                 }
                 self.refilter();
             }
+            Message::Solo(id) => {
+                let is_solo = !self.disabled.contains(&id)
+                    && self
+                        .services
+                        .iter()
+                        .all(|src| src.id == id || self.disabled.contains(&src.id));
+                self.disabled.clear();
+                if !is_solo {
+                    for src in &self.services {
+                        if src.id != id {
+                            self.disabled.insert(src.id.clone());
+                        }
+                    }
+                }
+                self.refilter();
+            }
             Message::AllSources => {
                 self.disabled.clear();
                 self.refilter();
             }
-            Message::ClearScope => return Some(Action::ClearScope),
+            Message::ClearScope => {
+                self.close_picker();
+                return Some(Action::ClearScope);
+            }
+            Message::TogglePicker => {
+                if self.picker_open {
+                    self.close_picker();
+                } else if self.services.len() > 1 {
+                    self.picker_open = true;
+                    self.picker_query.clear();
+                    self.picker_selected = 0;
+                    return Some(Action::FocusPicker);
+                }
+            }
+            Message::SetPickerAnchor(rect) => {
+                self.picker_anchor = Some(rect);
+            }
+            Message::ClosePicker => {
+                self.close_picker();
+            }
+            Message::PickerQuery(q) => {
+                self.picker_query = q;
+                self.picker_selected = 0;
+            }
+            Message::PickerAccept => {
+                self.accept_picker();
+            }
+            Message::PickerSelectAll => {
+                for idx in self.filtered_sources() {
+                    if let Some(src) = self.services.get(idx) {
+                        self.disabled.remove(&src.id);
+                    }
+                }
+                self.refilter();
+            }
+            Message::PickerSelectNone => {
+                for idx in self.filtered_sources() {
+                    if let Some(src) = self.services.get(idx) {
+                        self.disabled.insert(src.id.clone());
+                    }
+                }
+                self.refilter();
+            }
             Message::Follow => {
                 self.follow = !self.follow;
                 if self.follow {
@@ -333,8 +500,8 @@ impl Logs {
                     let svc = self
                         .services
                         .iter()
-                        .find(|(id, _)| id == &entry.id)
-                        .map_or("", |(_, n)| n.as_str());
+                        .find(|src| src.id == entry.id)
+                        .map_or("", |src| src.name.as_str());
                     let level = entry
                         .line
                         .tag
@@ -353,123 +520,279 @@ impl Logs {
                     return Some(Action::Inspect(entry.source.clone()));
                 }
             }
-            Message::Problems => {}
+            Message::Problems | Message::Noop => {}
         }
         None
     }
     pub(crate) fn toolbar_controls(&self) -> Element<'_, Message> {
-        let mut bar = row![]
-            .spacing(T.sizes.unit * 1.5)
-            .align_y(alignment::Vertical::Center);
-        if let Some(scope) = &self.scope_label {
-            let scope_pill = container(
-                row![
-                    text(format!("Scope: {}", source_label(scope)))
-                        .size(T.fonts.log_size)
-                        .color(color(T.text.primary)),
-                    tooltip(
-                        button(text("×").size(T.fonts.log_size))
-                            .padding([0., T.sizes.unit])
-                            .style(ghost_button_style(false))
-                            .on_press(Message::ClearScope),
-                        tooltip_box("Show all container logs"),
-                        tooltip::Position::Top,
-                    ),
-                ]
-                .spacing(T.sizes.unit)
-                .align_y(alignment::Vertical::Center),
-            )
-            .padding([T.sizes.unit * 0.5, T.sizes.unit * 1.5])
-            .style(|_| container::Style {
-                background: Some(color(T.bg.hover).into()),
-                border: iced::Border {
-                    color: color(T.border.button),
-                    width: 1.0,
-                    radius: (T.sizes.unit * 1.5).into(),
-                },
-                ..Default::default()
-            });
-            bar = bar.push(scope_pill);
+        let u = T.sizes.unit;
+        let mut bar = row![].spacing(u * 1.5).align_y(alignment::Vertical::Center);
+
+        let has_source_controls = !self.services.is_empty() || self.scope_label.is_some();
+        if has_source_controls {
+            bar = bar.push(v_divider(16.0));
         }
+
         if self.services.len() > 1 {
-            let mut chips = row![]
-                .spacing(T.sizes.unit)
+            let total = self.services.len();
+            let enabled: Vec<(usize, &Source)> = self
+                .services
+                .iter()
+                .enumerate()
+                .filter(|(_, src)| !self.disabled.contains(&src.id))
+                .collect();
+            let enabled_count = enabled.len();
+            let is_subset = enabled_count < total;
+            let is_scoped = self.scope_label.is_some();
+            let active_surface = is_subset || is_scoped || self.picker_open;
+            let picker_open = self.picker_open;
+
+            let mut trigger_content = row![]
+                .spacing(u * 1.25)
                 .align_y(alignment::Vertical::Center);
-            for (index, (id, name)) in self.services.iter().enumerate() {
-                let enabled = !self.disabled.contains(id);
-                let label = source_label(name);
-                let shortened = &label != name;
-                let dot_color = T.log_color(index);
-                let chip = button(
-                    row![
-                        container(iced::widget::Space::new())
-                            .width(T.sizes.unit * 1.5)
-                            .height(T.sizes.unit * 1.5)
-                            .style(move |_| container::Style {
-                                background: Some(color(dot_color).into()),
-                                border: iced::border::rounded(T.sizes.unit),
-                                ..Default::default()
-                            }),
-                        text(label).size(T.fonts.log_size),
-                    ]
-                    .spacing(T.sizes.unit * 1.25)
-                    .align_y(alignment::Vertical::Center),
-                )
-                .padding([T.sizes.unit * 0.75, T.sizes.unit * 2.0])
+            if let Some(scope) = &self.scope_label
+                && is_subset
+            {
+                trigger_content = trigger_content.push(
+                    text(format!("{}:", source_label(scope)))
+                        .size(T.fonts.log_size)
+                        .color(color(if picker_open {
+                            T.text.primary
+                        } else {
+                            T.text.secondary
+                        })),
+                );
+            }
+
+            if !is_subset {
+                if let Some(scope) = &self.scope_label {
+                    trigger_content = trigger_content
+                        .push(
+                            text(source_label(scope))
+                                .size(T.fonts.log_size)
+                                .font(font_ui_medium())
+                                .color(color(T.text.primary)),
+                        )
+                        .push(
+                            text(format!("({total})"))
+                                .size(T.fonts.log_size)
+                                .color(color(if picker_open {
+                                    T.text.primary
+                                } else {
+                                    T.text.secondary
+                                })),
+                        );
+                } else {
+                    trigger_content =
+                        trigger_content
+                            .push(
+                                text("Containers")
+                                    .size(T.fonts.log_size)
+                                    .color(color(T.text.primary)),
+                            )
+                            .push(text(format!("All ({total})")).size(T.fonts.log_size).color(
+                                color(if picker_open {
+                                    T.text.primary
+                                } else {
+                                    T.text.secondary
+                                }),
+                            ));
+                }
+            } else if enabled_count == 0 {
+                trigger_content = trigger_content
+                    .push(
+                        text("No containers")
+                            .size(T.fonts.log_size)
+                            .font(font_ui_medium())
+                            .color(color(if picker_open {
+                                T.text.primary
+                            } else {
+                                T.text.warn_card_title
+                            })),
+                    )
+                    .push(
+                        text(format!("(0/{total})"))
+                            .size(T.fonts.log_size)
+                            .color(color(if picker_open {
+                                T.text.primary
+                            } else {
+                                T.text.secondary
+                            })),
+                    );
+            } else if enabled_count == 1 {
+                let (idx, src) = enabled[0];
+                trigger_content = trigger_content
+                    .push(source_dot(T.log_color(idx), 6.0))
+                    .push(
+                        text(source_label(&src.name))
+                            .size(T.fonts.log_size)
+                            .font(font_ui_medium())
+                            .color(color(T.text.primary)),
+                    )
+                    .push(
+                        text(format!("(1/{total})"))
+                            .size(T.fonts.log_size)
+                            .color(color(if picker_open {
+                                T.text.primary
+                            } else {
+                                T.text.secondary
+                            })),
+                    );
+            } else if enabled_count == 2
+                && enabled[0].1.name.chars().count() + enabled[1].1.name.chars().count() <= 24
+            {
+                let (idx0, src0) = enabled[0];
+                let (idx1, src1) = enabled[1];
+                trigger_content = trigger_content
+                    .push(source_dot(T.log_color(idx0), 6.0))
+                    .push(
+                        text(format!("{},", src0.name))
+                            .size(T.fonts.log_size)
+                            .font(font_ui_medium())
+                            .color(color(T.text.primary)),
+                    )
+                    .push(source_dot(T.log_color(idx1), 6.0))
+                    .push(
+                        text(&src1.name)
+                            .size(T.fonts.log_size)
+                            .font(font_ui_medium())
+                            .color(color(T.text.primary)),
+                    )
+                    .push(
+                        text(format!("(2/{total})"))
+                            .size(T.fonts.log_size)
+                            .color(color(if picker_open {
+                                T.text.primary
+                            } else {
+                                T.text.secondary
+                            })),
+                    );
+            } else {
+                let mut dots = row![].spacing(3.0).align_y(alignment::Vertical::Center);
+                for &(idx, _) in enabled.iter().take(3) {
+                    dots = dots.push(source_dot(T.log_color(idx), 6.0));
+                }
+                trigger_content = trigger_content.push(dots).push(
+                    text(format!("{enabled_count} of {total} containers"))
+                        .size(T.fonts.log_size)
+                        .font(font_ui_medium())
+                        .color(color(T.text.primary)),
+                );
+            }
+
+            trigger_content = trigger_content.push(icons::chevron_down(if picker_open {
+                T.text.primary
+            } else {
+                T.text.secondary
+            }));
+
+            let trigger_btn = button(trigger_content)
+                .padding([u * 0.75, u * 2.0])
                 .style(move |_, status| button::Style {
                     background: Some(
-                        color(if enabled {
-                            if status == button::Status::Hovered {
-                                T.bg.accent_button
-                            } else {
-                                T.bg.selection
-                            }
-                        } else if status == button::Status::Hovered {
+                        color(if picker_open {
+                            T.bg.active
+                        } else if active_surface || status == button::Status::Hovered {
                             T.bg.hover
                         } else {
                             T.bg.panel
                         })
                         .into(),
                     ),
-                    text_color: color(if enabled {
-                        if status == button::Status::Hovered {
-                            T.text.on_accent
-                        } else {
-                            T.text.primary
-                        }
-                    } else if status == button::Status::Hovered {
-                        T.text.primary
-                    } else {
-                        T.text.secondary
-                    }),
+                    text_color: color(T.text.primary),
                     border: iced::Border {
-                        color: color(if enabled {
-                            T.border.accent
-                        } else {
-                            T.border.button
-                        }),
+                        color: color(
+                            if picker_open || (active_surface && status == button::Status::Hovered)
+                            {
+                                T.border.accent
+                            } else if active_surface || status == button::Status::Hovered {
+                                T.border.button
+                            } else {
+                                T.border.divider
+                            },
+                        ),
                         width: 1.0,
-                        radius: (T.sizes.unit * 2.5).into(),
+                        radius: (u * 1.5).into(),
                     },
-                    ..button::Style::default()
+                    ..Default::default()
                 })
-                .on_press(Message::Toggle(id.clone()));
-                chips = if shortened {
-                    chips.push(tooltip(chip, tooltip_box(name), tooltip::Position::Top))
-                } else {
-                    chips.push(chip)
-                };
+                .on_press(Message::TogglePicker);
+
+            let anchored = click_anchor(trigger_btn, Message::SetPickerAnchor);
+            if picker_open {
+                bar = bar.push(anchored);
+            } else {
+                let tip = trigger_tooltip(&enabled, total, self.scope_label.as_deref());
+                bar = bar.push(tooltip(anchored, tooltip_box(tip), tooltip::Position::Top));
             }
+
+            if is_subset {
+                bar = bar.push(tooltip(
+                    button(text("×").size(T.fonts.log_size))
+                        .padding([u * 0.5, u * 1.25])
+                        .style(ghost_button_style(false))
+                        .on_press(Message::AllSources),
+                    tooltip_box("Show all containers"),
+                    tooltip::Position::Top,
+                ));
+            } else if is_scoped {
+                bar = bar.push(tooltip(
+                    button(text("×").size(T.fonts.log_size))
+                        .padding([u * 0.5, u * 1.25])
+                        .style(ghost_button_style(false))
+                        .on_press(Message::ClearScope),
+                    tooltip_box("Show all container logs"),
+                    tooltip::Position::Top,
+                ));
+            }
+        } else if let Some(scope) = &self.scope_label {
+            let mut scope_row = row![]
+                .spacing(u * 1.25)
+                .align_y(alignment::Vertical::Center);
+            if self.services.len() == 1 {
+                scope_row = scope_row.push(source_dot(T.log_color(0), 6.0));
+            }
+            scope_row = scope_row
+                .push(
+                    text(source_label(scope))
+                        .size(T.fonts.log_size)
+                        .font(font_ui_medium())
+                        .color(color(T.text.primary)),
+                )
+                .push(tooltip(
+                    button(text("×").size(T.fonts.log_size))
+                        .padding([0., u])
+                        .style(ghost_button_style(false))
+                        .on_press(Message::ClearScope),
+                    tooltip_box("Show all container logs"),
+                    tooltip::Position::Top,
+                ));
+            let scope_chip = container(scope_row)
+                .padding([u * 0.5, u * 1.5])
+                .style(move |_| container::Style {
+                    background: Some(color(T.bg.hover).into()),
+                    border: iced::Border {
+                        color: color(T.border.button),
+                        width: 1.0,
+                        radius: (u * 1.5).into(),
+                    },
+                    ..Default::default()
+                });
+            bar = bar.push(scope_chip);
+        } else if self.services.len() == 1 {
             bar = bar.push(
-                scrollable(chips)
-                    .direction(scrollable::Direction::Horizontal(
-                        scrollable::Scrollbar::default(),
-                    ))
-                    .width(Length::Fill),
+                row![
+                    source_dot(T.log_color(0), 6.0),
+                    text(source_label(&self.services[0].name))
+                        .size(T.fonts.log_size)
+                        .color(color(T.text.secondary)),
+                ]
+                .spacing(u * 1.25)
+                .align_y(alignment::Vertical::Center),
             );
-        } else {
-            bar = bar.push(iced::widget::Space::new().width(Length::Fill));
         }
+
+        bar = bar.push(Space::new().width(Length::Fill));
 
         let mut warn_count = 0usize;
         let mut error_count = 0usize;
@@ -490,7 +813,7 @@ impl Logs {
             } else {
                 tint
             })))
-            .padding([T.sizes.unit * 0.75, T.sizes.unit * 1.75])
+            .padding([u * 0.75, u * 1.75])
             .style(ghost_button_style(active))
             .on_press(Message::Level(filter))
         };
@@ -527,7 +850,7 @@ impl Logs {
                     },
                 ),
             ]
-            .spacing(T.sizes.unit * 0.5)
+            .spacing(u * 0.5)
             .align_y(alignment::Vertical::Center),
         );
 
@@ -535,36 +858,28 @@ impl Logs {
             bar = bar
                 .push(
                     button(text("Copy").size(T.fonts.log_size))
-                        .padding([T.sizes.unit, T.sizes.unit * 1.75])
+                        .padding([u, u * 1.75])
                         .style(secondary_button_style)
                         .on_press(Message::CopySelected),
                 )
                 .push(
                     button(text("Inspect").size(T.fonts.log_size))
-                        .padding([T.sizes.unit, T.sizes.unit * 1.75])
+                        .padding([u, u * 1.75])
                         .style(secondary_button_style)
                         .on_press(Message::InspectSelected),
                 );
         }
 
-        bar = bar.push(
+        bar = bar.push(v_divider(16.0)).push(
             text_input("Filter logs", &self.query)
                 .on_input(Message::Filter)
-                .padding([T.sizes.unit, T.sizes.unit * 2.])
+                .padding([u, u * 2.])
                 .style(crate::filter_style)
                 .size(T.fonts.log_size)
-                .width(T.sizes.unit * 32.0),
+                .width(u * 32.0),
         );
         if !self.query.is_empty() {
             bar = bar.push(crate::clear_filter(Message::Filter(String::new())));
-        }
-        if !self.services.is_empty() && !self.disabled.is_empty() {
-            bar = bar.push(
-                button(text("All sources").size(T.fonts.log_size))
-                    .padding([T.sizes.unit, T.sizes.unit * 2.])
-                    .style(secondary_button_style)
-                    .on_press(Message::AllSources),
-            );
         }
         let following = self.follow;
         let follow_btn = button(
@@ -576,10 +891,10 @@ impl Logs {
                 }),
                 text(if following { "Following" } else { "Paused" }).size(T.fonts.log_size),
             ]
-            .spacing(T.sizes.unit)
+            .spacing(u)
             .align_y(alignment::Vertical::Center),
         )
-        .padding([T.sizes.unit, T.sizes.unit * 2.])
+        .padding([u, u * 2.])
         .style(move |_, status| button::Style {
             background: Some(
                 color(if following {
@@ -601,7 +916,7 @@ impl Logs {
             border: iced::Border {
                 color: color(T.border.button),
                 width: 1.0,
-                radius: (T.sizes.unit * 1.5).into(),
+                radius: (u * 1.5).into(),
             },
             ..Default::default()
         })
@@ -618,8 +933,347 @@ impl Logs {
         bar.into()
     }
 
+    pub(crate) fn picker_view(&self, window: Size) -> Option<Element<'_, Message>> {
+        if !self.is_picker_open() {
+            return None;
+        }
+        let u = T.sizes.unit;
+        let total = self.services.len();
+        let enabled_count = self
+            .services
+            .iter()
+            .filter(|src| !self.disabled.contains(&src.id))
+            .count();
+
+        let mut counts = vec![(0usize, 0usize, 0usize); total];
+        let pos_by_id: HashMap<&ResourceId, usize> = self
+            .services
+            .iter()
+            .enumerate()
+            .map(|(i, src)| (&src.id, i))
+            .collect();
+        for entry in &self.entries {
+            if let Some(&idx) = pos_by_id.get(&entry.id) {
+                counts[idx].0 += 1;
+                match entry.line.level {
+                    LogLevel::Warn => counts[idx].1 += 1,
+                    LogLevel::Error => counts[idx].2 += 1,
+                    _ => {}
+                }
+            }
+        }
+
+        let mut search_row = row![
+            text_input("Filter containers…", &self.picker_query)
+                .id(PICKER_INPUT_ID)
+                .on_input(Message::PickerQuery)
+                .on_submit(Message::PickerAccept)
+                .padding([u, u * 2.0])
+                .style(crate::filter_style)
+                .size(T.fonts.log_size)
+                .width(Length::Fill),
+        ]
+        .spacing(u)
+        .align_y(alignment::Vertical::Center);
+        if !self.picker_query.is_empty() {
+            search_row = search_row.push(crate::clear_filter(Message::PickerQuery(String::new())));
+        }
+        let search_header = container(search_row)
+            .padding([u * 1.75, u * 2.0])
+            .width(Length::Fill);
+
+        let filtered = self.filtered_sources();
+        let status_text = if self.picker_query.trim().is_empty() {
+            format!("{enabled_count} of {total} shown")
+        } else {
+            format!(
+                "{} matching · {enabled_count}/{total} shown",
+                filtered.len()
+            )
+        };
+        let mut quick_actions = row![
+            text(status_text).size(11.0).color(color(T.text.muted)),
+            Space::new().width(Length::Fill),
+            button(text("All").size(11.0))
+                .padding([u * 0.5, u * 1.25])
+                .style(ghost_button_style(false))
+                .on_press_maybe((!filtered.is_empty()).then_some(Message::PickerSelectAll)),
+            button(text("None").size(11.0))
+                .padding([u * 0.5, u * 1.25])
+                .style(ghost_button_style(false))
+                .on_press_maybe((!filtered.is_empty()).then_some(Message::PickerSelectNone)),
+        ]
+        .spacing(u * 0.75)
+        .align_y(alignment::Vertical::Center);
+        if self.scope_label.is_some() {
+            quick_actions = quick_actions.push(
+                button(text("All host").size(11.0))
+                    .padding([u * 0.5, u * 1.25])
+                    .style(crate::link_button_style(T.text.link_on_panel))
+                    .on_press(Message::ClearScope),
+            );
+        }
+        let action_bar = container(quick_actions)
+            .padding([u, u * 2.0])
+            .width(Length::Fill);
+
+        let mut list = column![].spacing(u * 0.5).padding([u, u * 1.25]);
+        if filtered.is_empty() {
+            list = list.push(
+                container(
+                    text("No matching containers.")
+                        .size(T.fonts.log_size)
+                        .color(color(T.text.muted)),
+                )
+                .padding([u * 3.0, u * 2.0])
+                .center_x(Length::Fill),
+            );
+        } else {
+            for (row_pos, &svc_idx) in filtered.iter().enumerate() {
+                let src = &self.services[svc_idx];
+                let selected = row_pos == self.picker_selected;
+                let enabled = !self.disabled.contains(&src.id);
+                let is_solo = enabled && enabled_count == 1;
+                let (line_count, warn_count, error_count) = counts[svc_idx];
+                let dot_color = T.log_color(svc_idx);
+
+                let checkbox = container(if enabled {
+                    Element::from(text("✓").size(10.0).color(color(T.text.on_accent)).center())
+                } else {
+                    Space::new().into()
+                })
+                .width(14.0)
+                .height(14.0)
+                .center(14.0)
+                .style(move |_| container::Style {
+                    background: Some(
+                        color(if enabled {
+                            T.bg.accent_button
+                        } else {
+                            T.bg.editor
+                        })
+                        .into(),
+                    ),
+                    border: iced::Border {
+                        color: color(if enabled {
+                            T.bg.accent_button
+                        } else {
+                            T.border.button
+                        }),
+                        width: 1.0,
+                        radius: 3.0.into(),
+                    },
+                    ..Default::default()
+                });
+
+                let name_color = if enabled {
+                    T.text.primary
+                } else {
+                    T.text.secondary
+                };
+                let name_text = if enabled {
+                    text(source_label(&src.name))
+                        .size(T.fonts.log_size)
+                        .font(font_ui_medium())
+                        .color(color(name_color))
+                } else {
+                    text(source_label(&src.name))
+                        .size(T.fonts.log_size)
+                        .color(color(name_color))
+                };
+
+                let mut toggle_row = row![checkbox, source_dot(dot_color, 7.0), name_text]
+                    .spacing(u * 1.5)
+                    .align_y(alignment::Vertical::Center);
+
+                if let Some(group) = &src.group
+                    && self.scope_label.as_deref() != Some(group.as_str())
+                {
+                    toggle_row = toggle_row.push(
+                        text(group.as_str())
+                            .size(11.0)
+                            .color(color(T.text.secondary)),
+                    );
+                }
+
+                toggle_row = toggle_row.push(Space::new().width(Length::Fill));
+
+                if error_count > 0 {
+                    toggle_row =
+                        toggle_row.push(text(format!("{error_count} err")).size(11.0).color(
+                            color(if selected {
+                                T.text.error_on_selection
+                            } else {
+                                T.text.error
+                            }),
+                        ));
+                } else if warn_count > 0 {
+                    toggle_row =
+                        toggle_row.push(text(format!("{warn_count} warn")).size(11.0).color(
+                            color(if selected {
+                                T.text.warn_card_title
+                            } else {
+                                T.status.warn
+                            }),
+                        ));
+                } else if line_count > 0 {
+                    toggle_row = toggle_row.push(
+                        text(format!("{line_count}"))
+                            .size(11.0)
+                            .color(color(T.text.secondary)),
+                    );
+                }
+
+                let toggle_btn = button(toggle_row)
+                    .width(Length::Fill)
+                    .padding([u * 1.25, u * 1.5])
+                    .style(move |_, status| button::Style {
+                        background: Some(
+                            color(if selected {
+                                T.bg.selection
+                            } else if status == button::Status::Hovered {
+                                T.bg.hover
+                            } else {
+                                T.bg.panel
+                            })
+                            .into(),
+                        ),
+                        border: iced::border::rounded(u),
+                        ..Default::default()
+                    })
+                    .on_press(Message::Toggle(src.id.clone()));
+
+                let solo_btn = button(text(if is_solo { "All" } else { "Only" }).size(11.0))
+                    .padding([u * 0.75, u * 1.25])
+                    .style(ghost_button_style(false))
+                    .on_press(Message::Solo(src.id.clone()));
+
+                let item_row = container(
+                    row![toggle_btn, solo_btn]
+                        .spacing(u * 0.5)
+                        .align_y(alignment::Vertical::Center),
+                )
+                .style(move |_| container::Style {
+                    background: Some(
+                        color(if selected { T.bg.selection } else { T.bg.panel }).into(),
+                    ),
+                    border: iced::border::rounded(u),
+                    ..Default::default()
+                });
+                list = list.push(item_row);
+            }
+        }
+
+        let card_width = 340.0_f32.min((window.width - 16.0).max(220.0));
+        let edge = 8.0_f32;
+        let anchor = self.picker_anchor.unwrap_or(Rectangle::new(
+            Point::new(u * 12.0, (window.height - T.sizes.logs_height).max(edge)),
+            Size::new(140.0, 24.0),
+        ));
+        let left = anchor
+            .x
+            .clamp(edge, (window.width - card_width - edge).max(edge));
+        let open_upward = anchor.y >= 180.0;
+        let max_h = if open_upward {
+            (anchor.y - u - edge).clamp(140.0, 360.0)
+        } else {
+            (window.height - (anchor.y + anchor.height + u) - edge).clamp(140.0, 360.0)
+        };
+
+        let card = mouse_area(
+            container(column![
+                search_header,
+                h_divider(),
+                action_bar,
+                h_divider(),
+                scrollable(list).height(Length::Shrink).width(Length::Fill),
+            ])
+            .width(card_width)
+            .max_height(max_h)
+            .clip(true)
+            .style(move |_| container::Style {
+                background: Some(color(T.bg.panel).into()),
+                border: iced::Border {
+                    color: color(T.border.button),
+                    width: 1.0,
+                    radius: (u * 2.0).into(),
+                },
+                shadow: iced::Shadow {
+                    color: iced::Color::from_rgba(0., 0., 0., 0.5),
+                    offset: iced::Vector::new(0., 8.),
+                    blur_radius: 24.,
+                },
+                ..Default::default()
+            }),
+        )
+        .on_press(Message::Noop)
+        .on_right_press(Message::Noop)
+        .on_middle_press(Message::Noop)
+        .on_scroll(|_| Message::Noop);
+
+        let positioned = if open_upward {
+            let bottom = (window.height - anchor.y + u).max(edge);
+            container(card)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_y(alignment::Vertical::Bottom)
+                .padding(Padding {
+                    top: edge,
+                    right: edge,
+                    bottom,
+                    left,
+                })
+        } else {
+            let top = (anchor.y + anchor.height + u).max(edge);
+            container(card)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_y(alignment::Vertical::Top)
+                .padding(Padding {
+                    top,
+                    right: edge,
+                    bottom: edge,
+                    left,
+                })
+        };
+
+        let backdrop = mouse_area(positioned)
+            .on_press(Message::ClosePicker)
+            .on_right_press(Message::ClosePicker)
+            .on_middle_press(Message::ClosePicker)
+            .on_scroll(|_| Message::Noop)
+            .interaction(mouse::Interaction::Idle);
+
+        Some(crate::files::pointer_shield(backdrop))
+    }
+
     pub(crate) fn body_view(&self) -> Element<'_, Message> {
         if self.hits.is_empty() {
+            if !self.services.is_empty()
+                && !self.entries.is_empty()
+                && self
+                    .services
+                    .iter()
+                    .all(|src| self.disabled.contains(&src.id))
+            {
+                let u = T.sizes.unit;
+                return container(
+                    column![
+                        text("All container log sources are hidden.")
+                            .size(T.fonts.log_size)
+                            .color(color(T.text.muted)),
+                        button(text("Show all containers").size(T.fonts.log_size))
+                            .padding([u, u * 2.0])
+                            .style(secondary_button_style)
+                            .on_press(Message::AllSources),
+                    ]
+                    .spacing(u * 2.0)
+                    .align_x(alignment::Horizontal::Center),
+                )
+                .center(Length::Fill)
+                .style(|_| container::Style::default().background(color(T.bg.editor)))
+                .into();
+            }
             let message = if self.services.is_empty() {
                 if self.selected.is_some() {
                     "No logs are available for this selection yet."
@@ -628,12 +1282,6 @@ impl Logs {
                 }
             } else if self.entries.is_empty() {
                 "No log lines are available yet."
-            } else if self
-                .services
-                .iter()
-                .all(|(id, _)| self.disabled.contains(id))
-            {
-                "All log sources are hidden. Choose All sources to restore them."
             } else if self.level != LevelFilter::All {
                 "No log lines match this severity filter."
             } else if !self.query.is_empty() {
@@ -659,6 +1307,44 @@ impl Logs {
             follow: self.follow,
             viewport: self.viewport.clone(),
         })
+    }
+}
+
+fn source_dot<'a>(tint: crate::theme::Rgba, size: f32) -> Element<'a, Message> {
+    container(Space::new())
+        .width(size)
+        .height(size)
+        .style(move |_| container::Style {
+            background: Some(color(tint).into()),
+            border: iced::border::rounded(size / 2.0),
+            ..Default::default()
+        })
+        .into()
+}
+
+fn trigger_tooltip(enabled: &[(usize, &Source)], total: usize, scope: Option<&str>) -> String {
+    if enabled.len() == total {
+        return match scope {
+            Some(s) => format!("Filter containers in {s}"),
+            None => "Filter containers in log stream".into(),
+        };
+    }
+    if enabled.is_empty() {
+        return "No containers selected — click to choose".into();
+    }
+    let shown: Vec<&str> = enabled
+        .iter()
+        .take(6)
+        .map(|(_, s)| s.name.as_str())
+        .collect();
+    if enabled.len() > 6 {
+        format!(
+            "Showing: {}, … +{} more",
+            shown.join(", "),
+            enabled.len() - 6
+        )
+    } else {
+        format!("Showing: {}", shown.join(", "))
     }
 }
 
@@ -780,7 +1466,7 @@ fn without_leading_timestamp(text: &str) -> &str {
 struct LogRows<'a> {
     entries: &'a [Entry],
     hits: &'a [usize],
-    services: &'a [(ResourceId, String)],
+    services: &'a [Source],
     selected_entry: Option<usize>,
     offset: f32,
     follow: bool,
@@ -872,7 +1558,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for LogRows<'_> {
         let source_width = self
             .services
             .iter()
-            .map(|(_, name)| name.chars().count())
+            .map(|src| src.name.chars().count())
             .max()
             .unwrap_or_default()
             .clamp(8, MAX_CHARS + 1) as f32
@@ -932,9 +1618,9 @@ impl Widget<Message, iced::Theme, iced::Renderer> for LogRows<'_> {
                 let svc = self
                     .services
                     .iter()
-                    .position(|(id, _)| id == &entry.id)
+                    .position(|src| src.id == entry.id)
                     .unwrap_or(0);
-                let name = self.services.get(svc).map_or("", |(_, n)| n.as_str());
+                let name = self.services.get(svc).map_or("", |src| src.name.as_str());
                 let time = entry.line.at.strftime("%H:%M:%S%.3f").to_string();
                 let level = entry
                     .line
@@ -1096,7 +1782,18 @@ mod tests {
             ResourceKind::ComposeService,
             "b",
         );
-        logs.services = vec![(a.clone(), "api".into()), (b.clone(), "worker".into())];
+        logs.services = vec![
+            Source {
+                id: a.clone(),
+                name: "api".into(),
+                group: None,
+            },
+            Source {
+                id: b.clone(),
+                name: "worker".into(),
+                group: None,
+            },
+        ];
         logs.disabled.extend([a, b]);
         logs.update(Message::AllSources);
         assert!(logs.disabled.is_empty());
@@ -1332,5 +2029,163 @@ mod tests {
         };
         assert!(!copied.contains('\x1b'));
         assert!(copied.contains("[JobQueue] Job café added"));
+    }
+
+    fn setup_multi_project_logs() -> (Store, BackendId, Logs, ResourceId, ResourceId, ResourceId) {
+        let store = Store::new(StoreConfig::default());
+        let backend = BackendId("docker:test".into());
+        let alpha = ResourceId::new(&backend, ResourceKind::ComposeProject, "alpha");
+        let beta = ResourceId::new(&backend, ResourceKind::ComposeProject, "beta");
+        let svc_api = ResourceId::new(&backend, ResourceKind::ComposeService, "alpha/api");
+        let svc_db = ResourceId::new(&backend, ResourceKind::ComposeService, "alpha/postgres");
+        let svc_web = ResourceId::new(&backend, ResourceKind::ComposeService, "beta/web");
+        let c_api = ResourceId::new(&backend, ResourceKind::Container, "alpha-api-1");
+        let c_db = ResourceId::new(&backend, ResourceKind::Container, "alpha-postgres-1");
+        let c_web = ResourceId::new(&backend, ResourceKind::Container, "beta-web-1");
+        for (id, parent, name) in [
+            (&alpha, None, "alpha"),
+            (&beta, None, "beta"),
+            (&svc_api, Some(alpha.clone()), "api"),
+            (&svc_db, Some(alpha.clone()), "postgres"),
+            (&svc_web, Some(beta.clone()), "web"),
+            (&c_api, Some(svc_api.clone()), "alpha-api-1"),
+            (&c_db, Some(svc_db.clone()), "alpha-postgres-1"),
+            (&c_web, Some(svc_web.clone()), "beta-web-1"),
+        ] {
+            store.apply(BackendEvent::Upsert(ResourceSnapshot {
+                id: id.clone(),
+                parent,
+                name: name.into(),
+                health: Health::Running,
+                labels: Default::default(),
+                detail: Default::default(),
+            }));
+        }
+        for (cid, at, msg) in [
+            (&c_api, "2026-01-01T00:00:01Z", "api ready"),
+            (&c_db, "2026-01-01T00:00:02Z", "pg ready"),
+            (&c_web, "2026-01-01T00:00:03Z", "web ready"),
+        ] {
+            store.apply(BackendEvent::Log(
+                cid.clone(),
+                LogLine {
+                    at: at.parse().unwrap(),
+                    stream: LogStream::Stdout,
+                    level: LogLevel::Info,
+                    tag: None,
+                    text: msg.into(),
+                },
+            ));
+        }
+        let mut logs = Logs::default();
+        logs.refresh(&store, &backend);
+        (store, backend, logs, svc_api, svc_db, svc_web)
+    }
+
+    #[test]
+    fn picker_filtering_navigation_solo_and_select_all_none() {
+        let (store, backend, mut logs, svc_api, svc_db, svc_web) = setup_multi_project_logs();
+        assert_eq!(logs.services.len(), 3);
+        assert_eq!(logs.hits.len(), 3);
+        assert!(!logs.is_picker_open());
+
+        assert_eq!(
+            logs.update(Message::TogglePicker),
+            Some(Action::FocusPicker)
+        );
+        assert!(logs.is_picker_open());
+        assert!(logs.picker_view(Size::new(1440.0, 900.0)).is_some());
+
+        // Filter by project group and container name tokens.
+        logs.update(Message::PickerQuery("alpha post".into()));
+        let filtered = logs.filtered_sources();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(logs.services[filtered[0]].id, svc_db);
+
+        // Filtered SelectNone / SelectAll only touch matching items.
+        logs.update(Message::PickerSelectNone);
+        assert_eq!(logs.disabled.len(), 1);
+        assert!(logs.disabled.contains(&svc_db));
+        assert_eq!(logs.hits.len(), 2);
+
+        logs.update(Message::PickerSelectAll);
+        assert!(logs.disabled.is_empty());
+        assert_eq!(logs.hits.len(), 3);
+
+        // Clear query and navigate with move_picker + accept_picker.
+        logs.update(Message::PickerQuery(String::new()));
+        assert_eq!(logs.filtered_sources().len(), 3);
+        logs.move_picker(-1);
+        assert_eq!(logs.picker_selected, 2);
+        logs.move_picker(1);
+        assert_eq!(logs.picker_selected, 0);
+        logs.accept_picker();
+        assert_eq!(logs.disabled.len(), 1);
+        assert_eq!(logs.hits.len(), 2);
+
+        // Refreshing unscoped logs preserves disabled Compose service IDs.
+        logs.refresh(&store, &backend);
+        assert_eq!(logs.disabled.len(), 1);
+        assert_eq!(logs.hits.len(), 2);
+
+        // Solo isolates one source, and calling Solo again restores all.
+        logs.update(Message::Solo(svc_web.clone()));
+        assert_eq!(logs.hits.len(), 1);
+        assert!(!logs.disabled.contains(&svc_web));
+        assert!(logs.disabled.contains(&svc_api));
+        assert!(logs.disabled.contains(&svc_db));
+
+        logs.refresh(&store, &backend);
+        assert_eq!(logs.hits.len(), 1);
+        assert!(logs.disabled.contains(&svc_api));
+        assert!(logs.disabled.contains(&svc_db));
+
+        logs.update(Message::Solo(svc_web.clone()));
+        assert!(logs.disabled.is_empty());
+        assert_eq!(logs.hits.len(), 3);
+
+        logs.update(Message::ClosePicker);
+        assert!(!logs.is_picker_open());
+    }
+
+    #[test]
+    fn picker_auto_closes_and_prunes_disabled_when_sources_drop() {
+        let (store, backend, mut logs, svc_api, svc_db, svc_web) = setup_multi_project_logs();
+        let _ = logs.update(Message::TogglePicker);
+        assert!(logs.is_picker_open());
+
+        logs.update(Message::Solo(svc_api.clone()));
+        assert!(logs.disabled.contains(&svc_db));
+        assert!(logs.disabled.contains(&svc_web));
+
+        // Selecting a single container drops sources to 1 -> picker closes & disabled resets.
+        let c_api = ResourceId::new(&backend, ResourceKind::Container, "alpha-api-1");
+        logs.select(&store, Some(&c_api));
+        assert!(!logs.is_picker_open());
+        assert!(logs.disabled.is_empty());
+        assert_eq!(logs.services.len(), 1);
+
+        // Opening picker with <= 1 source is a no-op.
+        assert_eq!(logs.update(Message::TogglePicker), None);
+        assert!(!logs.is_picker_open());
+    }
+
+    #[test]
+    fn trigger_tooltip_summarizes_all_empty_and_subset_states() {
+        let (_store, _backend, logs, _svc_api, _svc_db, _svc_web) = setup_multi_project_logs();
+        let all: Vec<(usize, &Source)> = logs.services.iter().enumerate().collect();
+        assert_eq!(
+            trigger_tooltip(&all, 3, None),
+            "Filter containers in log stream"
+        );
+        assert_eq!(
+            trigger_tooltip(&all, 3, Some("alpha")),
+            "Filter containers in alpha"
+        );
+        assert_eq!(
+            trigger_tooltip(&[], 3, None),
+            "No containers selected — click to choose"
+        );
+        assert!(trigger_tooltip(&all[..1], 3, None).starts_with("Showing: "));
     }
 }
