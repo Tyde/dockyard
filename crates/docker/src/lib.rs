@@ -2,6 +2,7 @@
 mod compose_files;
 mod compose_paths;
 mod compose_ssh;
+mod container_files;
 mod endpoint;
 mod exec;
 mod mapping;
@@ -10,6 +11,7 @@ mod streams;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 const MAX_CONCURRENT_READS: usize = 4;
+const MAX_CONCURRENT_FILE_READS: usize = 4;
 const LIFECYCLE_LOOKBACK_SECS: i64 = 600;
 
 use async_trait::async_trait;
@@ -123,6 +125,8 @@ impl DockerBackend {
         let mut reads: tokio::task::JoinSet<Vec<dockyard_core::ComposeFile>> =
             tokio::task::JoinSet::new();
         let read_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_READS));
+        let mut files = tokio::task::JoinSet::new();
+        let file_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FILE_READS));
         let mut ops = tokio::task::JoinSet::new();
         let op_permits = Arc::new(tokio::sync::Semaphore::new(1));
         state.connected_at = Some(tokio::time::Instant::now());
@@ -165,6 +169,30 @@ impl DockerBackend {
                         .await
                         .map_err(reason)?;
                 }
+                Some(response) = files.join_next_with_id() => {
+                    let (task_id, result) = match response {
+                        Ok((task_id, result)) => (task_id, result),
+                        Err(err) => (
+                            err.id(),
+                            Err(BackendError::Failed("Container file worker stopped".into())),
+                        ),
+                    };
+                    let Some(id) = state.files.remove(&task_id) else {
+                        continue;
+                    };
+                    let done = match result {
+                        Ok(response) => {
+                            sink.send(BackendEvent::ContainerFiles(id, response))
+                                .await
+                                .map_err(reason)?;
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    };
+                    sink.send(BackendEvent::CommandDone(id, done))
+                        .await
+                        .map_err(reason)?;
+                }
                 Some(response) = ops.join_next_with_id() => {
                     let (task_id, result) = match response {
                         Ok((task_id, res)) => (task_id, res),
@@ -194,6 +222,46 @@ impl DockerBackend {
                                         request.read(client).await
                                     });
                                     state.reads.insert(handle.id(), (envelope.id, project));
+                                    continue;
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }
+                        Command::ListContainerDir(container, path) => {
+                            match container_files::Request::new(
+                                &container,
+                                &path,
+                                container_files::Operation::List,
+                                &state.inventory,
+                            ) {
+                                Ok(request) => {
+                                    let permits = Arc::clone(&file_permits);
+                                    let client = docker.clone();
+                                    let handle = files.spawn(async move {
+                                        let _permit = permits.acquire_owned().await.ok();
+                                        request.execute(client).await
+                                    });
+                                    state.files.insert(handle.id(), envelope.id);
+                                    continue;
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }
+                        Command::ReadContainerFile(container, path) => {
+                            match container_files::Request::new(
+                                &container,
+                                &path,
+                                container_files::Operation::Read,
+                                &state.inventory,
+                            ) {
+                                Ok(request) => {
+                                    let permits = Arc::clone(&file_permits);
+                                    let client = docker.clone();
+                                    let handle = files.spawn(async move {
+                                        let _permit = permits.acquire_owned().await.ok();
+                                        request.execute(client).await
+                                    });
+                                    state.files.insert(handle.id(), envelope.id);
                                     continue;
                                 }
                                 Err(error) => Err(error),
@@ -371,9 +439,7 @@ impl Backend for DockerBackend {
                 return;
             }
             let mut state = Session::default();
-            let Err(mut reason) = self.session(&sink, &mut commands, &mut state).await else {
-                return;
-            };
+            let outcome = self.session(&sink, &mut commands, &mut state).await;
             // A server that immediately closes /events should also back off.
             if state
                 .connected_at
@@ -385,6 +451,7 @@ impl Backend for DockerBackend {
                 .reads
                 .drain()
                 .map(|(tid, (id, _))| (tid, id))
+                .chain(state.files.drain())
                 .chain(state.ops.drain())
             {
                 if sink
@@ -411,6 +478,9 @@ impl Backend for DockerBackend {
                     return;
                 }
             }
+            let Err(mut reason) = outcome else {
+                return;
+            };
             state.logs.clear();
             state.stats.clear();
             if self.host().is_some_and(|host| host.starts_with("ssh://")) {
@@ -453,6 +523,8 @@ impl Backend for DockerBackend {
                     | Command::FollowLogs(..)
                     | Command::UnfollowLogs(_)
                     | Command::ReadCompose(_)
+                    | Command::ListContainerDir(..)
+                    | Command::ReadContainerFile(..)
                     | Command::Exec(_, _)
                     | Command::ExecInput(_, _)
                     | Command::ExecResize(_, _, _)
@@ -554,6 +626,7 @@ impl Drop for Worker {
 #[derive(Default)]
 struct Session {
     reads: HashMap<tokio::task::Id, (dockyard_core::CommandId, ResourceId)>,
+    files: HashMap<tokio::task::Id, dockyard_core::CommandId>,
     ops: HashMap<tokio::task::Id, dockyard_core::CommandId>,
     compose_env_paths: HashMap<ResourceId, Vec<String>>,
     connected_at: Option<tokio::time::Instant>,
@@ -826,10 +899,15 @@ mod tests {
         let backend = DockerBackend::at("invalid://missing");
         let id = ResourceId::new(&backend.id(), ResourceKind::Container, "c");
         let (sink, mut events) = EventSink::channel(8);
-        let (tx, rx) = mpsc::channel(2);
-        for (n, cmd) in [Command::Remove(id.clone()), Command::UnfollowLogs(id)]
-            .into_iter()
-            .enumerate()
+        let (tx, rx) = mpsc::channel(8);
+        for (n, cmd) in [
+            Command::Remove(id.clone()),
+            Command::UnfollowLogs(id.clone()),
+            Command::ListContainerDir(id.clone(), "/".into()),
+            Command::ReadContainerFile(id, "/app/README.md".into()),
+        ]
+        .into_iter()
+        .enumerate()
         {
             tx.send(CommandEnvelope {
                 id: CommandId(n as u64),
@@ -855,13 +933,15 @@ mod tests {
                 Err(BackendError::Unsupported(_))
             ))
         ));
-        assert_eq!(
-            events.recv().await,
-            Some(BackendEvent::CommandDone(
-                CommandId(1),
-                Err(BackendError::Disconnected)
-            ))
-        );
+        for id in 1..=3 {
+            assert_eq!(
+                events.recv().await,
+                Some(BackendEvent::CommandDone(
+                    CommandId(id),
+                    Err(BackendError::Disconnected)
+                ))
+            );
+        }
         assert!(events.recv().await.is_none());
     }
 

@@ -203,6 +203,7 @@ impl Controls {
         s: &ResourceSnapshot,
         enabled: bool,
         launch: Option<Element<'a, M>>,
+        extra: Option<Element<'a, M>>,
         map: fn(Message) -> M,
     ) -> Element<'a, M> {
         let u = T.sizes.unit;
@@ -322,6 +323,9 @@ impl Controls {
                 action_btns.push(action_btn(Action::Restart, false, false));
                 action_btns.push(action_btn(Action::Stop, false, false));
                 action_btns.push(action_btn(Action::Start, false, false));
+            }
+            if let Some(extra) = extra {
+                action_btns.push(extra);
             }
             let mut grid = column![].spacing(u * 1.5);
             let mut iter = action_btns.into_iter();

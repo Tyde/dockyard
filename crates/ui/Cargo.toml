@@ -10,7 +10,8 @@ workspace = true
 
 [dependencies]
 dockyard-core.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs"] }
+rfd = "0.17.2"
 serde_json.workspace = true
 jiff.workspace = true
 iced = { version = "=0.14.0", default-features = false, features = ["wgpu", "tiny-skia", "crisp", "web-colors", "tokio", "advanced", "canvas", "x11", "wayland"] }

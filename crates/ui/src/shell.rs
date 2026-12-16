@@ -1,15 +1,15 @@
 use crate::{
-    T, color, compose, compose_output, diagnostics, editor, font_code_medium, font_ui_medium,
-    font_ui_semibold, ghost_button_style, h_divider, inspector, lifecycle, logs, menu,
-    primary_button_style, problems, remote, search, secondary_button_style, terminal, tooltip_box,
-    tree, v_divider,
+    T, color, compose, compose_output, diagnostics, editor, files, font_code_medium,
+    font_ui_medium, font_ui_semibold, ghost_button_style, h_divider, inspector, lifecycle, logs,
+    menu, primary_button_style, problems, remote, search, secondary_button_style, terminal,
+    tooltip_box, tree, v_divider,
 };
 use dockyard_core::{
     BackendId, ConnState, ExecSessionId, Health, ResourceId, ResourceKind, Store, StoreChange,
 };
 use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::widget::{
-    Space, button, canvas, column, container, row, scrollable, stack, text, tooltip,
+    Space, button, canvas, column, container, operation, row, scrollable, stack, text, tooltip,
 };
 use iced::{Center, Element, Fill, Font, Point, Size, Subscription, Task, clipboard};
 use tokio::sync::broadcast::error::TryRecvError;
@@ -188,7 +188,11 @@ fn open(
                     let want = matches!(
                         key,
                         Key::Named(
-                            Named::Escape | Named::ArrowUp | Named::ArrowDown | Named::Enter
+                            Named::Escape
+                                | Named::ArrowUp
+                                | Named::ArrowDown
+                                | Named::Enter
+                                | Named::Backspace
                         )
                     ) || (modifiers.command()
                         && matches!(
@@ -244,6 +248,8 @@ struct Shell {
     compose_output: compose_output::Console,
     terminals: Option<terminal::Tabs>,
     lifecycle: Option<lifecycle::Controls>,
+    docker: Option<DockerActions>,
+    files: Option<files::Browser>,
     endpoint: Option<String>,
     focus_target: Option<compose::Focus>,
     tree: tree::Tree,
@@ -281,6 +287,8 @@ enum Message {
     Compose(compose::Message),
     ComposeOutput(compose_output::Message),
     Lifecycle(lifecycle::Message),
+    OpenContainerFiles(ResourceId),
+    Files(files::Message),
     Terminal(terminal::Message),
     Tree(tree::Message),
     Menu(menu::Message),
@@ -420,7 +428,9 @@ impl Shell {
                     .map(|a| a.endpoint.clone())
                     .or_else(|| actions.as_ref().map(|a| a.endpoint.clone())),
                 terminals: docker.clone().map(terminal::Tabs::new),
-                lifecycle: docker.map(lifecycle::Controls::new),
+                lifecycle: docker.clone().map(lifecycle::Controls::new),
+                docker,
+                files: None,
                 controls: actions.map(|a| compose::Controls::new(a.project, a.commands, fake)),
                 compose_output: Default::default(),
                 focus_target: None,
@@ -604,6 +614,31 @@ impl Shell {
     fn editor_tags_open(&self) -> bool {
         self.editor.as_ref().is_some_and(editor::Editor::tags_open)
             || self.remote.as_ref().is_some_and(remote::Preview::tags_open)
+    }
+
+    fn focus_editor_task(&self) -> Task<Message> {
+        if self.editor.is_some() || self.remote.as_ref().is_some_and(remote::Preview::visible) {
+            operation::focus(editor::INPUT_ID)
+        } else {
+            Task::none()
+        }
+    }
+
+    fn close_files(&mut self) -> Task<Message> {
+        if let Some(browser) = self.files.take() {
+            browser.cancel(&self.store);
+        }
+        self.focus_editor_task()
+    }
+
+    fn files_usable(&self) -> bool {
+        self.files.as_ref().is_some_and(|browser| {
+            self.store.get(browser.container_id()).is_some()
+                && matches!(
+                    self.store.connection(&self.backend),
+                    Some(ConnState::Connected { .. })
+                )
+        })
     }
 
     fn dismiss_editor_hover(&mut self) {
@@ -1216,6 +1251,45 @@ impl Shell {
                     controls.update(msg, &self.store, self.selected.as_ref(), enabled);
                 }
             }
+            Message::OpenContainerFiles(id) => {
+                if !matches!(
+                    self.store.connection(&self.backend),
+                    Some(ConnState::Connected { .. })
+                ) {
+                    return Task::none();
+                }
+                let Some(snapshot) = (id.kind == ResourceKind::Container)
+                    .then(|| self.store.get(&id))
+                    .flatten()
+                else {
+                    return Task::none();
+                };
+                let Some(docker) = self.docker.clone() else {
+                    return Task::none();
+                };
+                if let Some(previous) = self.files.take() {
+                    previous.cancel(&self.store);
+                }
+                self.dismiss_editor_hover();
+                self.menu.close();
+                if self.search.open {
+                    self.search.close();
+                }
+                self.files = Some(files::Browser::open(&self.store, docker, id, snapshot.name));
+                // Focusing an unmatchable id clears focus from the editor behind the modal.
+                return operation::focus(iced::widget::Id::unique());
+            }
+            Message::Files(msg) => {
+                if matches!(msg, files::Message::Close) {
+                    return self.close_files();
+                }
+                if self.files.is_some() && !self.files_usable() {
+                    return self.close_files();
+                }
+                if let Some(browser) = &mut self.files {
+                    return browser.update(msg, &self.store).map(Message::Files);
+                }
+            }
             Message::Save => self.save_compose(),
             Message::Compose(compose::Message::Save) => self.save_compose(),
             Message::Compose(compose::Message::ShowOutput) => {
@@ -1269,6 +1343,18 @@ impl Shell {
                 logs,
                 stats,
             } => {
+                let files_gone = self.files.is_some() && !self.files_usable();
+                let files_focus = if files_gone {
+                    if let Some(browser) = self.files.take() {
+                        browser.cancel(&self.store);
+                    }
+                    self.focus_editor_task()
+                } else {
+                    if let Some(browser) = &mut self.files {
+                        browser.refresh(&self.store);
+                    }
+                    Task::none()
+                };
                 if let Some(remote) = &mut self.remote
                     && let Some(focus) = remote.refresh(&self.store, resources)
                 {
@@ -1377,7 +1463,11 @@ impl Shell {
                 if resources || logs {
                     self.logs.refresh(&self.store, &self.backend)
                 }
-                return Task::batch([select_task, output_task.map(Message::ComposeOutput)]);
+                return Task::batch([
+                    files_focus,
+                    select_task,
+                    output_task.map(Message::ComposeOutput),
+                ]);
             }
             Message::Remote(msg) => {
                 if let Some(remote) = &mut self.remote {
@@ -1553,6 +1643,24 @@ impl Shell {
                 modifiers,
                 captured,
             } => {
+                if self.files.is_some() {
+                    if key == Key::Named(Named::Escape) {
+                        return self.close_files();
+                    }
+                    let files_message = match key {
+                        Key::Named(Named::ArrowUp) => Some(files::Message::MoveSelection(-1)),
+                        Key::Named(Named::ArrowDown) => Some(files::Message::MoveSelection(1)),
+                        Key::Named(Named::Enter) => Some(files::Message::Activate),
+                        Key::Named(Named::Backspace) => Some(files::Message::Up),
+                        _ => None,
+                    };
+                    if let Some(message) = files_message
+                        && let Some(browser) = &mut self.files
+                    {
+                        return browser.update(message, &self.store).map(Message::Files);
+                    }
+                    return Task::none();
+                }
                 if self.search.open {
                     match key {
                         Key::Named(Named::Escape) => self.search.close(),
@@ -2044,7 +2152,10 @@ impl Shell {
                 self.tree
                     .view(
                         self.selected.as_ref(),
-                        !(self.search.open || self.menu.is_open() || self.editor_tags_open()),
+                        !(self.search.open
+                            || self.menu.is_open()
+                            || self.editor_tags_open()
+                            || self.files.is_some()),
                     )
                     .map(Message::Tree),
             );
@@ -2205,11 +2316,38 @@ impl Shell {
                                 )
                                 .map(Message::Terminal)
                             });
+                            let files_button: Option<Element<'_, Message>> =
+                                if snapshot.id.kind == ResourceKind::Container
+                                    && self.docker.is_some()
+                                {
+                                    let connected = matches!(
+                                        self.store.connection(&self.backend),
+                                        Some(ConnState::Connected { .. })
+                                    );
+                                    Some(
+                                        button(
+                                            container(text("Files…").size(T.fonts.log_size))
+                                                .center_x(Fill)
+                                                .center_y(U * 7.5),
+                                        )
+                                        .padding(0)
+                                        .width(Fill)
+                                        .height(U * 7.5)
+                                        .style(secondary_button_style)
+                                        .on_press_maybe(connected.then(|| {
+                                            Message::OpenContainerFiles(snapshot.id.clone())
+                                        }))
+                                        .into(),
+                                    )
+                                } else {
+                                    None
+                                };
                             controls.view(
                                 &self.store,
                                 snapshot,
                                 self.lifecycle_enabled(),
                                 launch,
+                                files_button,
                                 Message::Lifecycle,
                             )
                         })
@@ -2279,7 +2417,9 @@ impl Shell {
         ]
         .spacing(U / 4.)
         .into();
-        if self.search.open {
+        if let Some(files) = &self.files {
+            stack![root, files.view(self.window).map(Message::Files)].into()
+        } else if self.search.open {
             stack![root, self.search.view().map(Message::Search)].into()
         } else if let Some(menu) = self.menu.view(self.window) {
             stack![root, menu.map(Message::Menu)].into()
@@ -3764,5 +3904,461 @@ mod tests {
                 .all_text()
                 .contains("port is already allocated")
         );
+    }
+}
+
+#[cfg(test)]
+mod files_tests {
+    use super::*;
+    use dockyard_core::{
+        BackendEvent, Command, ContainerFilesResponse, ContainerListing, ResourceSnapshot,
+    };
+    use tokio::sync::mpsc;
+
+    fn fixture() -> (
+        Store,
+        ResourceId,
+        Shell,
+        mpsc::Receiver<dockyard_core::CommandEnvelope>,
+    ) {
+        let store = Store::new(Default::default());
+        let backend = BackendId("docker:local".into());
+        let id = ResourceId::new(&backend, ResourceKind::Container, "c1");
+        store.apply(BackendEvent::Connection(
+            backend.clone(),
+            ConnState::Connected {
+                server: "Docker Engine".into(),
+                version: "27.3".into(),
+            },
+        ));
+        store.apply(BackendEvent::Upsert(ResourceSnapshot {
+            id: id.clone(),
+            parent: None,
+            name: "web".into(),
+            health: Health::Exited {
+                code: 0,
+                oom: false,
+            },
+            labels: Default::default(),
+            detail: serde_json::Value::Null,
+        }));
+        let (commands, rx) = mpsc::channel(8);
+        let (mut shell, _) = Shell::boot(
+            store.clone(),
+            backend,
+            None,
+            Some(DockerActions {
+                commands,
+                endpoint: "Fixture".into(),
+                fake: true,
+            }),
+        );
+        let _ = shell.select(id.clone(), false);
+        (store, id, shell, rx)
+    }
+
+    fn empty_listing() -> ContainerFilesResponse {
+        ContainerFilesResponse::Listing(ContainerListing {
+            path: "/".into(),
+            entries: Vec::new(),
+            truncated: false,
+        })
+    }
+
+    fn key(key: Key, physical_key: keyboard::key::Physical, modifiers: Modifiers) -> Message {
+        Message::Key {
+            key,
+            physical_key,
+            modifiers,
+            captured: false,
+        }
+    }
+
+    fn connected() -> ConnState {
+        ConnState::Connected {
+            server: "Docker Engine".into(),
+            version: "27.3".into(),
+        }
+    }
+
+    fn file_entry(name: &str, path: &str, size: u64) -> dockyard_core::ContainerEntry {
+        dockyard_core::ContainerEntry {
+            name: name.into(),
+            path: path.into(),
+            kind: dockyard_core::ContainerEntryKind::File,
+            size,
+            link_target: None,
+        }
+    }
+
+    fn listing_with(entries: Vec<dockyard_core::ContainerEntry>) -> ContainerFilesResponse {
+        ContainerFilesResponse::Listing(ContainerListing {
+            path: "/".into(),
+            entries,
+            truncated: false,
+        })
+    }
+
+    fn file_with(path: &str, bytes: &[u8], truncated: bool) -> ContainerFilesResponse {
+        ContainerFilesResponse::File(dockyard_core::ContainerFile {
+            path: path.into(),
+            size: bytes.len() as u64,
+            bytes: bytes.to_vec(),
+            truncated,
+        })
+    }
+
+    fn refresh(shell: &mut Shell) {
+        let _ = shell.update(Message::Refresh {
+            resources: false,
+            logs: false,
+            stats: false,
+        });
+    }
+
+    #[test]
+    fn open_container_files_opens_modal_and_replaces_previous() {
+        let (store, id, mut shell, mut rx) = fixture();
+        let _ = shell.update(Message::OpenContainerFiles(id.clone()));
+        assert!(shell.files.is_some());
+        let first = rx.try_recv().unwrap();
+        assert_eq!(first.cmd, Command::ListContainerDir(id.clone(), "/".into()));
+        {
+            let browser = shell.files.as_ref().unwrap();
+            assert_eq!(browser.container_id(), &id);
+            assert_eq!(browser.path(), "/");
+            assert_eq!(browser.listing_request(), Some(first.id));
+        }
+
+        // Opening again replaces the modal and forgets the old pending inbox.
+        let _ = shell.update(Message::OpenContainerFiles(id.clone()));
+        let second = rx.try_recv().unwrap();
+        assert_ne!(first.id, second.id);
+        assert_eq!(
+            shell.files.as_ref().unwrap().listing_request(),
+            Some(second.id)
+        );
+        store.apply(BackendEvent::ContainerFiles(first.id, empty_listing()));
+        assert_eq!(store.take_container_files(first.id), None);
+
+        // Invalid resource ids do not open a browser.
+        let other = ResourceId::new(&id.backend, ResourceKind::Image, "img");
+        let _ = shell.update(Message::OpenContainerFiles(other));
+        assert_eq!(shell.files.as_ref().unwrap().container_id(), &id);
+    }
+
+    #[test]
+    fn escape_closes_files_modal_and_forgets_pending_inbox() {
+        let (store, id, mut shell, mut rx) = fixture();
+        let _ = shell.update(Message::OpenContainerFiles(id));
+        let command = rx.try_recv().unwrap();
+        assert!(shell.files.is_some());
+        let _ = shell.update(key(
+            Key::Named(Named::Escape),
+            keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            Modifiers::empty(),
+        ));
+        assert!(shell.files.is_none());
+        store.apply(BackendEvent::ContainerFiles(command.id, empty_listing()));
+        assert_eq!(store.take_container_files(command.id), None);
+    }
+
+    #[test]
+    fn keys_are_blocked_while_files_modal_is_open() {
+        let (_, id, mut shell, mut rx) = fixture();
+        let _ = shell.update(Message::OpenContainerFiles(id));
+        let _ = rx.try_recv().unwrap();
+        let _ = shell.update(key(
+            Key::Character("k".into()),
+            keyboard::key::Physical::Code(keyboard::key::Code::KeyK),
+            Modifiers::COMMAND,
+        ));
+        assert!(!shell.search.open);
+        assert!(shell.files.is_some());
+        let _ = shell.update(key(
+            Key::Character("s".into()),
+            keyboard::key::Physical::Code(keyboard::key::Code::KeyS),
+            Modifiers::COMMAND,
+        ));
+        assert!(shell.files.is_some());
+    }
+
+    #[test]
+    fn container_removal_closes_files_modal() {
+        let (store, id, mut shell, mut rx) = fixture();
+        let _ = shell.update(Message::OpenContainerFiles(id.clone()));
+        let command = rx.try_recv().unwrap();
+        store.apply(BackendEvent::Removed(id));
+        let _ = shell.update(Message::Refresh {
+            resources: false,
+            logs: false,
+            stats: false,
+        });
+        assert!(shell.files.is_none());
+        store.apply(BackendEvent::ContainerFiles(command.id, empty_listing()));
+        assert_eq!(store.take_container_files(command.id), None);
+    }
+
+    #[test]
+    fn refresh_polls_files_browser_completion() {
+        let (store, id, mut shell, mut rx) = fixture();
+        let _ = shell.update(Message::OpenContainerFiles(id.clone()));
+        let command = rx.try_recv().unwrap();
+        store.apply(BackendEvent::ContainerFiles(
+            command.id,
+            ContainerFilesResponse::Listing(ContainerListing {
+                path: "/".into(),
+                entries: vec![dockyard_core::ContainerEntry {
+                    name: "README.md".into(),
+                    path: "/README.md".into(),
+                    kind: dockyard_core::ContainerEntryKind::File,
+                    size: 12,
+                    link_target: None,
+                }],
+                truncated: false,
+            }),
+        ));
+        store.apply(BackendEvent::CommandDone(command.id, Ok(())));
+        let _ = shell.update(Message::Refresh {
+            resources: false,
+            logs: false,
+            stats: false,
+        });
+        let browser = shell.files.as_ref().unwrap();
+        assert!(!browser.listing_loading());
+        assert_eq!(browser.entries().len(), 1);
+        assert_eq!(browser.entries()[0].name, "README.md");
+        assert_eq!(browser.listing_request(), None);
+    }
+    #[test]
+    fn open_requires_connected_backend_and_disconnect_closes_modal() {
+        let (store, id, mut shell, mut rx) = fixture();
+        store.apply(BackendEvent::Connection(
+            id.backend.clone(),
+            ConnState::Disconnected {
+                reason: "gone".into(),
+            },
+        ));
+        let _ = shell.update(Message::OpenContainerFiles(id.clone()));
+        assert!(shell.files.is_none());
+        assert!(rx.try_recv().is_err());
+
+        store.apply(BackendEvent::Connection(id.backend.clone(), connected()));
+        let _ = shell.update(Message::OpenContainerFiles(id.clone()));
+        assert!(shell.files.is_some());
+        let command = rx.try_recv().unwrap();
+
+        store.apply(BackendEvent::Connection(
+            id.backend.clone(),
+            ConnState::Disconnected {
+                reason: "disconnected".into(),
+            },
+        ));
+        refresh(&mut shell);
+        assert!(shell.files.is_none());
+        store.apply(BackendEvent::ContainerFiles(command.id, empty_listing()));
+        assert_eq!(store.take_container_files(command.id), None);
+    }
+
+    #[test]
+    fn keyboard_navigation_routes_to_files_browser_and_blocks_shortcuts() {
+        let (store, id, mut shell, mut rx) = fixture();
+        let _ = shell.update(Message::OpenContainerFiles(id.clone()));
+        let listing_cmd = rx.try_recv().unwrap();
+        let directory = dockyard_core::ContainerEntry {
+            name: "app".into(),
+            path: "/app".into(),
+            kind: dockyard_core::ContainerEntryKind::Directory,
+            size: 0,
+            link_target: None,
+        };
+        let readme = file_entry("README.md", "/README.md", 12);
+        store.apply(BackendEvent::ContainerFiles(
+            listing_cmd.id,
+            listing_with(vec![directory, readme]),
+        ));
+        store.apply(BackendEvent::CommandDone(listing_cmd.id, Ok(())));
+        refresh(&mut shell);
+        assert_eq!(shell.files.as_ref().unwrap().active_index(), Some(0));
+
+        let _ = shell.update(key(
+            Key::Named(Named::ArrowDown),
+            keyboard::key::Physical::Code(keyboard::key::Code::ArrowDown),
+            Modifiers::empty(),
+        ));
+        assert_eq!(shell.files.as_ref().unwrap().active_index(), Some(1));
+        let _ = shell.update(key(
+            Key::Named(Named::ArrowUp),
+            keyboard::key::Physical::Code(keyboard::key::Code::ArrowUp),
+            Modifiers::empty(),
+        ));
+        assert_eq!(shell.files.as_ref().unwrap().active_index(), Some(0));
+
+        let _ = shell.update(key(
+            Key::Named(Named::Enter),
+            keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+            Modifiers::empty(),
+        ));
+        let command = rx.try_recv().unwrap();
+        assert_eq!(
+            command.cmd,
+            Command::ListContainerDir(id.clone(), "/app".into())
+        );
+        assert_eq!(shell.files.as_ref().unwrap().path(), "/app");
+
+        store.apply(BackendEvent::ContainerFiles(
+            command.id,
+            ContainerFilesResponse::Listing(ContainerListing {
+                path: "/app".into(),
+                entries: vec![file_entry("notes.txt", "/app/notes.txt", 3)],
+                truncated: false,
+            }),
+        ));
+        store.apply(BackendEvent::CommandDone(command.id, Ok(())));
+        refresh(&mut shell);
+        let _ = shell.update(key(
+            Key::Named(Named::Enter),
+            keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+            Modifiers::empty(),
+        ));
+        let read = rx.try_recv().unwrap();
+        assert_eq!(
+            read.cmd,
+            Command::ReadContainerFile(id.clone(), "/app/notes.txt".into())
+        );
+
+        let _ = shell.update(key(
+            Key::Named(Named::Backspace),
+            keyboard::key::Physical::Code(keyboard::key::Code::Backspace),
+            Modifiers::empty(),
+        ));
+        let up = rx.try_recv().unwrap();
+        assert_eq!(up.cmd, Command::ListContainerDir(id.clone(), "/".into()));
+
+        let _ = shell.update(key(
+            Key::Character("k".into()),
+            keyboard::key::Physical::Code(keyboard::key::Code::KeyK),
+            Modifiers::COMMAND,
+        ));
+        assert!(!shell.search.open);
+        assert!(shell.files.is_some());
+    }
+
+    #[test]
+    fn stale_download_done_after_reopening_is_ignored() {
+        let (store, id, mut shell, mut rx) = fixture();
+        let entry = file_entry("a.txt", "/a.txt", 1);
+        let _ = shell.update(Message::OpenContainerFiles(id.clone()));
+        let listing_cmd = rx.try_recv().unwrap();
+        store.apply(BackendEvent::ContainerFiles(
+            listing_cmd.id,
+            listing_with(vec![entry.clone()]),
+        ));
+        store.apply(BackendEvent::CommandDone(listing_cmd.id, Ok(())));
+        refresh(&mut shell);
+        let old_token = shell.files.as_ref().unwrap().token();
+
+        let _ = shell.update(key(
+            Key::Named(Named::Enter),
+            keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+            Modifiers::empty(),
+        ));
+        let read = rx.try_recv().unwrap();
+        store.apply(BackendEvent::ContainerFiles(
+            read.id,
+            file_with("/a.txt", b"a", false),
+        ));
+        store.apply(BackendEvent::CommandDone(read.id, Ok(())));
+        refresh(&mut shell);
+        let _ = shell.update(Message::Files(files::Message::Download));
+        assert!(shell.files.as_ref().unwrap().download_pending());
+
+        let _ = shell.update(key(
+            Key::Named(Named::Escape),
+            keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            Modifiers::empty(),
+        ));
+        assert!(shell.files.is_none());
+
+        // Reopen and start a new download; the old completion must not affect it.
+        let _ = shell.update(Message::OpenContainerFiles(id.clone()));
+        let listing_cmd = rx.try_recv().unwrap();
+        store.apply(BackendEvent::ContainerFiles(
+            listing_cmd.id,
+            listing_with(vec![entry]),
+        ));
+        store.apply(BackendEvent::CommandDone(listing_cmd.id, Ok(())));
+        refresh(&mut shell);
+        let new_token = shell.files.as_ref().unwrap().token();
+        assert_ne!(old_token, new_token);
+        let _ = shell.update(key(
+            Key::Named(Named::Enter),
+            keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+            Modifiers::empty(),
+        ));
+        let read = rx.try_recv().unwrap();
+        store.apply(BackendEvent::ContainerFiles(
+            read.id,
+            file_with("/a.txt", b"a", false),
+        ));
+        store.apply(BackendEvent::CommandDone(read.id, Ok(())));
+        refresh(&mut shell);
+        let _ = shell.update(Message::Files(files::Message::Download));
+        assert!(shell.files.as_ref().unwrap().download_pending());
+
+        let _ = shell.update(Message::Files(files::Message::DownloadDone {
+            token: old_token,
+            outcome: Ok(Some("/stale".into())),
+        }));
+        assert!(shell.files.as_ref().unwrap().download_pending());
+        assert_eq!(shell.files.as_ref().unwrap().notice_text(), None);
+
+        let _ = shell.update(Message::Files(files::Message::DownloadDone {
+            token: new_token,
+            outcome: Ok(None),
+        }));
+        assert!(!shell.files.as_ref().unwrap().download_pending());
+        assert_eq!(shell.files.as_ref().unwrap().notice_text(), None);
+    }
+
+    #[test]
+    fn closing_with_editor_present_runs_focus_restore_path() {
+        let store = Store::new(Default::default());
+        let backend = BackendId("docker:local".into());
+        let id = ResourceId::new(&backend, ResourceKind::Container, "c1");
+        store.apply(BackendEvent::Connection(backend.clone(), connected()));
+        store.apply(BackendEvent::Upsert(ResourceSnapshot {
+            id: id.clone(),
+            parent: None,
+            name: "web".into(),
+            health: Health::Running,
+            labels: Default::default(),
+            detail: serde_json::Value::Null,
+        }));
+        let (commands, mut rx) = mpsc::channel(4);
+        let (mut shell, _) = Shell::boot(
+            store.clone(),
+            backend,
+            Some(Workspace::Examples(vec![], None)),
+            Some(DockerActions {
+                commands,
+                endpoint: "Fixture".into(),
+                fake: true,
+            }),
+        );
+        assert!(shell.editor.is_some());
+        let _ = shell.update(Message::OpenContainerFiles(id.clone()));
+        let _ = rx.try_recv().unwrap();
+        let _ = shell.update(key(
+            Key::Named(Named::Escape),
+            keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            Modifiers::empty(),
+        ));
+        assert!(shell.files.is_none());
+
+        let _ = shell.update(Message::OpenContainerFiles(id));
+        let _ = rx.try_recv().unwrap();
+        let _ = shell.update(Message::Files(files::Message::Close));
+        assert!(shell.files.is_none());
     }
 }

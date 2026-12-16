@@ -53,7 +53,20 @@ The sections below this summary describe the target design. Use the Phase 2 chec
   memory; live `--compose` files check for external disk edits before saving. Only the embedded
   demo Compose tab can use the optional YAML language server.
 - Container Start, Stop and Restart require confirmation. Exec shell attaches an interactive
-  `/bin/sh`. Logs support service chips, text filtering and pause or resume of automatic following.
+  `/bin/sh`. The inspector's secondary `Files…` button opens a read-only JetBrains-New-UI-style
+  modal file browser (`Files · <container>`) for any connected container, including stopped ones.
+  It has a dimmed backdrop that captures all pointer input (preventing hover, click, right-click
+  or scroll leakage to the tree, editor, search/menu or hover popups beneath), a header with
+  Up/Refresh/×, clickable path breadcrumbs, a dense scrollable entry list with loading/error/empty
+  and `Listing truncated` states plus formatted sizes, and a preview pane showing the full selected
+  path, a text preview capped at 64 KiB (with binary/NUL/control heuristics and a truncation note).
+  Symlink and other rows are non-navigable and show a tooltip; `Copy` is disabled for truncated
+  previews, and `Download…` uses a native save dialog with a sanitized filename and temp-file plus
+  rename, guarding stale dialogs. The footer states the read-only/4 MiB hint and feedback. Escape,
+  backdrop or × closes; ArrowUp/Down move rows, Enter opens a file or directory, and Backspace goes
+  Up; other editor/search/menu shortcuts are blocked while open and editor focus is restored on
+  close. Disconnecting or removing the container closes the modal and cleans up pending responses.
+  Logs support service chips, text filtering and pause or resume of automatic following.
   Docker log levels come from the line text (Postgres, logfmt, JSON including Pino numeric levels,
   zerolog codes, bracketed words), not from the stream, so plain stderr is not an error. A leading
   timestamp that repeats the row time is hidden.
@@ -108,7 +121,7 @@ The sections below this summary describe the target design. Use the Phase 2 chec
   digest than the current local tag), `depends_on` `service_healthy` conditions targeting services
   without health checks (offering a `Change condition to service_started` quick fix), and published
   services with `restart: always` or `unless-stopped` that lack a `healthcheck:`.
-- Project and branch menus, host switching inside the window, Files, image builds and Kubernetes controls remain design goals.
+- Project and branch menus, host switching inside the window, image builds and Kubernetes controls remain design goals.
 
 ## Core rule
 
@@ -172,7 +185,7 @@ tree, editor or logs drives the inspector, the log filter and the available acti
    OOM, logs show the warning → editor flags `mem_limit: 64m`, quick fix suggests 256m → app asks
    "Recreate redis?" → status turns green.
 3. **Get into a container**: select → Exec shell → terminal tab named after the container.
-   Files… browses and downloads files from it.
+   Files… opens the read-only browser to inspect and download files from it.
 4. **Kubernetes incident**: switch to prod (toolbar tints red) → `payments 2/3` → crashing pod →
    K8s events + logs of the previous run → compare live vs. repo file → roll back or restart,
    confirmed by typing the deployment name.

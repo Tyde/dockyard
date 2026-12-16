@@ -90,6 +90,13 @@ closes exec sessions and retries with exponential backoff from 1 to 30 seconds. 
 endpoint requires relaunching with corrected settings. The app follows each live container
 with a 200-line tail and resubscribes on reinsertion. Log filtering happens in the UI.
 
+Read-only container file browsing (`crates/docker/src/container_files.rs`) streams the Docker
+archive endpoint for a container path through Bollard `download_from_container` into an
+incremental tar parser, so only metadata for the requested directory or the first 4 MiB of a
+regular file is retained. Nothing is extracted or written to disk, and listing/file limits and
+path-safety checks are shared with the core contract above. `FakeBackend` serves a deterministic
+in-memory filesystem for the Files modal.
+
 ### Compose
 
 Docker groups containers by `com.docker.compose.project` and `com.docker.compose.service`.
@@ -232,6 +239,28 @@ If the server is absent or exits, the editor keeps local highlighting and diagno
 
 ## Contract changes
 
+- Phase 2 read-only Container Files browser adds `Command::ListContainerDir(ResourceId, String)` and
+  `Command::ReadContainerFile(ResourceId, String)` (container ID and absolute path), plus
+  `ContainerEntryKind { File, Directory, Symlink, Other }`, `ContainerEntry { name, path, kind,
+  size, link_target }`, `ContainerListing { path, entries, truncated }`, `ContainerFile { path,
+  size, bytes, truncated }` (custom `Debug` redacts `bytes`), `ContainerFilesResponse { Listing,
+  File }` and lossless `BackendEvent::ContainerFiles(CommandId, ContainerFilesResponse)`. The
+  store adds per-command opt-in inboxes `Store::{watch_container_files, take_container_files,
+  forget_container_files}`; the response precedes `CommandDone`, no `StoreChange` is emitted, and
+  unwatched or forgotten responses are ignored. `DockerBackend` reads Docker’s archive endpoint
+  through Bollard `download_from_container` with an incremental streaming tar parser (USTAR, PAX
+  and GNU long names, PAX size/path/linkpath, octal and base-256 sizes, checksum validation) that
+  skips member payloads and padding without buffering file bodies. It accepts absolute paths only,
+  rejects NUL, `.`, `..` and overlong paths/segments/links (path ≤ 4096 bytes, segment ≤ 255, link
+  ≤ 4096), and never extracts, writes or creates temp files. Directory listings return immediate
+  children only, deduplicated, sorted directories-first then by name, capped at 2000 unique entries
+  and 1 MiB of listing strings plus metadata with `truncated`. File reads return regular files only
+  (rejecting directories, symlinks and others) up to 4 MiB with `truncated` and the header `size`.
+  Requests time out after 20 seconds, run concurrently under 4 permits, answer before
+  `CommandDone`, and clean up on disconnect with `Disconnected`; errors never include file
+  contents. `FakeBackend` serves a deterministic per-container virtual filesystem (`/`, `/app`,
+  `/app/src`, `/etc`, `/var`, `/var/log`; text files `README`, `config`, `main.js`, `hostname`,
+  `app.log`, binary `logo.bin`, symlink `current -> /app`) for running and stopped containers.
 - Phase 2–3 live Compose CLI output adds `BackendEvent::CommandOutput(CommandId, Vec<u8>)` (ordered
   raw stdout/stderr bytes sent via lossless `EventSink::send`), `StoreChange::CommandOutput(CommandId)`
   (coalesced per `CommandId` per batch), and per-command opt-in output inboxes

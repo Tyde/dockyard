@@ -4,7 +4,8 @@
 
 Phase 1 is complete. Phase 2 continues with Docker and Compose, and Phase 3 cross-workstream
 features have started. Keep Kubernetes on hold.
-The latest commit before this milestone is `386101e` on local `main`. Check `git status --short --branch`
+The latest committed milestone is `fd9d6e3` (container files core contract) on local `main`; the
+Docker and UI Files browser changes are in the working tree. Check `git status --short --branch`
 and `git log -5 --oneline` for newer work. The workflow file exists but there is no remote or active CI.
 
 - Start with [CLAUDE.md](../CLAUDE.md), the [current UI](UI-SPEC.md#current-docker-ui) and
@@ -80,19 +81,35 @@ and `git log -5 --oneline` for newer work. The workflow file exists but there is
   / `Browse tags…` in the image tooltip, with text/category/variant filters, major-track / Channels /
   Pre-release grouping, local Docker tag merging, `Refresh`, `Copy`, and one-click `Use` tag
   updates with undo.
+- **Read-only Container `Files…` browser is complete.** The inspector's secondary `Files…` button
+  opens a read-only modal browser (`crates/ui/src/files.rs`) for any connected container (including
+  stopped ones), backed by additive core commands `ListContainerDir` / `ReadContainerFile`,
+  `ContainerFilesResponse` events and a per-command Store inbox. `crates/docker/src/container_files.rs`
+  streams Docker’s archive endpoint with an incremental tar parser, path-safety checks and caps
+  (2000 entries / 1 MiB listing strings, 4 MiB regular-file reads, 20 s timeout, 4 concurrent
+  permits), never extracting or writing container files; `FakeBackend` provides a deterministic
+  virtual filesystem. The JetBrains-New-UI-style overlay has Up/Refresh/×, breadcrumbs, a dense
+  entry list with truncation/error/empty states, text/binary preview capped at 64 KiB, Copy and
+  native-dialog Download… with sanitized filenames, keyboard navigation, full background pointer
+  and shortcut capture, and closes on disconnect/container removal. Focused tests pass
+  (`dockyard-core` 68, `dockyard-docker` 54, `dockyard-ui` 121), but the archive endpoint is
+  covered by tar-parser and HTTP stand-in tests plus `--fake` only — not a live Docker daemon or
+  live SSH check — and the modal and native save dialog have no native-window visual pass yet.
 - **Suggested next steps, pending user direction**: (1) manual native-window visual check on
   `ssh://rocky` and `--fake` for Search Everywhere, Live diff, tree context menus, single remote
   tab row, concurrent fetches, zerolog/Pino/Postgres log colours, quieted old exits,
-  jump-to-definition, Compose hover tooltips, and the new diagnostics; or (2) read-only Container
-  `Files…` browser (propose additive `core` contract first).
+  jump-to-definition, Compose hover tooltips, the new diagnostics, and the Files modal/save dialog;
+  or (2) exercise the container archive endpoint and Files browser against a trusted Docker host
+  (read-only first).
 - **Polish after a real-host review (2026-12-12 & 2026-12-15)**: log levels are detected from text, old
   exits no longer fill the inspector, and remote YAML uses one tab row. On 2026-12-15 Rocky was
   reachable and verified read-only (`integration`, `compose_files`, sample log prefixes and old
   exited containers); zerolog 3-letter (`INF`/`WRN`/…) and Pino numeric (`"level":30`/…) log
   levels observed there were added to `crates/docker`. `--fake` shifts fixture start, finish and
   lifecycle times to launch time so demo exits stay recent.
-- **Current limits** — no saving in `--fake`/demo mode, no container file browser, image build
-  or push, or Kubernetes backend. Both local `--compose` files and SSH Compose stacks support
+- **Current limits** — no saving in `--fake`/demo mode, image build or push, or Kubernetes
+  backend. The container file browser is read-only and bounded (no writes, extraction, search or
+  directory recursion beyond navigation). Both local `--compose` files and SSH Compose stacks support
   conflict-checked Save and confirmed Up / Recreate / Down (with local `--compose` able to target
   a remote Engine). Exec opens a real shell immediately on a live container.
 - At this milestone the local build, formatting, strict Clippy and 271 workspace tests passed
@@ -176,6 +193,12 @@ The other workstreams below remain longer-term goals.
       actions; Cmd/Ctrl+1/4/6/7 panel shortcuts, tree status chips and keyboard navigation,
       log level filter and line copy, copyable inspector fields and shared button styles.
       Covered by unit tests; no native-window visual pass yet.
+- [x] Read-only Container `Files…` browser: inspector modal with breadcrumbs/Up/Refresh, dense
+      entry list, text/binary preview, Copy and native Download…, keyboard navigation and full
+      background capture; additive core contract, Docker archive streaming via an incremental tar
+      parser with path-safety and size caps, and deterministic FakeBackend filesystem. Covered by
+      tar-parser/HTTP stand-in and unit tests; no live Docker daemon/SSH check or native-window
+      visual pass yet.
 
 ## Phase 3: features that cross workstreams
 Inline status, diagnostics with quick fixes, live-vs-file diff, jump to definition. Each is a

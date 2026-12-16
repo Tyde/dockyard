@@ -12,7 +12,8 @@ use tokio::sync::mpsc;
 use crate::backend::Backend;
 use crate::command::{Command, CommandEnvelope, ProjectRef};
 use crate::event::{
-    BackendError, BackendEvent, ConnState, EventSink, LifecycleEvent, LogLine, ResourceSnapshot,
+    BackendError, BackendEvent, ConnState, ContainerEntry, ContainerEntryKind, ContainerFile,
+    ContainerFilesResponse, ContainerListing, EventSink, LifecycleEvent, LogLine, ResourceSnapshot,
     SinkClosed, StatsSample,
 };
 use crate::health::Health;
@@ -152,6 +153,23 @@ impl FakeBackend {
                 return self.compose_up(state, cmd_id, project, services);
             }
             Command::ComposeDown(project) => return self.compose_down(state, cmd_id, project),
+            Command::ListContainerDir(target, path) | Command::ReadContainerFile(target, path) => {
+                if target.kind != ResourceKind::Container {
+                    return Err(BackendError::Unsupported(
+                        "Container files are only available for containers".into(),
+                    ));
+                }
+                if target.backend != self.id || !state.contains_key(target) {
+                    return Err(BackendError::NotFound(target.clone()));
+                }
+                let name = &state[target].name;
+                let response = if matches!(cmd, Command::ListContainerDir(..)) {
+                    fake_container_listing(name, path)?
+                } else {
+                    fake_container_file(name, path)?
+                };
+                return Ok(vec![BackendEvent::ContainerFiles(cmd_id, response)]);
+            }
             _ => {}
         }
         let Some(target) = cmd.target() else {
@@ -571,6 +589,181 @@ impl FakeShell {
             }
         }
         (out, closed)
+    }
+}
+
+enum FakeNode {
+    Directory,
+    File(Vec<u8>),
+    Symlink(&'static str),
+}
+
+fn fake_filesystem(container_name: &str) -> Vec<(&'static str, FakeNode)> {
+    vec![
+        ("/app", FakeNode::Directory),
+        ("/app/src", FakeNode::Directory),
+        ("/etc", FakeNode::Directory),
+        ("/var", FakeNode::Directory),
+        ("/var/log", FakeNode::Directory),
+        (
+            "/app/README.md",
+            FakeNode::File(
+                format!(
+                    "# {container_name}\n\nDockyard's simulated container file browser fixture.\n"
+                )
+                .into_bytes(),
+            ),
+        ),
+        (
+            "/app/config.yml",
+            FakeNode::File(b"server:\n  port: 8080\nlogging:\n  level: info\n".to_vec()),
+        ),
+        (
+            "/app/src/main.js",
+            FakeNode::File(b"console.log('Dockyard simulated container');\n".to_vec()),
+        ),
+        (
+            "/etc/hostname",
+            FakeNode::File(format!("{container_name}\n").into_bytes()),
+        ),
+        (
+            "/var/log/app.log",
+            FakeNode::File(
+                b"info: simulated application started\ninfo: listening on :8080\n".to_vec(),
+            ),
+        ),
+        (
+            "/app/logo.bin",
+            FakeNode::File(vec![
+                0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xfe, 0x00, 0x80,
+            ]),
+        ),
+        ("/app/current", FakeNode::Symlink("/app")),
+    ]
+}
+
+const FAKE_MAX_PATH_BYTES: usize = 4096;
+const FAKE_MAX_NAME_BYTES: usize = 255;
+
+fn normalize_fake_container_path(path: &str) -> Result<String, String> {
+    if path.is_empty() {
+        return Err("Container path is empty".into());
+    }
+    if path.contains('\0') {
+        return Err("Container path contains a NUL byte".into());
+    }
+    if !path.starts_with('/') {
+        return Err("Container path must be absolute".into());
+    }
+    if path.len() > FAKE_MAX_PATH_BYTES {
+        return Err("Container path is too long".into());
+    }
+    let mut segments = Vec::new();
+    for segment in path.split('/') {
+        if segment.is_empty() {
+            continue;
+        }
+        if segment == "." || segment == ".." {
+            return Err("Container path may not contain '.' or '..' segments".into());
+        }
+        if segment.len() > FAKE_MAX_NAME_BYTES {
+            return Err("Container path segment is too long".into());
+        }
+        segments.push(segment);
+    }
+    if segments.is_empty() {
+        Ok("/".into())
+    } else {
+        Ok(format!("/{}", segments.join("/")))
+    }
+}
+
+fn fake_container_listing(
+    container_name: &str,
+    path: &str,
+) -> Result<ContainerFilesResponse, BackendError> {
+    let path = normalize_fake_container_path(path).map_err(BackendError::Failed)?;
+    let filesystem = fake_filesystem(container_name);
+    if path != "/" {
+        match filesystem.iter().find(|(entry, _)| *entry == path) {
+            Some((_, FakeNode::Directory)) => {}
+            Some(_) => {
+                return Err(BackendError::Failed(format!(
+                    "Path is not a directory: {path}"
+                )));
+            }
+            None => {
+                return Err(BackendError::Failed(format!(
+                    "Path not found in container: {path}"
+                )));
+            }
+        }
+    }
+    let prefix = if path == "/" {
+        "/".to_owned()
+    } else {
+        format!("{path}/")
+    };
+    let mut entries = Vec::new();
+    for (entry_path, node) in &filesystem {
+        let Some(rest) = entry_path.strip_prefix(&prefix) else {
+            continue;
+        };
+        if rest.is_empty() || rest.contains('/') {
+            continue;
+        }
+        let (kind, size, link_target) = match node {
+            FakeNode::Directory => (ContainerEntryKind::Directory, 0, None),
+            FakeNode::File(bytes) => (ContainerEntryKind::File, bytes.len() as u64, None),
+            FakeNode::Symlink(target) => {
+                (ContainerEntryKind::Symlink, 0, Some((*target).to_owned()))
+            }
+        };
+        entries.push(ContainerEntry {
+            name: rest.to_owned(),
+            path: (*entry_path).to_owned(),
+            kind,
+            size,
+            link_target,
+        });
+    }
+    entries.sort_by(|a, b| {
+        let a_not_dir = a.kind != ContainerEntryKind::Directory;
+        let b_not_dir = b.kind != ContainerEntryKind::Directory;
+        a_not_dir.cmp(&b_not_dir).then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(ContainerFilesResponse::Listing(ContainerListing {
+        path,
+        entries,
+        truncated: false,
+    }))
+}
+
+fn fake_container_file(
+    container_name: &str,
+    path: &str,
+) -> Result<ContainerFilesResponse, BackendError> {
+    let path = normalize_fake_container_path(path).map_err(BackendError::Failed)?;
+    if path == "/" {
+        return Err(BackendError::Failed("Path is a directory: /".into()));
+    }
+    let filesystem = fake_filesystem(container_name);
+    match filesystem.iter().find(|(entry, _)| *entry == path) {
+        Some((_, FakeNode::File(bytes))) => Ok(ContainerFilesResponse::File(ContainerFile {
+            size: bytes.len() as u64,
+            bytes: bytes.clone(),
+            path,
+            truncated: false,
+        })),
+        Some((_, FakeNode::Directory)) => {
+            Err(BackendError::Failed(format!("Path is a directory: {path}")))
+        }
+        Some((_, FakeNode::Symlink(_))) => Err(BackendError::Failed(format!(
+            "Path is a symbolic link, not a regular file: {path}"
+        ))),
+        None => Err(BackendError::Failed(format!(
+            "Path not found in container: {path}"
+        ))),
     }
 }
 
@@ -1375,5 +1568,348 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, crate::event::LifecycleKind::Oom);
         assert!(events[0].at > "2026-12-19T00:00:00Z".parse().unwrap());
+    }
+
+    async fn container_files_command(
+        h: &Harness,
+        id: u64,
+        cmd: Command,
+    ) -> (Result<(), BackendError>, Option<ContainerFilesResponse>) {
+        let command_id = CommandId(id);
+        h.store.watch_container_files(command_id);
+        h.send(&docker(), id, cmd).await;
+        let result = h.store.command_result(command_id).unwrap();
+        let response = h.store.take_container_files(command_id);
+        (result, response)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn container_files_lists_virtual_filesystem() {
+        let h = harness(FakeOptions::default()).await;
+        let api = rid(&docker(), ResourceKind::Container, "fc40fd8b1bfd");
+
+        let (result, response) =
+            container_files_command(&h, 50, Command::ListContainerDir(api.clone(), "/".into()))
+                .await;
+        assert_eq!(result, Ok(()));
+        let Some(ContainerFilesResponse::Listing(root)) = response else {
+            panic!("expected root listing");
+        };
+        assert_eq!(root.path, "/");
+        assert!(!root.truncated);
+        assert_eq!(
+            root.entries
+                .iter()
+                .map(|entry| (entry.name.as_str(), entry.kind, entry.path.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("app", ContainerEntryKind::Directory, "/app"),
+                ("etc", ContainerEntryKind::Directory, "/etc"),
+                ("var", ContainerEntryKind::Directory, "/var"),
+            ]
+        );
+
+        let (result, response) = container_files_command(
+            &h,
+            51,
+            Command::ListContainerDir(api.clone(), "/app//".into()),
+        )
+        .await;
+        assert_eq!(result, Ok(()));
+        let Some(ContainerFilesResponse::Listing(app)) = response else {
+            panic!("expected /app listing");
+        };
+        assert_eq!(app.path, "/app");
+        assert_eq!(
+            app.entries
+                .iter()
+                .map(|entry| (entry.name.as_str(), entry.kind, entry.path.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("src", ContainerEntryKind::Directory, "/app/src"),
+                ("README.md", ContainerEntryKind::File, "/app/README.md"),
+                ("config.yml", ContainerEntryKind::File, "/app/config.yml"),
+                ("current", ContainerEntryKind::Symlink, "/app/current"),
+                ("logo.bin", ContainerEntryKind::File, "/app/logo.bin"),
+            ]
+        );
+        let symlink = app
+            .entries
+            .iter()
+            .find(|entry| entry.name == "current")
+            .unwrap();
+        assert_eq!(symlink.link_target.as_deref(), Some("/app"));
+        assert_eq!(
+            app.entries
+                .iter()
+                .find(|entry| entry.name == "README.md")
+                .unwrap()
+                .size,
+            "# dev-stack-api-1\n\nDockyard's simulated container file browser fixture.\n".len()
+                as u64
+        );
+
+        let (result, response) = container_files_command(
+            &h,
+            52,
+            Command::ListContainerDir(api.clone(), "/app/src/".into()),
+        )
+        .await;
+        assert_eq!(result, Ok(()));
+        let Some(ContainerFilesResponse::Listing(src)) = response else {
+            panic!("expected /app/src listing");
+        };
+        assert_eq!(src.path, "/app/src");
+        assert_eq!(
+            src.entries
+                .iter()
+                .map(|entry| (entry.name.as_str(), entry.kind))
+                .collect::<Vec<_>>(),
+            vec![("main.js", ContainerEntryKind::File)]
+        );
+
+        // Containers that are not running still expose the fixture filesystem.
+        h.send(&docker(), 53, Command::Stop(api.clone())).await;
+        assert_eq!(h.store.command_result(CommandId(53)), Some(Ok(())));
+        let (result, response) =
+            container_files_command(&h, 54, Command::ListContainerDir(api, "/var/log".into()))
+                .await;
+        assert_eq!(result, Ok(()));
+        let Some(ContainerFilesResponse::Listing(log)) = response else {
+            panic!("expected /var/log listing");
+        };
+        assert_eq!(
+            log.entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["app.log"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn container_files_reads_text_binary_and_hostname() {
+        let h = harness(FakeOptions::default()).await;
+        let api = rid(&docker(), ResourceKind::Container, "fc40fd8b1bfd");
+
+        let (result, response) = container_files_command(
+            &h,
+            60,
+            Command::ReadContainerFile(api.clone(), "/app/README.md".into()),
+        )
+        .await;
+        assert_eq!(result, Ok(()));
+        let Some(ContainerFilesResponse::File(readme)) = response else {
+            panic!("expected README file");
+        };
+        assert_eq!(readme.path, "/app/README.md");
+        assert_eq!(readme.size, readme.bytes.len() as u64);
+        assert!(!readme.truncated);
+        let readme_text = String::from_utf8(readme.bytes).unwrap();
+        assert!(readme_text.contains("dev-stack-api-1"));
+        assert!(readme_text.contains("Dockyard"));
+
+        let (result, response) = container_files_command(
+            &h,
+            61,
+            Command::ReadContainerFile(api.clone(), "/app/logo.bin".into()),
+        )
+        .await;
+        assert_eq!(result, Ok(()));
+        let Some(ContainerFilesResponse::File(logo)) = response else {
+            panic!("expected logo file");
+        };
+        assert_eq!(logo.path, "/app/logo.bin");
+        assert_eq!(logo.size, logo.bytes.len() as u64);
+        assert!(std::str::from_utf8(&logo.bytes).is_err());
+        assert!(logo.bytes.contains(&0xff));
+        assert!(logo.bytes.contains(&0x00));
+
+        let (result, response) = container_files_command(
+            &h,
+            62,
+            Command::ReadContainerFile(api.clone(), "/etc/hostname".into()),
+        )
+        .await;
+        assert_eq!(result, Ok(()));
+        let Some(ContainerFilesResponse::File(hostname)) = response else {
+            panic!("expected hostname file");
+        };
+        assert_eq!(
+            String::from_utf8(hostname.bytes).unwrap(),
+            "dev-stack-api-1\n"
+        );
+
+        let (result, response) = container_files_command(
+            &h,
+            63,
+            Command::ReadContainerFile(api.clone(), "/app/src/main.js".into()),
+        )
+        .await;
+        assert_eq!(result, Ok(()));
+        let Some(ContainerFilesResponse::File(main_js)) = response else {
+            panic!("expected main.js file");
+        };
+        assert!(
+            String::from_utf8(main_js.bytes)
+                .unwrap()
+                .contains("console.log")
+        );
+
+        // Reading works on stopped containers too.
+        h.send(&docker(), 64, Command::Stop(api.clone())).await;
+        assert_eq!(h.store.command_result(CommandId(64)), Some(Ok(())));
+        let (result, response) = container_files_command(
+            &h,
+            65,
+            Command::ReadContainerFile(api, "/etc/hostname".into()),
+        )
+        .await;
+        assert_eq!(result, Ok(()));
+        assert!(matches!(response, Some(ContainerFilesResponse::File(_))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn container_files_reports_errors_and_validates_paths() {
+        let h = harness(FakeOptions::default()).await;
+        let api = rid(&docker(), ResourceKind::Container, "fc40fd8b1bfd");
+
+        let (result, response) = container_files_command(
+            &h,
+            70,
+            Command::ReadContainerFile(api.clone(), "/app".into()),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(BackendError::Failed(message)) if message.contains("directory"))
+        );
+        assert!(response.is_none());
+
+        let (result, response) = container_files_command(
+            &h,
+            71,
+            Command::ReadContainerFile(api.clone(), "/app/current".into()),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(BackendError::Failed(message)) if message.contains("symbolic link"))
+        );
+        assert!(response.is_none());
+
+        let (result, response) = container_files_command(
+            &h,
+            72,
+            Command::ReadContainerFile(api.clone(), "/app/missing".into()),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(BackendError::Failed(message)) if message.contains("not found"))
+        );
+        assert!(response.is_none());
+
+        let (result, response) = container_files_command(
+            &h,
+            73,
+            Command::ListContainerDir(api.clone(), "/missing".into()),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(BackendError::Failed(message)) if message.contains("not found"))
+        );
+        assert!(response.is_none());
+
+        let (result, response) = container_files_command(
+            &h,
+            74,
+            Command::ListContainerDir(api.clone(), "/app/README.md".into()),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(BackendError::Failed(message)) if message.contains("not a directory"))
+        );
+        assert!(response.is_none());
+
+        for (offset, bad_path) in ["app", "/app/../etc", "/a\0b", "", "/."]
+            .into_iter()
+            .enumerate()
+        {
+            let (result, response) = container_files_command(
+                &h,
+                75 + offset as u64,
+                Command::ListContainerDir(api.clone(), bad_path.into()),
+            )
+            .await;
+            assert!(
+                matches!(result, Err(BackendError::Failed(_))),
+                "expected invalid path failure for {bad_path:?}"
+            );
+            assert!(response.is_none());
+        }
+
+        for (offset, bad_path) in [
+            format!("/{}", "a".repeat(FAKE_MAX_NAME_BYTES + 1)),
+            format!("/{}", "a".repeat(FAKE_MAX_PATH_BYTES)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (result, response) = container_files_command(
+                &h,
+                87 + offset as u64,
+                Command::ListContainerDir(api.clone(), bad_path.clone()),
+            )
+            .await;
+            assert!(
+                matches!(result, Err(BackendError::Failed(_))),
+                "expected invalid path failure for length {}",
+                bad_path.len()
+            );
+            assert!(response.is_none());
+        }
+
+        let service = rid(&docker(), ResourceKind::ComposeService, "dev-stack/api");
+        let (result, response) =
+            container_files_command(&h, 85, Command::ListContainerDir(service, "/".into())).await;
+        assert!(matches!(result, Err(BackendError::Unsupported(_))));
+        assert!(response.is_none());
+
+        let missing = rid(&docker(), ResourceKind::Container, "no-such-container");
+        let (result, response) = container_files_command(
+            &h,
+            86,
+            Command::ReadContainerFile(missing.clone(), "/etc/hostname".into()),
+        )
+        .await;
+        assert_eq!(result, Err(BackendError::NotFound(missing)));
+        assert!(response.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn container_files_response_is_stored_before_command_done() {
+        let h = harness(FakeOptions::default()).await;
+        let api = rid(&docker(), ResourceKind::Container, "fc40fd8b1bfd");
+        let id = CommandId(90);
+        h.store.watch_container_files(id);
+        let mut changes = h.store.subscribe();
+        h.cmds[&docker()]
+            .send(CommandEnvelope {
+                id,
+                cmd: Command::ListContainerDir(api, "/app".into()),
+            })
+            .await
+            .unwrap();
+        loop {
+            if let crate::store::StoreChange::CommandDone(done) = changes.recv().await.unwrap()
+                && done == id
+            {
+                break;
+            }
+        }
+        assert_eq!(h.store.command_result(id), Some(Ok(())));
+        let response = h
+            .store
+            .take_container_files(id)
+            .expect("ContainerFiles response must be stored before CommandDone");
+        assert!(matches!(response, ContainerFilesResponse::Listing(_)));
     }
 }

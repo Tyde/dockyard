@@ -31,7 +31,7 @@ const PAD: f32 = U * 3.;
 const ROW: f32 = T.sizes.log_row;
 // JetBrains Mono advances 600 units per em.
 const CELL: f32 = T.fonts.code_size * 0.6;
-const INPUT_ID: &str = "editor-input";
+pub(crate) const INPUT_ID: &str = "editor-input";
 const SCROLL_ID: &str = "editor-scroll";
 
 type Span = (Range<usize>, Token);

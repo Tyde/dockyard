@@ -3,6 +3,7 @@ mod compose;
 mod compose_output;
 mod diagnostics;
 mod editor;
+mod files;
 mod inspector;
 mod lifecycle;
 mod logs;
