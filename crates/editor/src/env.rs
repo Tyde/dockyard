@@ -52,7 +52,10 @@ impl EnvMap {
     pub fn file_entries(&self, path_or_name: &str) -> Option<(&str, &[EnvEntry])> {
         let needle = path_or_name.trim();
         let normalized = needle.strip_prefix("./").unwrap_or(needle);
-        if let Some((path, entries)) = self.files.iter().find(|(p, _)| p == needle || p == normalized)
+        if let Some((path, entries)) = self
+            .files
+            .iter()
+            .find(|(p, _)| p == needle || p == normalized)
         {
             return Some((path.as_str(), entries.as_slice()));
         }
@@ -209,9 +212,7 @@ pub fn interpolate(input: &str, env: &EnvMap) -> Interpolation {
 
     while i < bytes.len() {
         if bytes[i] != b'$' {
-            let next = input[i..]
-                .find('$')
-                .map_or(bytes.len(), |rel| i + rel);
+            let next = input[i..].find('$').map_or(bytes.len(), |rel| i + rel);
             let chunk = &input[i..next];
             value.push_str(chunk);
             display.push_str(chunk);
@@ -248,7 +249,8 @@ pub fn interpolate(input: &str, env: &EnvMap) -> Interpolation {
         // Unbraced `$VAR`.
         let name_start = i + 1;
         let mut name_end = name_start;
-        if name_end < bytes.len() && (bytes[name_end].is_ascii_alphabetic() || bytes[name_end] == b'_')
+        if name_end < bytes.len()
+            && (bytes[name_end].is_ascii_alphabetic() || bytes[name_end] == b'_')
         {
             name_end += 1;
             while name_end < bytes.len()

@@ -457,12 +457,14 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_invalid_endpoint_or_path_before_spawning() {
-        assert!(
-            read("ssh://user:secret@host", "/etc/compose.yaml", 4096)
-                .await
-                .unwrap_err()
-                .contains("without a password")
-        );
+        let err = read("ssh://user:secret@host", "/etc/compose.yaml", 4096)
+            .await
+            .unwrap_err();
+        if cfg!(unix) {
+            assert!(err.contains("without a password"), "{err}");
+        } else {
+            assert!(err.contains("require macOS or Linux"), "{err}");
+        }
         assert!(read("ssh://host", "relative.yaml", 4096).await.is_err());
         assert!(
             read("tcp://host:2375", "/etc/compose.yaml", 4096)

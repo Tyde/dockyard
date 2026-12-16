@@ -205,7 +205,9 @@ fn failed(message: impl Into<String>) -> BackendError {
 #[cfg(test)]
 mod tests {
     use super::{compose_args, valid_project_name, valid_service, validate_project};
-    use dockyard_core::{BackendError, BackendEvent, CommandId, EventSink, ProjectRef};
+    use dockyard_core::{BackendError, ProjectRef};
+    #[cfg(unix)]
+    use dockyard_core::{BackendEvent, CommandId, EventSink};
     use std::{env, path::PathBuf};
 
     #[cfg(unix)]

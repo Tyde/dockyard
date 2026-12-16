@@ -308,7 +308,9 @@ fn discover_local_env_files(
         let Ok(canonical) = joined.canonicalize() else {
             continue;
         };
-        if !canonical.starts_with(&base) || canonical == base || !seen_paths.insert(canonical.clone())
+        if !canonical.starts_with(&base)
+            || canonical == base
+            || !seen_paths.insert(canonical.clone())
         {
             continue;
         }

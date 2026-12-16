@@ -316,7 +316,9 @@ fn provide_virtual_env_inlays(doc: &Document<'_>, model: &Project, output: &mut 
             } else {
                 let unquoted = model::unquote(item);
                 if let Some((env_key, env_val)) = unquoted.split_once('=')
-                    && env_key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && env_key
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
                     && !env_key.is_empty()
                 {
                     env_val
@@ -1028,7 +1030,8 @@ mod tests {
             redis_drift
                 .inlays
                 .iter()
-                .any(|i| i.text.contains("1 diff") && i.kind == InlayKind::Status(HealthClass::Error))
+                .any(|i| i.text.contains("1 diff")
+                    && i.kind == InlayKind::Status(HealthClass::Error))
         );
 
         // Multiple drifts + undeployed non-optional service + optional profile service.
@@ -1066,7 +1069,8 @@ mod tests {
             multi
                 .inlays
                 .iter()
-                .any(|i| i.text.contains("2 diffs") && i.kind == InlayKind::Status(HealthClass::Warn))
+                .any(|i| i.text.contains("2 diffs")
+                    && i.kind == InlayKind::Status(HealthClass::Warn))
         );
         assert!(!multi.diffs.iter().any(|d| d.service == "debug"));
     }
@@ -1331,11 +1335,7 @@ mod tests {
         let api_container_id = store
             .by_kind(&backend.id(), ResourceKind::Container)
             .into_iter()
-            .find(|id| {
-                store
-                    .get(id)
-                    .is_some_and(|snap| snap.name.contains("api"))
-            })
+            .find(|id| store.get(id).is_some_and(|snap| snap.name.contains("api")))
             .unwrap();
         let mut api_container = store.get(&api_container_id).unwrap();
         api_container.detail["image"] = serde_json::json!(digest_ref);
@@ -1414,36 +1414,31 @@ mod tests {
         assert!(drift_diag.fix.is_none());
 
         // Virtual inlays show resolved values, env_file count, masked secrets, and unset warnings.
+        assert!(out.inlays.iter().any(|i| i.text == "→ shop/api:2.0.0"
+            && i.kind == InlayKind::VirtualValue { unresolved: false }));
         assert!(
             out.inlays
                 .iter()
-                .any(|i| i.text == "→ shop/api:2.0.0" && i.kind == InlayKind::VirtualValue { unresolved: false })
+                .any(|i| i.text == "→ /data/uploads:/root/.affine/storage"
+                    && i.kind == InlayKind::VirtualValue { unresolved: false })
         );
         assert!(
             out.inlays
                 .iter()
-                .any(|i| i.text == "→ /data/uploads:/root/.affine/storage" && i.kind == InlayKind::VirtualValue { unresolved: false })
+                .any(|i| i.text == "5 vars"
+                    && i.kind == InlayKind::VirtualValue { unresolved: false })
         );
+        assert!(out.inlays.iter().any(|i| i.text
+            == "→ postgresql://affine:••••@postgres:5432/affine"
+            && i.kind == InlayKind::VirtualValue { unresolved: false }));
         assert!(
             out.inlays
                 .iter()
-                .any(|i| i.text == "5 vars" && i.kind == InlayKind::VirtualValue { unresolved: false })
+                .any(|i| i.text == "→ ••••"
+                    && i.kind == InlayKind::VirtualValue { unresolved: false })
         );
-        assert!(
-            out.inlays
-                .iter()
-                .any(|i| i.text == "→ postgresql://affine:••••@postgres:5432/affine" && i.kind == InlayKind::VirtualValue { unresolved: false })
-        );
-        assert!(
-            out.inlays
-                .iter()
-                .any(|i| i.text == "→ ••••" && i.kind == InlayKind::VirtualValue { unresolved: false })
-        );
-        assert!(
-            out.inlays
-                .iter()
-                .any(|i| i.text == "→ unset: MISSING_VAR" && i.kind == InlayKind::VirtualValue { unresolved: true })
-        );
+        assert!(out.inlays.iter().any(|i| i.text == "→ unset: MISSING_VAR"
+            && i.kind == InlayKind::VirtualValue { unresolved: true }));
         assert!(!out.inlays.iter().any(|i| i.text.contains("supersecret")));
     }
 }

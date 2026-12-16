@@ -579,11 +579,7 @@ fn hover_image(ctx: &Context<'_>, location: &YamlLocation, svc_name: &str) -> Ho
     let (parsed, query_ref, editable) = match parsed_yaml {
         Some(p) => (Some(p), image_ref.clone(), true),
         None => match parsed_resolved {
-            Some(p) => (
-                Some(p),
-                resolved_image.clone().unwrap_or_default(),
-                false,
-            ),
+            Some(p) => (Some(p), resolved_image.clone().unwrap_or_default(), false),
             None => match deployed_image
                 .as_deref()
                 .and_then(|live| parse_image_ref(live).map(|p| (p, live.to_owned())))
@@ -2139,15 +2135,9 @@ fn hover_env_file(ctx: &Context<'_>, location: &YamlLocation, _svc_name: &str) -
     info
 }
 
-fn enrich_with_env_interpolation(
-    ctx: &Context<'_>,
-    location: &YamlLocation,
-    info: &mut HoverInfo,
-) {
+fn enrich_with_env_interpolation(ctx: &Context<'_>, location: &YamlLocation, info: &mut HoverInfo) {
     let scalar = match &location.part {
-        YamlPart::Value { value, .. } | YamlPart::SequenceItem { value, .. } => {
-            Some(value.clone())
-        }
+        YamlPart::Value { value, .. } | YamlPart::SequenceItem { value, .. } => Some(value.clone()),
         YamlPart::Key => {
             let path: Vec<&str> = location.path.iter().map(String::as_str).collect();
             if let ["services", svc, "environment", key] = path.as_slice() {

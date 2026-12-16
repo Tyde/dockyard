@@ -371,7 +371,8 @@ fn highlight_dotenv(source: &str) -> Vec<Vec<(Range<usize>, Token)>> {
                 } else {
                     let bytes = val_raw.as_bytes();
                     let comment_rel = bytes.iter().enumerate().find_map(|(idx, &b)| {
-                        (b == b'#' && idx > 0 && bytes[idx - 1].is_ascii_whitespace()).then_some(idx)
+                        (b == b'#' && idx > 0 && bytes[idx - 1].is_ascii_whitespace())
+                            .then_some(idx)
                     });
                     let code_end = val_pos + comment_rel.unwrap_or(val_raw.len());
                     let val_code = line[val_pos..code_end].trim_end();
@@ -849,7 +850,10 @@ mod tests {
 
     #[test]
     fn dotenv_language_detection_and_highlighting() {
-        assert_eq!(super::language_for_path("/stacks/app/.env"), Language::Dotenv);
+        assert_eq!(
+            super::language_for_path("/stacks/app/.env"),
+            Language::Dotenv
+        );
         assert_eq!(
             super::language_for_path("/stacks/app/stack.env"),
             Language::Dotenv

@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::path::{Component, Path, PathBuf};
 
 use dockyard_core::{BackendError, ResourceId, ResourceKind, ResourceSnapshot};
 
@@ -102,10 +101,9 @@ pub(super) fn discover_project(
             }
             dir.clone()
         }
-        None => Path::new(&paths[0])
-            .parent()
-            .filter(|p| p.is_absolute())
-            .map(|p| p.to_string_lossy().into_owned())
+        None => posix_parent(&paths[0])
+            .filter(|p| is_posix_absolute(p))
+            .map(str::to_owned)
             .ok_or_else(|| {
                 BackendError::Failed(format!(
                     "Compose project {} has no {WORKING_DIR} label",
@@ -152,10 +150,7 @@ fn validate_workdir(dir: &str) -> Result<(), BackendError> {
     if dir.len() > MAX_PATH_BYTES {
         return Err(invalid("working directory exceeds 4096 bytes"));
     }
-    if dir.chars().any(char::is_control)
-        || !Path::new(dir).is_absolute()
-        || has_parent_traversal(Path::new(dir))
-    {
+    if dir.chars().any(char::is_control) || !is_posix_absolute(dir) || has_parent_traversal(dir) {
         return Err(invalid(
             "working directory must be an absolute path without traversal",
         ));
@@ -177,21 +172,19 @@ fn parse_list(raw: &str, working_dir: Option<&str>) -> Result<Vec<String>, Backe
         if item.len() > MAX_PATH_BYTES {
             return Err(invalid("path exceeds 4096 bytes"));
         }
-        let path = Path::new(item);
-        if has_parent_traversal(path) {
+        if has_parent_traversal(item) {
             return Err(invalid("path contains traversal"));
         }
         if !matches!(
-            path.extension()
-                .and_then(|ext| ext.to_str())
+            posix_extension(item)
                 .map(str::to_ascii_lowercase)
                 .as_deref(),
             Some("yml" | "yaml")
         ) {
             return Err(invalid("path must have a .yml or .yaml extension"));
         }
-        let resolved = if path.is_absolute() {
-            path.to_path_buf()
+        let resolved = if is_posix_absolute(item) {
+            item.to_owned()
         } else {
             let dir = working_dir.ok_or_else(|| {
                 invalid(&format!(
@@ -199,9 +192,8 @@ fn parse_list(raw: &str, working_dir: Option<&str>) -> Result<Vec<String>, Backe
                 ))
             })?;
             validate_workdir(dir)?;
-            PathBuf::from(dir).join(path)
+            posix_join(dir, item)
         };
-        let resolved = resolved.to_string_lossy().into_owned();
         if resolved.len() > MAX_PATH_BYTES {
             return Err(invalid("resolved path exceeds 4096 bytes"));
         }
@@ -219,19 +211,21 @@ pub(super) fn is_allowed_env_path(path: &str, workdir: &str) -> bool {
     if path.is_empty() || path.len() > MAX_PATH_BYTES || path.chars().any(char::is_control) {
         return false;
     }
-    let p = Path::new(path);
-    let w = Path::new(workdir);
-    p.is_absolute() && w.is_absolute() && !has_parent_traversal(p) && p.starts_with(w) && p != w
-}
-
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        if comp != Component::CurDir {
-            out.push(comp);
-        }
+    if !is_posix_absolute(path)
+        || !is_posix_absolute(workdir)
+        || has_parent_traversal(path)
+        || has_parent_traversal(workdir)
+    {
+        return false;
     }
-    out
+    let p = normalize_posix(path);
+    let w = normalize_posix(workdir);
+    if w == "/" {
+        p != "/"
+    } else {
+        p.strip_prefix(&w)
+            .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
+    }
 }
 
 fn resolve_env_ref(raw: &str, base_dir: &str, workdir: &str) -> Option<String> {
@@ -243,16 +237,14 @@ fn resolve_env_ref(raw: &str, base_dir: &str, workdir: &str) -> Option<String> {
     {
         return None;
     }
-    let path = Path::new(item);
-    if has_parent_traversal(path) {
+    if has_parent_traversal(item) {
         return None;
     }
-    let joined = if path.is_absolute() {
-        normalize_lexical(path)
+    let resolved = if is_posix_absolute(item) {
+        normalize_posix(item)
     } else {
-        normalize_lexical(&PathBuf::from(base_dir).join(path))
+        normalize_posix(&posix_join(base_dir, item))
     };
-    let resolved = joined.to_string_lossy().into_owned();
     is_allowed_env_path(&resolved, workdir).then_some(resolved)
 }
 
@@ -276,9 +268,7 @@ fn parse_env_label_list(raw: &str, base_dir: &str, workdir: &str) -> Vec<String>
 
 /// Extract validated `env_file:` paths from Compose YAML relative to `yaml_path`'s directory.
 pub(super) fn extract_env_file_refs(yaml: &str, yaml_path: &str, workdir: &str) -> Vec<String> {
-    let base_dir = Path::new(yaml_path)
-        .parent()
-        .and_then(|p| p.to_str())
+    let base_dir = posix_parent(yaml_path)
         .filter(|p| !p.is_empty())
         .unwrap_or(workdir);
     let mut out = Vec::new();
@@ -366,9 +356,48 @@ fn strip_inline_comment(line: &str) -> &str {
     line
 }
 
-fn has_parent_traversal(path: &Path) -> bool {
-    path.components()
-        .any(|component| component == Component::ParentDir)
+fn is_posix_absolute(path: &str) -> bool {
+    path.starts_with('/')
+}
+
+fn has_parent_traversal(path: &str) -> bool {
+    path.split('/').any(|segment| segment == "..")
+}
+
+fn posix_parent(path: &str) -> Option<&str> {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (parent, _) = trimmed.rsplit_once('/')?;
+    if parent.is_empty() {
+        Some("/")
+    } else {
+        Some(parent)
+    }
+}
+
+fn posix_extension(path: &str) -> Option<&str> {
+    let file_name = path.rsplit('/').next()?;
+    let (stem, ext) = file_name.rsplit_once('.')?;
+    (!stem.is_empty()).then_some(ext)
+}
+
+fn posix_join(base: &str, rel: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if base.is_empty() {
+        format!("/{rel}")
+    } else {
+        format!("{base}/{rel}")
+    }
+}
+
+fn normalize_posix(path: &str) -> String {
+    let segments: Vec<&str> = path
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect();
+    format!("/{}", segments.join("/"))
 }
 
 fn strip_wrapping_quotes(value: &str) -> &str {

@@ -641,12 +641,7 @@ pub fn fake_lookup() -> ImageLookupFn {
             } else {
                 None
             };
-            evaluate_tags_with_closest(
-                &parsed,
-                &tags,
-                Some("simulated registry".into()),
-                closest,
-            )
+            evaluate_tags_with_closest(&parsed, &tags, Some("simulated registry".into()), closest)
         })
     })
 }
@@ -1514,7 +1509,11 @@ where
         .get("docker-content-digest")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned)
-        .or_else(|| reference.starts_with("sha256:").then(|| reference.to_owned()));
+        .or_else(|| {
+            reference
+                .starts_with("sha256:")
+                .then(|| reference.to_owned())
+        });
 
     let val: serde_json::Value =
         serde_json::from_slice(&body).map_err(|e| format!("Invalid manifest JSON: {e}"))?;
@@ -1677,9 +1676,7 @@ fn parse_next_link(header: &str, current_url: &str) -> Option<String> {
             let trimmed = s.trim();
             trimmed.eq_ignore_ascii_case("rel=\"next\"") || trimmed.eq_ignore_ascii_case("rel=next")
         });
-        if is_next
-            && let Some(inner) = target.strip_prefix('<').and_then(|s| s.strip_suffix('>'))
-        {
+        if is_next && let Some(inner) = target.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
             let base = url::Url::parse(current_url).ok()?;
             return base.join(inner).ok().map(String::from);
         }
@@ -1749,10 +1746,7 @@ async fn send_request(
             .method(method.clone())
             .uri(&current_url)
             .header(http::header::USER_AGENT, "dockyard/0.1")
-            .header(
-                http::header::ACCEPT,
-                accept.unwrap_or("application/json"),
-            );
+            .header(http::header::ACCEPT, accept.unwrap_or("application/json"));
         if let Some(token) = &current_bearer {
             builder = builder.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
         }
@@ -2053,8 +2047,7 @@ mod tests {
             .collect();
 
         // 1. Exact digest match (multi-arch OCI index + child digest + attestation skipped).
-        let parsed_digest =
-            parse_image_ref("ghcr.io/bookorbit/bookorbit@sha256:1534bc").unwrap();
+        let parsed_digest = parse_image_ref("ghcr.io/bookorbit/bookorbit@sha256:1534bc").unwrap();
         let mut token = Some("tok".into());
         let exact = resolve_closest_version_with(
             "https",
@@ -2142,10 +2135,7 @@ mod tests {
                     );
                 }
                 if url.ends_with("/blobs/sha256:cfg_commit") {
-                    return json(
-                        serde_json::json!({"created": "2026-12-05T10:00:00Z"}),
-                        None,
-                    );
+                    return json(serde_json::json!({"created": "2026-12-05T10:00:00Z"}), None);
                 }
                 for (tag, cfg, date) in [
                     ("v1.0.0", "sha256:c0", "2026-12-01T00:00:00Z"),
