@@ -9,6 +9,7 @@ use tokio::time::timeout;
 const TIMEOUT: Duration = Duration::from_secs(20);
 const UP_TIMEOUT: Duration = Duration::from_secs(300);
 const DOWN_TIMEOUT: Duration = Duration::from_secs(120);
+const PULL_TIMEOUT: Duration = Duration::from_secs(600);
 const STDERR_CAP: usize = 8 * 1024;
 const MAX_COMPOSE_FILES: usize = 12;
 
@@ -72,10 +73,68 @@ case "$action" in
     set -- "$@" up --detach "$service"
     ;;
   down) set -- "$@" down ;;
+  down_volumes) set -- "$@" down --volumes ;;
+  pull) set -- "$@" pull ;;
+  start) set -- "$@" start ;;
+  stop) set -- "$@" stop ;;
+  restart) set -- "$@" restart ;;
   *) exit 20 ;;
 esac
 cd "$workdir" || exit 21
 exec docker "$@"
+'"#;
+
+const CREATE_FILE_SCRIPT: &str = r#"sh -c '
+IFS= read -r workdir || exit 20
+IFS= read -r filename || exit 20
+IFS= read -r mode || exit 20
+IFS= read -r new_len || exit 20
+IFS= read -r allow_mkdir || exit 20
+case "$workdir" in /*) ;; *) exit 20 ;; esac
+case "$workdir" in /) exit 20 ;; esac
+case "$filename" in ""|.|..|*/*) exit 20 ;; esac
+case "$mode" in ""|*[!0-7]*) exit 20 ;; esac
+case "$new_len" in ""|*[!0-9]*) exit 20 ;; esac
+case "$allow_mkdir" in 0|1) ;; *) exit 20 ;; esac
+if [ "$allow_mkdir" = "1" ]; then
+  mkdir -p "$workdir" || exit 22
+fi
+[ -d "$workdir" ] && [ ! -L "$workdir" ] || exit 21
+target="$workdir/$filename"
+[ ! -e "$target" ] && [ ! -L "$target" ] || exit 26
+tmp=$(mktemp "$workdir/.dockyard-create.XXXXXX") || exit 22
+trap '\''rm -f "$tmp"'\'' EXIT
+cat > "$tmp" || exit 22
+actual=$(wc -c < "$tmp" | tr -d " ")
+[ "$actual" = "$new_len" ] || exit 24
+chmod "$mode" "$tmp" 2>/dev/null || true
+if ln "$tmp" "$target" 2>/dev/null; then
+  exit 0
+fi
+[ ! -e "$target" ] && [ ! -L "$target" ] || exit 26
+(set -C && cat "$tmp" > "$target") 2>/dev/null || exit 26
+chmod "$mode" "$target" 2>/dev/null || true
+'"#;
+
+const DELETE_FILES_SCRIPT: &str = r#"sh -c '
+IFS= read -r workdir || exit 20
+IFS= read -r count || exit 20
+case "$workdir" in /*) ;; *) exit 20 ;; esac
+case "$workdir" in /) exit 20 ;; esac
+case "$count" in ""|*[!0-9]*) exit 20 ;; esac
+[ "$count" -ge 1 ] && [ "$count" -le 32 ] || exit 20
+[ -d "$workdir" ] && [ ! -L "$workdir" ] || exit 21
+i=0
+while [ "$i" -lt "$count" ]; do
+  IFS= read -r file || exit 20
+  case "$file" in "$workdir"/*) ;; *) exit 20 ;; esac
+  if [ -e "$file" ]; then
+    [ -f "$file" ] && [ ! -L "$file" ] || exit 21
+    rm -f "$file" || exit 25
+  fi
+  i=$((i + 1))
+done
+rmdir "$workdir" 2>/dev/null || true
 '"#;
 
 fn ssh_command(host: &str, remote_script: &str, need_stderr: bool) -> Result<Command, String> {
@@ -310,6 +369,11 @@ pub(super) async fn compose(
             ("recreate", service.as_str(), UP_TIMEOUT)
         }
         RemoteComposeAction::Down => ("down", "", DOWN_TIMEOUT),
+        RemoteComposeAction::DownVolumes => ("down_volumes", "", DOWN_TIMEOUT),
+        RemoteComposeAction::Pull => ("pull", "", PULL_TIMEOUT),
+        RemoteComposeAction::Start => ("start", "", UP_TIMEOUT),
+        RemoteComposeAction::Stop => ("stop", "", DOWN_TIMEOUT),
+        RemoteComposeAction::Restart => ("restart", "", UP_TIMEOUT),
     };
     let mut input = format!(
         "{project}\n{workdir}\n{action_str}\n{service_str}\n{}\n",
@@ -373,6 +437,143 @@ pub(super) async fn compose(
     timeout(op_timeout, operation)
         .await
         .map_err(|_| "Remote docker compose timed out".to_owned())?
+}
+
+pub(super) async fn create_file(
+    host: &str,
+    workdir: &str,
+    filename: &str,
+    mode: u32,
+    content: &[u8],
+    allow_mkdir: bool,
+    limit: usize,
+) -> Result<(), String> {
+    if !workdir.starts_with('/') || workdir == "/" || workdir.chars().any(char::is_control) {
+        return Err("Stack directory must be an absolute non-root path".into());
+    }
+    if filename.is_empty()
+        || filename == "."
+        || filename == ".."
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.chars().any(char::is_control)
+    {
+        return Err("Invalid filename for remote creation".into());
+    }
+    if content.len() > limit {
+        return Err("Compose file exceeds the configured size limit".into());
+    }
+    let header = format!(
+        "{workdir}\n{filename}\n{:o}\n{}\n{}\n",
+        if mode == 0 { 0o644 } else { mode & 0o777 },
+        content.len(),
+        u8::from(allow_mkdir)
+    );
+    let mut command = ssh_command(host, CREATE_FILE_SCRIPT, false)?;
+    let mut child = command
+        .spawn()
+        .map_err(|_| "Could not start the SSH client".to_owned())?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Could not open SSH input".to_owned())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Could not read SSH output".to_owned())?;
+
+    let operation = async {
+        stdin
+            .write_all(header.as_bytes())
+            .await
+            .map_err(|_| "Could not send stack creation header".to_owned())?;
+        stdin
+            .write_all(content)
+            .await
+            .map_err(|_| "Could not send stack file contents".to_owned())?;
+        drop(stdin);
+        let mut sink = tokio::io::sink();
+        let _ = tokio::io::copy(&mut stdout.take(1024), &mut sink).await;
+        let status = child
+            .wait()
+            .await
+            .map_err(|_| "SSH file creation failed".to_owned())?;
+        match status.code() {
+            Some(0) => Ok(()),
+            Some(21) => Err("Remote stack directory is missing or not a directory".into()),
+            Some(22) => {
+                Err("Could not create stack directory or temporary file on SSH host".into())
+            }
+            Some(24) => Err("Incomplete write while creating file on SSH host".into()),
+            Some(26) => {
+                Err("File already exists on the remote host — refusing to overwrite".into())
+            }
+            _ => Err(
+                "SSH could not create the stack file (check host key and remote permissions)"
+                    .into(),
+            ),
+        }
+    };
+    timeout(TIMEOUT, operation)
+        .await
+        .map_err(|_| "SSH stack file creation timed out".to_owned())?
+}
+
+pub(super) async fn delete_files(
+    host: &str,
+    workdir: &str,
+    files: &[String],
+) -> Result<(), String> {
+    if !workdir.starts_with('/') || workdir == "/" || workdir.chars().any(char::is_control) {
+        return Err("Stack directory must be an absolute non-root path".into());
+    }
+    if files.is_empty() || files.len() > 32 {
+        return Err("Invalid stack file list for removal".into());
+    }
+    let clean_dir = workdir.trim_end_matches('/');
+    let prefix = format!("{clean_dir}/");
+    let mut input = format!("{clean_dir}\n{}\n", files.len());
+    for file in files {
+        if !file.starts_with(&prefix) || file.chars().any(char::is_control) || file.contains("..") {
+            return Err("Refusing to delete a path outside the stack directory".into());
+        }
+        input.push_str(file);
+        input.push('\n');
+    }
+    let mut command = ssh_command(host, DELETE_FILES_SCRIPT, false)?;
+    let mut child = command
+        .spawn()
+        .map_err(|_| "Could not start the SSH client".to_owned())?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Could not open SSH input".to_owned())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Could not read SSH output".to_owned())?;
+
+    let operation = async {
+        stdin
+            .write_all(input.as_bytes())
+            .await
+            .map_err(|_| "Could not send stack removal request".to_owned())?;
+        drop(stdin);
+        let mut sink = tokio::io::sink();
+        let _ = tokio::io::copy(&mut stdout.take(1024), &mut sink).await;
+        let status = child
+            .wait()
+            .await
+            .map_err(|_| "SSH stack removal failed".to_owned())?;
+        match status.code() {
+            Some(0) => Ok(()),
+            Some(21) => Err("Remote stack path is missing or is a symbolic link".into()),
+            _ => Err("SSH could not remove the stack files".into()),
+        }
+    };
+    timeout(TIMEOUT, operation)
+        .await
+        .map_err(|_| "SSH stack removal timed out".to_owned())?
 }
 
 async fn stream_pipe(
@@ -637,5 +838,165 @@ mod tests {
             }
         }
         assert_eq!(streamed, payload);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn compose_script_supports_pull_start_stop_restart_and_down_volumes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("dockyard-ssh-compose-extra-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        let stack = dir.join("stack");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&stack).unwrap();
+        let file = stack.join("compose.yaml");
+        std::fs::write(&file, "services:\n  api: {}\n").unwrap();
+        let log = dir.join("args.log");
+        let fake_docker = bin.join("docker");
+        std::fs::write(
+            &fake_docker,
+            format!(
+                "#!/bin/sh\nprintf '%s ' \"$@\" >> {}\necho >> {}\n",
+                log.display(),
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path_env = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        for (action, expected_tail) in [
+            ("pull", "pull"),
+            ("start", "start"),
+            ("stop", "stop"),
+            ("restart", "restart"),
+            ("down_volumes", "down --volumes"),
+        ] {
+            let _ = std::fs::remove_file(&log);
+            let mut child = Command::new("sh")
+                .arg("-c")
+                .arg(COMPOSE_SCRIPT)
+                .env("PATH", &path_env)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let input = format!(
+                "demo\n{}\n{action}\n\n1\n{}\n",
+                stack.display(),
+                file.display()
+            );
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .await
+                .unwrap();
+            let out = child.wait_with_output().await.unwrap();
+            assert!(out.status.success(), "action {action} failed");
+            let recorded = std::fs::read_to_string(&log).unwrap();
+            assert!(
+                recorded.trim_end().ends_with(expected_tail),
+                "got {recorded:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_and_delete_scripts_refuse_overwrite_and_preserve_unrelated_files() {
+        let dir =
+            std::env::temp_dir().join(format!("dockyard-ssh-create-del-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stack = dir.join("new-stack");
+
+        let run_create = |filename: &str, content: &[u8], allow_mkdir: u8| {
+            let stack = stack.clone();
+            let filename = filename.to_owned();
+            let content = content.to_vec();
+            async move {
+                let mut child = Command::new("sh")
+                    .arg("-c")
+                    .arg(CREATE_FILE_SCRIPT)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let header = format!(
+                    "{}\n{filename}\n644\n{}\n{allow_mkdir}\n",
+                    stack.display(),
+                    content.len()
+                );
+                let mut stdin = child.stdin.take().unwrap();
+                stdin.write_all(header.as_bytes()).await.unwrap();
+                stdin.write_all(&content).await.unwrap();
+                drop(stdin);
+                child.wait_with_output().await.unwrap().status.code()
+            }
+        };
+
+        assert_eq!(
+            run_create("compose.yaml", b"services:\n  a: {}\n", 1).await,
+            Some(0)
+        );
+        // Second attempt must refuse overwrite (exit 26) and keep original contents.
+        assert_eq!(run_create("compose.yaml", b"overwrite", 1).await, Some(26));
+        assert_eq!(
+            std::fs::read_to_string(stack.join("compose.yaml")).unwrap(),
+            "services:\n  a: {}\n"
+        );
+
+        // Leave an unrelated user file in the stack dir; delete_files must keep it and the dir.
+        let keep = stack.join("notes.txt");
+        std::fs::write(&keep, "keep me").unwrap();
+        let run_delete = |paths: Vec<String>| {
+            let stack = stack.clone();
+            async move {
+                let mut child = Command::new("sh")
+                    .arg("-c")
+                    .arg(DELETE_FILES_SCRIPT)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut input = format!("{}\n{}\n", stack.display(), paths.len());
+                for p in paths {
+                    input.push_str(&p);
+                    input.push('\n');
+                }
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(input.as_bytes())
+                    .await
+                    .unwrap();
+                child.wait_with_output().await.unwrap().status.code()
+            }
+        };
+        assert_eq!(
+            run_delete(vec![stack.join("compose.yaml").display().to_string()]).await,
+            Some(0)
+        );
+        assert!(!stack.join("compose.yaml").exists());
+        assert!(keep.exists());
+
+        // Removing the remaining file lets rmdir remove the empty directory.
+        std::fs::remove_file(&keep).unwrap();
+        assert_eq!(
+            run_delete(vec![stack.join("missing.yaml").display().to_string()]).await,
+            Some(0)
+        );
+        assert!(!stack.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

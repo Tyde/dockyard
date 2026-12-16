@@ -228,7 +228,9 @@ Additional tokens used by the mockup (added 2026-12-12):
 | border.button | `#4E5157` | secondary button and chip outline |
 | border.error_hint | `#6E3A40` | inline hint border on error |
 | warn.card_title / warn.card_text | `#F2C46B` / `#E6D3B3` | warning card in the inspector |
-| brand | `#1F6FEB` | Dockyard logo tile |
+| brand (Harbour) | `#0E1A2B` | Dockyard logo tile and dark monochrome mark (`assets/logo/`, `design/logo`) |
+| brand.signal_blue | `#3574F0` | Dockyard logo top and bottom container bars |
+| brand.berth_teal | `#2BC0A4` | Dockyard logo middle container bar |
 | text.editor | `#BCBEC4` | plain code text |
 | log palette | `#6AAB73`, `#D08BC5`, `#2AACB8`, `#CF8E6D`, `#E6C07B`, `#7AA4F9` | per-service colour in logs, assigned in order (2nd and 6th lightened from the mockup's `#C77DBB` / `#548AF7` to pass on tinted rows) |
 | bg.accent_button | `#2F6BE8` | primary button background (white on `#3574F0` is 4.3) |

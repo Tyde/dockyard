@@ -22,6 +22,8 @@ pub(crate) enum Action {
     Select(ResourceId),
     Open(ResourceId),
     ContextMenu(ResourceId, Point),
+    NewStack,
+    OpenStack,
 }
 
 fn is_group_heading(row: &Row) -> bool {
@@ -107,6 +109,8 @@ pub(crate) enum Message {
     ClearFilter,
     SetStatusFilter(StatusFilter),
     CollapseProjects(bool),
+    NewStack,
+    OpenStack,
     KeyMove(isize),
     KeyExpand,
     KeyCollapse,
@@ -590,6 +594,8 @@ impl Tree {
                     return Some(Action::ContextMenu(id.clone(), pos));
                 }
             }
+            Message::NewStack => return Some(Action::NewStack),
+            Message::OpenStack => return Some(Action::OpenStack),
         }
         None
     }
@@ -630,10 +636,11 @@ impl Tree {
             }
         }
     }
-    pub(crate) fn view(
+    pub(crate) fn view_with_stack_actions(
         &self,
         selected: Option<&ResourceId>,
         allow_keyboard: bool,
+        show_stack_actions: bool,
     ) -> Element<'_, Message> {
         use iced::widget::{Space, button, column, container, row, text, text_input, tooltip};
         let mut header_row = row![
@@ -643,7 +650,32 @@ impl Tree {
                 .color(color(T.text.primary)),
             Space::new().width(Length::Fill),
         ]
+        .spacing(U * 0.5)
         .align_y(alignment::Vertical::Center);
+        if show_stack_actions && self.panel == Panel::Services {
+            let mod_key = if cfg!(target_os = "macos") {
+                "⌘"
+            } else {
+                "Ctrl+"
+            };
+            header_row = header_row
+                .push(tooltip(
+                    button(container(crate::icons::plus(T.text.secondary)).center(24.0))
+                        .padding(0)
+                        .style(ghost_button_style(false))
+                        .on_press(Message::NewStack),
+                    tooltip_box(format!("New Compose Stack ({mod_key}N)")),
+                    tooltip::Position::Bottom,
+                ))
+                .push(tooltip(
+                    button(container(crate::icons::folder_open(T.text.secondary)).center(24.0))
+                        .padding(0)
+                        .style(ghost_button_style(false))
+                        .on_press(Message::OpenStack),
+                    tooltip_box(format!("Open Compose File ({mod_key}O)")),
+                    tooltip::Position::Bottom,
+                ));
+        }
         if self.query.is_empty()
             && self.panel == Panel::Services
             && let Some(root) = &self.root

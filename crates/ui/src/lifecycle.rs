@@ -106,6 +106,7 @@ pub(crate) enum Message {
 
 pub(crate) struct Controls {
     docker: DockerActions,
+    production: bool,
     confirmation: Option<Request>,
     pending: Option<CommandId>,
     feedback: Option<(ResourceId, String, bool)>,
@@ -115,10 +116,15 @@ impl Controls {
     pub fn new(docker: DockerActions) -> Self {
         Self {
             docker,
+            production: false,
             confirmation: None,
             pending: None,
             feedback: None,
         }
+    }
+
+    pub fn set_production(&mut self, production: bool) {
+        self.production = production;
     }
 
     pub fn busy(&self) -> bool {
@@ -220,10 +226,17 @@ impl Controls {
             );
             let is_interrupt = r.action != Action::Start;
             let mut card_col = column![
+                self.production.then(|| {
+                    small("Production host")
+                        .font(font_ui_semibold())
+                        .color(color(T.text.error))
+                }),
                 text(question)
                     .size(T.fonts.log_size)
                     .font(font_ui_semibold())
-                    .color(color(if is_interrupt {
+                    .color(color(if self.production {
+                        T.text.error
+                    } else if is_interrupt {
                         T.text.warn_card_title
                     } else {
                         T.text.primary
@@ -231,11 +244,15 @@ impl Controls {
             ]
             .spacing(u * 1.5);
             if is_interrupt {
-                card_col = card_col.push(
-                    small("This interrupts running processes.").color(color(T.text.warn_card_text)),
-                );
+                card_col = card_col.push(small("This interrupts running processes.").color(color(
+                    if self.production {
+                        T.text.primary
+                    } else {
+                        T.text.warn_card_text
+                    },
+                )));
             }
-            let confirm_style = if r.action == Action::Stop {
+            let confirm_style = if self.production || r.action == Action::Stop {
                 danger_button_style
             } else {
                 primary_button_style
@@ -257,14 +274,29 @@ impl Controls {
                 .style(secondary_button_style)
                 .on_press(map(Message::Cancel));
             card_col = card_col.push(row![confirm_btn, cancel_btn].spacing(u * 1.5));
-            let bg = if is_interrupt { T.bg.warn } else { T.bg.hover };
+            let bg = if self.production {
+                T.bg.error
+            } else if is_interrupt {
+                T.bg.warn
+            } else {
+                T.bg.hover
+            };
+            let border = if self.production {
+                iced::Border {
+                    color: color(T.border.error_hint),
+                    width: 1.0,
+                    radius: (u * 1.5).into(),
+                }
+            } else {
+                iced::border::rounded(u * 1.5)
+            };
             body = body.push(
                 container(card_col)
                     .padding(u * 2.5)
                     .width(Fill)
                     .style(move |_| container::Style {
                         background: Some(color(bg).into()),
-                        border: iced::border::rounded(u * 1.5),
+                        border,
                         ..Default::default()
                     }),
             );

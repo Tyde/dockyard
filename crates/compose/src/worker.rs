@@ -27,6 +27,36 @@ impl TrackedFile {
         }
     }
 
+    /// Create a brand-new Compose or sibling file atomically, refusing to overwrite existing files.
+    pub fn create_new(path: PathBuf, content: String) -> Result<Self, String> {
+        if !path.is_absolute() {
+            return Err("File path must be absolute".into());
+        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| "File has no parent directory".to_owned())?;
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("Cannot create stack directory: {error}"))?;
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err("File already exists — refusing to overwrite".into());
+            }
+            Err(err) => {
+                return Err(format!("Cannot create file {}: {err}", path.display()));
+            }
+        };
+        if let Err(err) = file
+            .write_all(content.as_bytes())
+            .and_then(|_| file.sync_all())
+        {
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("Could not write file {}: {err}", path.display()));
+        }
+        Ok(Self::new(path, content))
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -97,7 +127,7 @@ pub struct Session {
     pub backend: BackendId,
     pub host: String,
     pub project: ProjectRef,
-    pub file: TrackedFile,
+    pub files: Vec<TrackedFile>,
 }
 
 impl Session {
@@ -109,25 +139,41 @@ impl Session {
         events: &EventSink,
     ) -> Result<(), BackendError> {
         let project = match command {
-            Command::ComposeUp(project, _) | Command::ComposeDown(project) => project,
+            Command::ComposeUp(project, _)
+            | Command::ComposeDown(project)
+            | Command::ComposeDownVolumes(project)
+            | Command::ComposePull(project)
+            | Command::ComposeStart(project)
+            | Command::ComposeStop(project)
+            | Command::ComposeRestart(project) => project,
             _ => {
                 return Err(BackendError::Unsupported(
                     "expected a Compose command".into(),
                 ));
             }
         };
-        if project != &self.project || project.files.len() != 1 {
+        if project != &self.project
+            || project.files.is_empty()
+            || project.files.len() != self.files.len()
+        {
             return Err(BackendError::Failed(
                 "Command does not match the open project".into(),
             ));
         }
-        let source = tokio::fs::read_to_string(&project.files[0])
-            .await
-            .map_err(|error| BackendError::Failed(format!("Cannot read Compose file: {error}")))?;
-        if source != self.file.baseline() {
-            return Err(BackendError::Failed(
-                "Compose file changed on disk. Reopen it before running commands.".into(),
-            ));
+        for (path, tracked) in project.files.iter().zip(&self.files) {
+            if path != tracked.path() {
+                return Err(BackendError::Failed(
+                    "Command does not match the open project".into(),
+                ));
+            }
+            let source = tokio::fs::read_to_string(path).await.map_err(|error| {
+                BackendError::Failed(format!("Cannot read Compose file: {error}"))
+            })?;
+            if source != tracked.baseline() {
+                return Err(BackendError::Failed(
+                    "Compose file changed on disk. Reopen it before running commands.".into(),
+                ));
+            }
         }
         if !matches!(
             store.connection(&self.backend),
@@ -177,7 +223,7 @@ mod tests {
             backend: BackendId("test".into()),
             host: "unused".into(),
             project: project.clone(),
-            file: file.clone(),
+            files: vec![file.clone()],
         };
         let store = Store::new(Default::default());
         let (noop_sink, _noop_rx) = EventSink::channel(2);
@@ -185,10 +231,10 @@ mod tests {
         assert!(
             matches!(session.dispatch(&store, CommandId(1), &down, &noop_sink).await, Err(BackendError::Failed(msg)) if msg.contains("changed"))
         );
-        session.file = TrackedFile::new(
+        session.files = vec![TrackedFile::new(
             file.path().to_path_buf(),
             include_str!("../Cargo.toml").into(),
-        );
+        )];
         let (tx, rx) = mpsc::channel(2);
         let (sink, mut results) = EventSink::channel(2);
         tx.send(CommandEnvelope {
@@ -256,7 +302,7 @@ mod tests {
             backend: BackendId("docker:local".into()),
             host: "unix:///unused".into(),
             project: project.clone(),
-            file: tracked.clone(),
+            files: vec![tracked.clone()],
         };
         let store = Store::new(Default::default());
         let (noop_sink, _noop_rx) = EventSink::channel(2);
@@ -287,6 +333,64 @@ mod tests {
             Err(BackendError::Failed(msg)) if msg.contains("changed on disk")
         ));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tracked_file_create_new_refuses_overwrite_and_session_checks_all_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "dockyard-create-new-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let main_path = dir.join("compose.yaml");
+        let ov_path = dir.join("compose.override.yaml");
+        let main_tracked =
+            TrackedFile::create_new(main_path.clone(), "services:\n  app: {}\n".into()).unwrap();
+        let err = TrackedFile::create_new(main_path.clone(), "overwrite".into())
+            .err()
+            .unwrap();
+        assert!(err.contains("already exists"));
+        let ov_tracked = TrackedFile::create_new(
+            ov_path.clone(),
+            "services:\n  app:\n    restart: always\n".into(),
+        )
+        .unwrap();
+
+        let project = ProjectRef {
+            name: "multi".into(),
+            files: vec![main_path.clone(), ov_path.clone()],
+            workdir: dir.clone(),
+        };
+        let session = Session {
+            backend: BackendId("docker:local".into()),
+            host: "unix:///unused".into(),
+            project: project.clone(),
+            files: vec![main_tracked, ov_tracked],
+        };
+        let store = Store::new(Default::default());
+        let (sink, _rx) = EventSink::channel(2);
+        // Reaches Disconnected cleanly for new Compose commands when all files match baselines.
+        for cmd in [
+            Command::ComposePull(project.clone()),
+            Command::ComposeStart(project.clone()),
+            Command::ComposeStop(project.clone()),
+            Command::ComposeRestart(project.clone()),
+            Command::ComposeDownVolumes(project.clone()),
+        ] {
+            assert!(matches!(
+                session.dispatch(&store, CommandId(1), &cmd, &sink).await,
+                Err(BackendError::Disconnected)
+            ));
+        }
+        // Modifying the override file causes dispatch to reject.
+        std::fs::write(&ov_path, "changed externally").unwrap();
+        assert!(matches!(
+            session
+                .dispatch(&store, CommandId(2), &Command::ComposePull(project), &sink)
+                .await,
+            Err(BackendError::Failed(msg)) if msg.contains("changed on disk")
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

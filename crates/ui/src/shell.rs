@@ -1,17 +1,20 @@
 use crate::{
-    T, color, compose, compose_output, diagnostics, editor, files, font_code_medium,
-    font_ui_medium, font_ui_semibold, ghost_button_style, h_divider, inspector, lifecycle, logs,
-    menu, primary_button_style, problems, remote, search, secondary_button_style, terminal,
+    T, color, compose, compose_output, connections, diagnostics, editor, files, font_ui_medium,
+    font_ui_semibold, ghost_button_style, h_divider, inspector, lifecycle, logs, menu,
+    primary_button_style, problems, remote, search, secondary_button_style, stacks, terminal,
     tooltip_box, tree, v_divider,
 };
 use dockyard_core::{
-    BackendId, ConnState, ExecSessionId, Health, ResourceId, ResourceKind, Store, StoreChange,
+    BackendId, Command, CommandEnvelope, CommandId, ConnState, ConnectionProfile, ExecSessionId,
+    Health, OVERRIDE_COMPOSE_FILENAMES, RemoteStackFile, ResourceId, ResourceKind, Store,
+    StoreChange,
 };
 use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::widget::{
     Space, button, canvas, column, container, operation, row, scrollable, stack, text, tooltip,
 };
 use iced::{Center, Element, Fill, Font, Point, Size, Subscription, Task, clipboard};
+use std::path::PathBuf;
 use tokio::sync::broadcast::error::TryRecvError;
 
 use dockyard_editor::Provider;
@@ -98,17 +101,73 @@ pub struct ComposeActions {
 
 pub type SaveFn = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
+#[derive(Clone)]
 pub struct LocalFile {
     pub name: String,
     pub source: String,
     pub save: Option<SaveFn>,
 }
 
+#[derive(Clone)]
 pub struct LocalCompose {
     pub name: String,
     pub source: String,
     pub save: Option<SaveFn>,
     pub extra_files: Vec<LocalFile>,
+}
+
+pub struct AppWorkspace {
+    pub store: Store,
+    pub backend: BackendId,
+    pub docker: DockerActions,
+    pub compose: Option<LocalCompose>,
+    pub compose_providers: Providers,
+    pub compose_actions: Option<ComposeActions>,
+    pub remote_compose: bool,
+    pub remote_provider: Option<fn(String) -> Arc<dyn Provider>>,
+    pub examples: bool,
+    pub profile: Option<ConnectionProfile>,
+    pub connections: Arc<dyn connections::ConnectionHost>,
+    pub stacks: Option<Arc<dyn stacks::StackHost>>,
+}
+
+pub fn run_app(workspace: AppWorkspace) -> iced::Result {
+    let ws = if let Some(file) = workspace.compose {
+        Some(Workspace::Compose {
+            name: file.name,
+            source: file.source.into(),
+            providers: workspace.compose_providers,
+            fake: workspace.docker.fake,
+            actions: workspace.compose_actions,
+            save: file.save,
+            extra_files: file
+                .extra_files
+                .into_iter()
+                .map(|f| (f.name, f.source.into(), f.save))
+                .collect(),
+        })
+    } else if workspace.examples {
+        Some(Workspace::Examples(
+            workspace.compose_providers,
+            workspace.compose_actions,
+        ))
+    } else if workspace.remote_compose
+        && let Some(provider) = workspace.remote_provider
+    {
+        Some(Workspace::Remote(provider))
+    } else {
+        None
+    };
+    open_with_connections(
+        workspace.store,
+        workspace.backend,
+        ws,
+        Some(workspace.docker),
+        workspace.remote_provider,
+        workspace.profile,
+        Some(workspace.connections),
+        workspace.stacks,
+    )
 }
 
 #[derive(Clone)]
@@ -162,13 +221,31 @@ fn open(
     workspace: Option<Workspace>,
     docker: Option<DockerActions>,
 ) -> iced::Result {
+    open_with_connections(store, backend, workspace, docker, None, None, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_with_connections(
+    store: Store,
+    backend: BackendId,
+    workspace: Option<Workspace>,
+    docker: Option<DockerActions>,
+    remote_provider: Option<remote::ProviderFor>,
+    active_profile: Option<ConnectionProfile>,
+    connection_host: Option<Arc<dyn connections::ConnectionHost>>,
+    stack_host: Option<Arc<dyn stacks::StackHost>>,
+) -> iced::Result {
     iced::application(
         move || {
-            Shell::boot(
+            Shell::boot_with_connections(
                 store.clone(),
                 backend.clone(),
                 workspace.clone(),
                 docker.clone(),
+                remote_provider,
+                active_profile.clone(),
+                connection_host.clone(),
+                stack_host.clone(),
             )
         },
         Shell::update,
@@ -176,6 +253,7 @@ fn open(
     )
     .subscription(|_| {
         Subscription::batch([
+            iced::window::open_events().map(|_| Message::WindowOpened),
             iced::window::resize_events().map(|(_, size)| Message::Resize(size)),
             iced::event::listen_with(|event, status, _| {
                 if let iced::Event::Keyboard(keyboard::Event::KeyPressed {
@@ -197,7 +275,7 @@ fn open(
                     ) || (modifiers.command()
                         && matches!(
                             key.to_latin(physical_key),
-                            Some('k' | 's' | '1' | '4' | '6' | '7')
+                            Some('k' | 's' | 'o' | 'n' | '1' | '4' | '6' | '7')
                         ));
                     if want {
                         return Some(Message::Key {
@@ -231,9 +309,38 @@ fn open(
             T.sizes.logs_height * 2.5,
         )),
         position: iced::window::Position::Centered,
+        icon: crate::logo::window_icon(),
         ..Default::default()
     })
     .run()
+}
+
+#[derive(Clone, Debug)]
+struct LocalStackInfo {
+    project_name: String,
+    workdir: PathBuf,
+    files: Vec<PathBuf>,
+}
+
+enum PendingStackOp {
+    CreateRemote {
+        id: CommandId,
+        project: String,
+        start_after_create: bool,
+    },
+    CreateRemoteSibling {
+        id: CommandId,
+        filename: String,
+    },
+    RemoveRemote {
+        id: CommandId,
+        project_id: ResourceId,
+    },
+    RemoveLocalAfterDown {
+        id: CommandId,
+        workdir: PathBuf,
+        files: Vec<PathBuf>,
+    },
 }
 
 struct Shell {
@@ -250,6 +357,13 @@ struct Shell {
     lifecycle: Option<lifecycle::Controls>,
     docker: Option<DockerActions>,
     files: Option<files::Browser>,
+    connections: Option<connections::Manager>,
+    stacks: Option<stacks::Manager>,
+    local_stack: Option<LocalStackInfo>,
+    pending_stack_op: Option<PendingStackOp>,
+    remote_compose_enabled: bool,
+    remote_provider: Option<remote::ProviderFor>,
+    active_profile: Option<ConnectionProfile>,
     endpoint: Option<String>,
     focus_target: Option<compose::Focus>,
     tree: tree::Tree,
@@ -289,6 +403,12 @@ enum Message {
     Lifecycle(lifecycle::Message),
     OpenContainerFiles(ResourceId),
     Files(files::Message),
+    Connections(connections::Message),
+    Stacks(stacks::Message),
+    PickedComposeFile(Option<PathBuf>),
+    PickedStackFolder(Option<PathBuf>),
+    PickedWizardFolder(Option<PathBuf>),
+    PickedWizardImportYaml(Option<String>),
     Terminal(terminal::Message),
     Tree(tree::Message),
     Menu(menu::Message),
@@ -310,6 +430,7 @@ enum Message {
     CopyField(String, String),
     ToggleLabels,
     All,
+    WindowOpened,
     Resize(Size),
     SwitchPane,
     Reload,
@@ -318,21 +439,44 @@ enum Message {
 }
 
 impl Shell {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn boot(
         store: Store,
         backend: BackendId,
         workspace: Option<Workspace>,
         docker: Option<DockerActions>,
     ) -> (Self, Task<Message>) {
+        Self::boot_with_connections(store, backend, workspace, docker, None, None, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn boot_with_connections(
+        store: Store,
+        backend: BackendId,
+        workspace: Option<Workspace>,
+        docker: Option<DockerActions>,
+        remote_provider: Option<remote::ProviderFor>,
+        active_profile: Option<ConnectionProfile>,
+        connection_host: Option<Arc<dyn connections::ConnectionHost>>,
+        stack_host: Option<Arc<dyn stacks::StackHost>>,
+    ) -> (Self, Task<Message>) {
         let rx = store.subscribe();
+        let prod = active_profile.as_ref().is_some_and(|p| p.production);
+        let remote_compose_enabled = matches!(workspace, Some(Workspace::Remote(_)))
+            || active_profile
+                .as_ref()
+                .is_some_and(|p| p.host.starts_with("ssh://"));
         // Wake on changes and coalesce bursts to one view update per frame.
-        let remote = match (&workspace, &docker) {
+        let mut remote = match (&workspace, &docker) {
             (Some(Workspace::Remote(provider)), Some(docker)) => {
                 Some(remote::Preview::new(docker.clone(), *provider))
             }
             _ => None,
         };
-        let editor_enabled = workspace.is_some();
+        if let Some(remote) = &mut remote {
+            remote.set_production(prod);
+        }
+        let editor_enabled = workspace.is_some() || remote_provider.is_some();
         let changes = iced::futures::stream::unfold(rx, move |mut rx| async move {
             let first = rx.recv().await;
             if matches!(first, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
@@ -414,6 +558,26 @@ impl Shell {
             }
             None | Some(Workspace::Remote(_)) => (None, Task::none(), false, None, Vec::new()),
         };
+        let fake = fake || docker.as_ref().is_some_and(|d| d.fake);
+        let mut lifecycle = docker.clone().map(lifecycle::Controls::new);
+        if let Some(lc) = &mut lifecycle {
+            lc.set_production(prod);
+        }
+        let mut controls = actions
+            .clone()
+            .map(|a| compose::Controls::new(a.project, a.commands, fake));
+        if let Some(ctrl) = &mut controls {
+            ctrl.set_production(prod);
+        }
+        let local_stack = actions.as_ref().and_then(|a| {
+            (!a.project.files.is_empty()).then(|| LocalStackInfo {
+                project_name: a.project.name.clone(),
+                workdir: a.project.workdir.clone(),
+                files: a.project.files.clone(),
+            })
+        });
+        let connections = connection_host.map(connections::Manager::new);
+        let stacks = stack_host.map(stacks::Manager::new);
         (
             Self {
                 store,
@@ -428,10 +592,17 @@ impl Shell {
                     .map(|a| a.endpoint.clone())
                     .or_else(|| actions.as_ref().map(|a| a.endpoint.clone())),
                 terminals: docker.clone().map(terminal::Tabs::new),
-                lifecycle: docker.clone().map(lifecycle::Controls::new),
+                lifecycle,
                 docker,
                 files: None,
-                controls: actions.map(|a| compose::Controls::new(a.project, a.commands, fake)),
+                connections,
+                stacks,
+                local_stack,
+                pending_stack_op: None,
+                remote_compose_enabled,
+                remote_provider,
+                active_profile,
+                controls,
                 compose_output: Default::default(),
                 focus_target: None,
                 tree: Default::default(),
@@ -462,11 +633,21 @@ impl Shell {
             ]),
         )
     }
+    fn is_read_only(&self) -> bool {
+        self.active_profile.as_ref().is_some_and(|p| p.read_only)
+    }
+
+    fn is_production(&self) -> bool {
+        self.active_profile.as_ref().is_some_and(|p| p.production)
+    }
+
     fn lifecycle_enabled(&self) -> bool {
-        matches!(
-            self.store.connection(&self.backend),
-            Some(ConnState::Connected { .. })
-        ) && !self.controls.as_ref().is_some_and(compose::Controls::busy)
+        !self.is_read_only()
+            && matches!(
+                self.store.connection(&self.backend),
+                Some(ConnState::Connected { .. })
+            )
+            && !self.controls.as_ref().is_some_and(compose::Controls::busy)
             && !self.remote.as_ref().is_some_and(remote::Preview::busy)
     }
     fn active_compose_controls(&self) -> Option<&compose::Controls> {
@@ -494,13 +675,15 @@ impl Shell {
         self.saves.get(active)?.as_ref()
     }
     fn actions_enabled(&self) -> bool {
-        matches!(
-            self.store.connection(&self.backend),
-            Some(ConnState::Connected { .. })
-        ) && !self
-            .lifecycle
-            .as_ref()
-            .is_some_and(lifecycle::Controls::busy)
+        !self.is_read_only()
+            && matches!(
+                self.store.connection(&self.backend),
+                Some(ConnState::Connected { .. })
+            )
+            && !self
+                .lifecycle
+                .as_ref()
+                .is_some_and(lifecycle::Controls::busy)
             && !self.active_compose_dirty()
             && (self.editor.is_some()
                 || self
@@ -573,13 +756,61 @@ impl Shell {
         let busy = self
             .active_compose_controls()
             .is_some_and(compose::Controls::busy);
+        let connections = self
+            .connections
+            .as_ref()
+            .map(|mgr| {
+                let active_id = mgr.active_id();
+                mgr.profiles()
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.id.clone(),
+                            p.name.clone(),
+                            p.host.clone(),
+                            p.id == active_id,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let stack_ctx = self.stack_context();
+        let recent_stacks = self
+            .stacks
+            .as_ref()
+            .map(|mgr| {
+                mgr.recent_stacks()
+                    .iter()
+                    .map(|s| (s.name.clone(), s.compose_file.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let can_add_stack_files =
+            !self.is_read_only() && stack_ctx.active.is_some() && !stack_ctx.compose_busy;
+        let can_close_local_stack = matches!(
+            stack_ctx.active.as_ref().map(|a| &a.kind),
+            Some(stacks::StackKindInfo::Local { .. })
+        ) && !stack_ctx.compose_busy;
+        let can_remove_stack = !self.is_read_only()
+            && !stack_ctx.compose_busy
+            && stack_ctx.active.as_ref().is_some_and(|a| {
+                matches!(a.kind, stacks::StackKindInfo::Local { .. }) || stack_ctx.connected
+            });
         search::Context {
             editor_tabs,
-            can_save: (self.active_local_save().is_some() && dirty && !busy)
-                || self
-                    .remote
-                    .as_ref()
-                    .is_some_and(|r| r.can_save(&self.store)),
+            connections,
+            recent_stacks,
+            has_connections: self.connections.is_some(),
+            has_stacks: self.stacks.is_some(),
+            can_add_stack_files,
+            can_close_local_stack,
+            can_remove_stack,
+            can_save: !self.is_read_only()
+                && ((self.active_local_save().is_some() && dirty && !busy)
+                    || self
+                        .remote
+                        .as_ref()
+                        .is_some_and(|r| r.can_save(&self.store))),
             can_compose: self.active_compose_controls().is_some()
                 && self.actions_enabled()
                 && !busy,
@@ -600,6 +831,106 @@ impl Shell {
                     .as_ref()
                     .is_some_and(remote::Preview::has_diff_context),
             has_compose_output: self.compose_output.has_run(),
+        }
+    }
+
+    fn stack_context(&self) -> stacks::StackContext {
+        let connected = matches!(
+            self.store.connection(&self.backend),
+            Some(ConnState::Connected { .. })
+        );
+        let read_only = self.is_read_only();
+        let production = self.is_production();
+        let actions_enabled = self.actions_enabled();
+        let dirty = self.active_compose_dirty();
+        let compose_busy = self
+            .active_compose_controls()
+            .is_some_and(compose::Controls::busy)
+            || self.pending_stack_op.is_some();
+
+        let is_env_name = |name: &str| {
+            let base = name.rsplit('/').next().unwrap_or(name);
+            base == ".env" || base.ends_with(".env")
+        };
+        let is_override_name = |name: &str| {
+            let base = name.rsplit('/').next().unwrap_or(name);
+            OVERRIDE_COMPOSE_FILENAMES.contains(&base)
+        };
+
+        let active = if let (Some(editor), Some(controls)) = (&self.editor, &self.controls) {
+            let tabs = editor.tab_names();
+            let (workdir, files) = match &self.local_stack {
+                Some(info) => (info.workdir.clone(), info.files.clone()),
+                None => (PathBuf::new(), Vec::new()),
+            };
+            (!workdir.as_os_str().is_empty()).then(|| stacks::ActiveStackInfo {
+                project_name: controls.project_name().to_owned(),
+                kind: stacks::StackKindInfo::Local { workdir, files },
+                has_env: tabs.iter().any(|t| is_env_name(t)),
+                has_override: tabs.iter().any(|t| is_override_name(t)),
+            })
+        } else if let Some(remote) = &self.remote
+            && let Some((id, name, tabs)) = remote.active_project()
+        {
+            Some(stacks::ActiveStackInfo {
+                project_name: name,
+                kind: stacks::StackKindInfo::Remote { id },
+                has_env: tabs.iter().any(|t| is_env_name(t)),
+                has_override: tabs.iter().any(|t| is_override_name(t)),
+            })
+        } else {
+            None
+        };
+
+        let has_dockhand = self
+            .store
+            .by_kind(&self.backend, ResourceKind::Container)
+            .into_iter()
+            .any(|id| {
+                self.store.get(&id).is_some_and(|s| {
+                    s.detail["running"] == true && s.detail["dockhand_data"] == true
+                })
+            });
+        let default_remote_root = self
+            .active_profile
+            .as_ref()
+            .and_then(|p| p.stacks_root.clone())
+            .unwrap_or_else(|| {
+                if has_dockhand {
+                    "/app/data/stacks".into()
+                } else {
+                    "/opt/stacks".into()
+                }
+            });
+        let remote_ssh_available = !read_only
+            && connected
+            && self
+                .active_profile
+                .as_ref()
+                .is_some_and(|p| p.host.starts_with("ssh://"));
+        let remote_host_label = self
+            .active_profile
+            .as_ref()
+            .filter(|p| p.host.starts_with("ssh://"))
+            .map(|p| p.name.clone());
+
+        stacks::StackContext {
+            active,
+            selected_service: self.selected_compose_service(),
+            can_reload_remote: self
+                .remote
+                .as_ref()
+                .is_some_and(|r| r.visible() && r.can_reload(&self.store)),
+            remote_host_label,
+            default_remote_root,
+            has_dockhand,
+            remote_ssh_available,
+            connected,
+            read_only,
+            production,
+            actions_enabled,
+            compose_busy,
+            dirty,
         }
     }
 
@@ -687,6 +1018,12 @@ impl Shell {
                 self.prefer_inspector = false;
                 self.update(Message::Editor(editor::Message::Select(index)))
             }
+            search::Target::SwitchConnection(id) => self.update(Message::Connections(
+                connections::Message::RequestSwitch(id),
+            )),
+            search::Target::OpenRecentStack(path) => {
+                self.update(Message::Stacks(stacks::Message::OpenRecent(path)))
+            }
             search::Target::Action(action) => match action {
                 search::QuickAction::AllLogs => self.update(Message::All),
                 search::QuickAction::ToggleServices => self.update(Message::Tool(Tool::Services)),
@@ -699,8 +1036,41 @@ impl Shell {
                 search::QuickAction::ComposeUp => {
                     self.update(Message::Compose(compose::Message::Up))
                 }
+                search::QuickAction::ComposePull => {
+                    self.update(Message::Compose(compose::Message::Pull))
+                }
+                search::QuickAction::ComposeStart => {
+                    self.update(Message::Compose(compose::Message::Start))
+                }
+                search::QuickAction::ComposeStop => {
+                    self.update(Message::Compose(compose::Message::Stop))
+                }
+                search::QuickAction::ComposeRestart => {
+                    self.update(Message::Compose(compose::Message::Restart))
+                }
                 search::QuickAction::ComposeDown => {
                     self.update(Message::Compose(compose::Message::Down))
+                }
+                search::QuickAction::OpenComposeFile => {
+                    self.update(Message::Stacks(stacks::Message::PickComposeFile))
+                }
+                search::QuickAction::OpenStackFolder => {
+                    self.update(Message::Stacks(stacks::Message::PickStackFolder))
+                }
+                search::QuickAction::NewStack => {
+                    self.update(Message::Stacks(stacks::Message::OpenNewWizard))
+                }
+                search::QuickAction::AddEnvFile => self.update(Message::Stacks(
+                    stacks::Message::OpenOrCreateSibling(stacks::SiblingKind::Env),
+                )),
+                search::QuickAction::AddOverrideFile => self.update(Message::Stacks(
+                    stacks::Message::OpenOrCreateSibling(stacks::SiblingKind::OverrideYaml),
+                )),
+                search::QuickAction::CloseLocalStack => {
+                    self.update(Message::Stacks(stacks::Message::CloseLocalStack))
+                }
+                search::QuickAction::RemoveStack => {
+                    self.update(Message::Stacks(stacks::Message::OpenRemoveModal))
                 }
                 search::QuickAction::SaveCompose => self.update(Message::Save),
                 search::QuickAction::ReloadYaml => self.update(Message::Reload),
@@ -724,6 +1094,12 @@ impl Shell {
                         self.prefer_inspector = false;
                     }
                     Task::none()
+                }
+                search::QuickAction::ManageConnections => {
+                    self.update(Message::Connections(connections::Message::OpenModal))
+                }
+                search::QuickAction::Reconnect => {
+                    self.update(Message::Connections(connections::Message::Reconnect))
                 }
             },
         }
@@ -1020,12 +1396,49 @@ impl Shell {
                         action: menu::ContextAction::ComposeUp,
                     });
                     raw.push(menu::Entry::Action {
+                        label: "Compose Pull".into(),
+                        hint: dirty.then(|| "save first".into()),
+                        danger: false,
+                        enabled: actions_enabled && !compose_busy,
+                        action: menu::ContextAction::ComposePull,
+                    });
+                    raw.push(menu::Entry::Action {
+                        label: "Compose Start".into(),
+                        hint: dirty.then(|| "save first".into()),
+                        danger: false,
+                        enabled: actions_enabled && !compose_busy,
+                        action: menu::ContextAction::ComposeStart,
+                    });
+                    raw.push(menu::Entry::Action {
+                        label: "Compose Stop".into(),
+                        hint: dirty.then(|| "save first".into()),
+                        danger: false,
+                        enabled: actions_enabled && !compose_busy,
+                        action: menu::ContextAction::ComposeStop,
+                    });
+                    raw.push(menu::Entry::Action {
+                        label: "Compose Restart".into(),
+                        hint: dirty.then(|| "save first".into()),
+                        danger: false,
+                        enabled: actions_enabled && !compose_busy,
+                        action: menu::ContextAction::ComposeRestart,
+                    });
+                    raw.push(menu::Entry::Action {
                         label: "Compose Down".into(),
                         hint: dirty.then(|| "save first".into()),
                         danger: true,
                         enabled: actions_enabled && !compose_busy,
                         action: menu::ContextAction::ComposeDown,
                     });
+                    if self.stacks.is_some() {
+                        raw.push(menu::Entry::Action {
+                            label: "Remove Stack…".into(),
+                            hint: None,
+                            danger: true,
+                            enabled: !self.is_read_only() && !compose_busy,
+                            action: menu::ContextAction::RemoveStack,
+                        });
+                    }
                 }
                 if let Some(collapsed) = self.tree.is_collapsed(&id) {
                     raw.push(menu::Entry::Action {
@@ -1117,8 +1530,23 @@ impl Shell {
                 self.update(Message::Compose(compose::Message::Recreate(svc)))
             }
             menu::ContextAction::ComposeUp => self.update(Message::Compose(compose::Message::Up)),
+            menu::ContextAction::ComposePull => {
+                self.update(Message::Compose(compose::Message::Pull))
+            }
+            menu::ContextAction::ComposeStart => {
+                self.update(Message::Compose(compose::Message::Start))
+            }
+            menu::ContextAction::ComposeStop => {
+                self.update(Message::Compose(compose::Message::Stop))
+            }
+            menu::ContextAction::ComposeRestart => {
+                self.update(Message::Compose(compose::Message::Restart))
+            }
             menu::ContextAction::ComposeDown => {
                 self.update(Message::Compose(compose::Message::Down))
+            }
+            menu::ContextAction::RemoveStack => {
+                self.update(Message::Stacks(stacks::Message::OpenRemoveModal))
             }
             menu::ContextAction::ReloadYaml => self.update(Message::Reload),
             menu::ContextAction::ToggleExpand(id) => {
@@ -1137,9 +1565,10 @@ impl Shell {
     }
 
     fn save_compose(&mut self) {
-        if self
-            .active_compose_controls()
-            .is_some_and(compose::Controls::busy)
+        if self.is_read_only()
+            || self
+                .active_compose_controls()
+                .is_some_and(compose::Controls::busy)
         {
             return;
         }
@@ -1172,8 +1601,335 @@ impl Shell {
         }
     }
 
+    fn apply_switched_backend(&mut self, switched: connections::SwitchedBackend) -> Task<Message> {
+        if let Some(browser) = self.files.take() {
+            browser.cancel(&self.store);
+        }
+        if let Some(pending) = self.pending_stack_op.take() {
+            let cmd_id = match pending {
+                PendingStackOp::CreateRemote { id, .. }
+                | PendingStackOp::CreateRemoteSibling { id, .. }
+                | PendingStackOp::RemoveRemote { id, .. }
+                | PendingStackOp::RemoveLocalAfterDown { id, .. } => id,
+            };
+            self.store.forget_command_output(cmd_id);
+        }
+        if let Some(mgr) = &mut self.stacks {
+            mgr.close_dropdown();
+            mgr.remote_create_done(Err("Switched connection".into()));
+            mgr.remote_remove_done(Err("Switched connection".into()));
+        }
+        self.menu.close();
+        self.search.close();
+        self.dismiss_editor_hover();
+        self.save_error = None;
+
+        let prod = switched.profile.production;
+        let fake = switched.docker.fake;
+        self.backend = switched.backend;
+        self.endpoint = Some(switched.docker.endpoint.clone());
+        self.fake = fake;
+        self.remote_compose_enabled = switched.remote_compose;
+        self.active_profile = Some(switched.profile);
+        self.terminals = Some(terminal::Tabs::new(switched.docker.clone()));
+        let mut lc = lifecycle::Controls::new(switched.docker.clone());
+        lc.set_production(prod);
+        self.lifecycle = Some(lc);
+        self.docker = Some(switched.docker.clone());
+        self.compose_output = Default::default();
+        self.show_compose_output = false;
+        self.selected = None;
+        self.labels_expanded = false;
+        self.focus_target = None;
+        self.counts = Default::default();
+        self.diagnostics = Default::default();
+        self.logs = Default::default();
+        self.tree = Default::default();
+
+        self.remote = if self.editor.is_none() && switched.remote_compose {
+            self.remote_provider.map(|provider| {
+                let mut r = remote::Preview::new(switched.docker.clone(), provider);
+                r.set_production(prod);
+                r
+            })
+        } else {
+            None
+        };
+
+        if self.editor.is_some() {
+            self.controls = switched.compose_actions.map(|a| {
+                let mut c = compose::Controls::new(a.project, a.commands, fake);
+                c.set_production(prod);
+                c
+            });
+            if let Some(editor) = &mut self.editor {
+                editor.refresh(&self.store, &self.backend);
+            }
+        } else {
+            self.controls = None;
+        }
+
+        Task::done(Message::Refresh {
+            resources: true,
+            logs: true,
+            stats: false,
+        })
+    }
+
+    fn apply_opened_local_stack(
+        &mut self,
+        opened: stacks::OpenedLocalStack,
+        start_after_create: bool,
+    ) -> Task<Message> {
+        let mut files = vec![(opened.compose.name, opened.compose.source)];
+        let mut saves = vec![opened.compose.save];
+        for extra in opened.compose.extra_files {
+            files.push((extra.name, extra.source));
+            saves.push(extra.save);
+        }
+        let mut editor = editor::Editor::compose_files(files, opened.providers);
+        editor.refresh(&self.store, &self.backend);
+        self.editor = Some(editor);
+        self.saves = saves;
+        self.save_error = None;
+        self.remote = None;
+        self.local_stack = Some(LocalStackInfo {
+            project_name: opened.project_name,
+            workdir: opened.workdir,
+            files: opened.tracked_files,
+        });
+        let prod = self.is_production();
+        let fake = self.fake;
+        self.controls = opened.actions.map(|a| {
+            let mut c = compose::Controls::new(a.project, a.commands, fake);
+            c.set_production(prod);
+            c
+        });
+        self.prefer_inspector = false;
+        let mut task = self.focus_editor_task();
+        if start_after_create
+            && self.actions_enabled()
+            && let Some(controls) = &mut self.controls
+            && let Some(run) = controls.dispatch_up_now(&self.store)
+        {
+            let out_task = self.start_compose_output(run);
+            task = Task::batch([task, out_task]);
+        }
+        task
+    }
+
+    fn close_local_stack(&mut self) {
+        self.editor = None;
+        self.saves.clear();
+        self.save_error = None;
+        self.controls = None;
+        self.local_stack = None;
+        if self.remote_compose_enabled
+            && let Some(docker) = &self.docker
+            && let Some(provider) = self.remote_provider
+        {
+            let mut r = remote::Preview::new(docker.clone(), provider);
+            r.set_production(self.is_production());
+            self.remote = Some(r);
+        }
+    }
+
+    fn start_compose_output(&mut self, run: crate::compose_output::RunInfo) -> Task<Message> {
+        let task = self.compose_output.start(&self.store, run);
+        self.show_logs = true;
+        self.show_problems = false;
+        self.show_compose_output = true;
+        if let Some(tabs) = &mut self.terminals {
+            tabs.show_logs();
+        }
+        task.map(Message::ComposeOutput)
+    }
+
+    fn open_or_create_sibling(&mut self, kind: stacks::SiblingKind) -> Task<Message> {
+        let filename = kind.filename();
+        let read_only = self.is_read_only();
+        let production = self.is_production();
+        let pending_busy = self.pending_stack_op.is_some();
+        let matches_kind = |name: &str| {
+            let base = name.rsplit('/').next().unwrap_or(name);
+            match kind {
+                stacks::SiblingKind::Env => base == ".env" || base.ends_with(".env"),
+                stacks::SiblingKind::OverrideYaml => OVERRIDE_COMPOSE_FILENAMES.contains(&base),
+            }
+        };
+
+        if let Some(editor) = &mut self.editor
+            && self.local_stack.is_some()
+        {
+            if editor.select_tab_matching(matches_kind).is_some() {
+                self.prefer_inspector = false;
+                return self.focus_editor_task();
+            }
+            if read_only {
+                return Task::none();
+            }
+            let Some(local) = self.local_stack.as_mut() else {
+                return Task::none();
+            };
+            let Some(mgr) = &self.stacks else {
+                return Task::none();
+            };
+            match mgr.create_sibling(
+                local.workdir.clone(),
+                filename.to_owned(),
+                kind.default_content(),
+            ) {
+                Ok(created) => {
+                    editor.add_tab(
+                        created.file.name,
+                        created.file.source,
+                        &self.store,
+                        &self.backend,
+                    );
+                    self.saves.push(created.file.save);
+                    if !local.files.contains(&created.path) {
+                        local.files.push(created.path);
+                    }
+                    if let Some(actions) = created.actions {
+                        let mut c =
+                            compose::Controls::new(actions.project, actions.commands, self.fake);
+                        c.set_production(production);
+                        self.controls = Some(c);
+                    }
+                    self.save_error = None;
+                    self.prefer_inspector = false;
+                    return self.focus_editor_task();
+                }
+                Err(err) => {
+                    self.save_error = Some(err);
+                }
+            }
+            return Task::none();
+        }
+
+        if let Some(remote) = &mut self.remote {
+            if remote.select_tab_matching(matches_kind) {
+                self.prefer_inspector = false;
+                return self.focus_editor_task();
+            }
+            if read_only || pending_busy {
+                return Task::none();
+            }
+            let Some((project_id, _, _)) = remote.active_project() else {
+                return Task::none();
+            };
+            let Some(docker) = &self.docker else {
+                return Task::none();
+            };
+            let cmd_id = crate::next_command_id();
+            let env = CommandEnvelope {
+                id: cmd_id,
+                cmd: Command::CreateRemoteStackFile(RemoteStackFile {
+                    project: project_id.clone(),
+                    filename: filename.to_owned(),
+                    content: kind.default_content(),
+                }),
+            };
+            if let Err(err) = docker.commands.try_send(env) {
+                self.save_error = Some(format!("Could not create remote {filename} · {err}"));
+            } else {
+                self.pending_stack_op = Some(PendingStackOp::CreateRemoteSibling {
+                    id: cmd_id,
+                    filename: filename.to_owned(),
+                });
+                self.save_error = None;
+            }
+        }
+        Task::none()
+    }
+
+    fn refresh_pending_stack_op(&mut self) {
+        let Some(pending) = &self.pending_stack_op else {
+            return;
+        };
+        let cmd_id = match pending {
+            PendingStackOp::CreateRemote { id, .. }
+            | PendingStackOp::CreateRemoteSibling { id, .. }
+            | PendingStackOp::RemoveRemote { id, .. }
+            | PendingStackOp::RemoveLocalAfterDown { id, .. } => *id,
+        };
+        let Some(result) = self.store.command_result(cmd_id) else {
+            return;
+        };
+        let pending = self.pending_stack_op.take().unwrap();
+        match pending {
+            PendingStackOp::CreateRemote {
+                id,
+                project,
+                start_after_create,
+            } => {
+                if !start_after_create {
+                    self.store.forget_command_output(id);
+                }
+                match result {
+                    Ok(()) => {
+                        if let Some(mgr) = &mut self.stacks {
+                            mgr.remote_create_done(Ok(()));
+                        }
+                        if start_after_create {
+                            self.focus_target = Some(compose::Focus::Project(project));
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(mgr) = &mut self.stacks {
+                            mgr.remote_create_done(Err(err.to_string()));
+                        }
+                    }
+                }
+            }
+            PendingStackOp::CreateRemoteSibling { filename, .. } => match result {
+                Ok(()) => {
+                    if let Some(remote) = &mut self.remote {
+                        remote.reload(&self.store);
+                    }
+                }
+                Err(err) => {
+                    self.save_error = Some(format!("Could not create {filename} · {err}"));
+                }
+            },
+            PendingStackOp::RemoveRemote { project_id, .. } => match result {
+                Ok(()) => {
+                    if let Some(remote) = &mut self.remote {
+                        remote.close_project(&self.store, &project_id);
+                    }
+                    if let Some(mgr) = &mut self.stacks {
+                        mgr.remote_remove_done(Ok(()));
+                    }
+                }
+                Err(err) => {
+                    if let Some(mgr) = &mut self.stacks {
+                        mgr.remote_remove_done(Err(err.to_string()));
+                    }
+                }
+            },
+            PendingStackOp::RemoveLocalAfterDown { workdir, files, .. } => match result {
+                Ok(()) => {
+                    if let Some(mgr) = &mut self.stacks {
+                        match mgr.remove_local_stack(workdir, files) {
+                            Ok(()) => self.close_local_stack(),
+                            Err(err) => mgr.remote_remove_done(Err(err)),
+                        }
+                    }
+                }
+                Err(err) => {
+                    if let Some(mgr) = &mut self.stacks {
+                        mgr.remote_remove_done(Err(format!(
+                            "Compose down failed before removal: {err}"
+                        )));
+                    }
+                }
+            },
+        }
+    }
+
     fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
+            Message::WindowOpened => crate::logo::apply_macos_app_icon(),
             Message::Resize(size) => {
                 self.window = size;
                 self.menu.close();
@@ -1272,6 +2028,9 @@ impl Shell {
                 }
                 self.dismiss_editor_hover();
                 self.menu.close();
+                if let Some(stacks) = &mut self.stacks {
+                    stacks.close_dropdown();
+                }
                 if self.search.open {
                     self.search.close();
                 }
@@ -1290,10 +2049,288 @@ impl Shell {
                     return browser.update(msg, &self.store).map(Message::Files);
                 }
             }
+            Message::Connections(msg) => {
+                if matches!(
+                    msg,
+                    connections::Message::ToggleDropdown | connections::Message::OpenModal
+                ) {
+                    self.menu.close();
+                    self.search.close();
+                    self.dismiss_editor_hover();
+                    if let Some(stacks) = &mut self.stacks {
+                        stacks.close_dropdown();
+                    }
+                }
+                let dirty = self.active_compose_dirty();
+                if let Some(mgr) = &mut self.connections {
+                    let (outcome, task) = mgr.update(msg, dirty);
+                    let conn_task = task.map(Message::Connections);
+                    return match outcome {
+                        connections::Outcome::None => conn_task,
+                        connections::Outcome::Switched(switched) => {
+                            Task::batch([self.apply_switched_backend(switched), conn_task])
+                        }
+                        connections::Outcome::ActiveMetadataUpdated(profile) => {
+                            let prod = profile.production;
+                            self.active_profile = Some(profile);
+                            if let Some(lc) = &mut self.lifecycle {
+                                lc.set_production(prod);
+                            }
+                            if let Some(ctrl) = &mut self.controls {
+                                ctrl.set_production(prod);
+                            }
+                            if let Some(remote) = &mut self.remote {
+                                remote.set_production(prod);
+                            }
+                            conn_task
+                        }
+                    };
+                }
+            }
+            Message::Stacks(msg) => {
+                if matches!(
+                    msg,
+                    stacks::Message::ToggleDropdown
+                        | stacks::Message::ToggleRunMenu
+                        | stacks::Message::OpenNewWizard
+                        | stacks::Message::OpenRemoveModal
+                ) {
+                    self.menu.close();
+                    self.search.close();
+                    self.dismiss_editor_hover();
+                    if let Some(conn) = &mut self.connections {
+                        let _ = conn.update(connections::Message::CloseDropdown, false);
+                    }
+                }
+                let ctx = self.stack_context();
+                let outcome = match &mut self.stacks {
+                    Some(mgr) => mgr.update(msg, &ctx),
+                    None => return Task::none(),
+                };
+                match outcome {
+                    stacks::Outcome::None => {}
+                    stacks::Outcome::PickComposeFile => {
+                        return Task::perform(
+                            async {
+                                rfd::AsyncFileDialog::new()
+                                    .set_title("Open Compose File")
+                                    .add_filter("Compose YAML", &["yml", "yaml"])
+                                    .pick_file()
+                                    .await
+                                    .map(|h| h.path().to_path_buf())
+                            },
+                            Message::PickedComposeFile,
+                        );
+                    }
+                    stacks::Outcome::PickStackFolder => {
+                        return Task::perform(
+                            async {
+                                rfd::AsyncFileDialog::new()
+                                    .set_title("Open Stack Folder")
+                                    .pick_folder()
+                                    .await
+                                    .map(|h| h.path().to_path_buf())
+                            },
+                            Message::PickedStackFolder,
+                        );
+                    }
+                    stacks::Outcome::PickWizardFolder => {
+                        return Task::perform(
+                            async {
+                                rfd::AsyncFileDialog::new()
+                                    .set_title("Select Target Directory")
+                                    .pick_folder()
+                                    .await
+                                    .map(|h| h.path().to_path_buf())
+                            },
+                            Message::PickedWizardFolder,
+                        );
+                    }
+                    stacks::Outcome::PickWizardImportYaml => {
+                        return Task::perform(
+                            async {
+                                let handle = rfd::AsyncFileDialog::new()
+                                    .set_title("Import Compose YAML")
+                                    .add_filter("Compose YAML", &["yml", "yaml"])
+                                    .pick_file()
+                                    .await?;
+                                tokio::fs::read_to_string(handle.path()).await.ok()
+                            },
+                            Message::PickedWizardImportYaml,
+                        );
+                    }
+                    stacks::Outcome::OpenedLocal {
+                        opened,
+                        start_after_create,
+                    } => {
+                        return self.apply_opened_local_stack(opened, start_after_create);
+                    }
+                    stacks::Outcome::ClosedLocal => {
+                        self.close_local_stack();
+                    }
+                    stacks::Outcome::ComposeAction(compose_msg) => {
+                        return self.update(Message::Compose(compose_msg));
+                    }
+                    stacks::Outcome::ReloadRemote => {
+                        return self.update(Message::Reload);
+                    }
+                    stacks::Outcome::OpenOrCreateSibling(kind) => {
+                        return self.open_or_create_sibling(kind);
+                    }
+                    stacks::Outcome::CreateRemote(spec) => {
+                        if let Some(docker) = &self.docker {
+                            let id = crate::next_command_id();
+                            let project = spec.project.clone();
+                            let start_after_create = spec.start_after_create;
+                            let command_line = format!(
+                                "create remote stack {project} at {}/{}",
+                                spec.workdir.trim_end_matches('/'),
+                                spec.compose_file
+                            );
+                            self.store.watch_command_output(id);
+                            let env = CommandEnvelope {
+                                id,
+                                cmd: Command::CreateRemoteStack(spec),
+                            };
+                            match docker.commands.try_send(env) {
+                                Ok(()) => {
+                                    self.pending_stack_op = Some(PendingStackOp::CreateRemote {
+                                        id,
+                                        project: project.clone(),
+                                        start_after_create,
+                                    });
+                                    if start_after_create {
+                                        return self.start_compose_output(
+                                            crate::compose_output::RunInfo {
+                                                id,
+                                                project,
+                                                action: "create & up".into(),
+                                                command_line,
+                                            },
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    self.store.forget_command_output(id);
+                                    if let Some(mgr) = &mut self.stacks {
+                                        mgr.remote_create_done(Err(format!(
+                                            "Could not send command · {err}"
+                                        )));
+                                    }
+                                }
+                            }
+                        } else if let Some(mgr) = &mut self.stacks {
+                            mgr.remote_create_done(Err("No active Docker backend".into()));
+                        }
+                    }
+                    stacks::Outcome::RemoveLocal {
+                        run_down,
+                        workdir,
+                        files,
+                    } => {
+                        if run_down
+                            && self.actions_enabled()
+                            && let Some(local) = &self.local_stack
+                            && let Some(controls) = &mut self.controls
+                        {
+                            let project = local.project_name.clone();
+                            controls.update(compose::Message::Down, true, &self.store);
+                            controls.update(
+                                compose::Message::TypeProject(project),
+                                true,
+                                &self.store,
+                            );
+                            if let Some(run) =
+                                controls.update(compose::Message::Confirm, true, &self.store)
+                            {
+                                self.pending_stack_op =
+                                    Some(PendingStackOp::RemoveLocalAfterDown {
+                                        id: run.id,
+                                        workdir: workdir.clone(),
+                                        files: files.clone(),
+                                    });
+                                return self.start_compose_output(run);
+                            }
+                        }
+                        if let Some(mgr) = &mut self.stacks {
+                            match mgr.remove_local_stack(workdir, files) {
+                                Ok(()) => self.close_local_stack(),
+                                Err(err) => mgr.remote_remove_done(Err(err)),
+                            }
+                        }
+                    }
+                    stacks::Outcome::RemoveRemote(project_id) => {
+                        if let Some(docker) = &self.docker {
+                            let id = crate::next_command_id();
+                            let project = project_id.key.clone();
+                            self.store.watch_command_output(id);
+                            let env = CommandEnvelope {
+                                id,
+                                cmd: Command::DeleteRemoteStack(project_id.clone()),
+                            };
+                            match docker.commands.try_send(env) {
+                                Ok(()) => {
+                                    self.pending_stack_op =
+                                        Some(PendingStackOp::RemoveRemote { id, project_id });
+                                    return self.start_compose_output(
+                                        crate::compose_output::RunInfo {
+                                            id,
+                                            project: project.clone(),
+                                            action: "remove".into(),
+                                            command_line: format!(
+                                                "docker compose --project-name {project} down && remove files"
+                                            ),
+                                        },
+                                    );
+                                }
+                                Err(err) => {
+                                    self.store.forget_command_output(id);
+                                    if let Some(mgr) = &mut self.stacks {
+                                        mgr.remote_remove_done(Err(format!(
+                                            "Could not send command · {err}"
+                                        )));
+                                    }
+                                }
+                            }
+                        } else if let Some(mgr) = &mut self.stacks {
+                            mgr.remote_remove_done(Err("No active Docker backend".into()));
+                        }
+                    }
+                }
+            }
+            Message::PickedComposeFile(Some(path)) | Message::PickedStackFolder(Some(path)) => {
+                if let Some(mgr) = &mut self.stacks {
+                    match mgr.open_path(path) {
+                        Ok(opened) => return self.apply_opened_local_stack(opened, false),
+                        Err(err) => mgr.set_dropdown_error(err),
+                    }
+                }
+            }
+            Message::PickedComposeFile(None) | Message::PickedStackFolder(None) => {}
+            Message::PickedWizardFolder(Some(path)) => {
+                if let Some(mgr) = &mut self.stacks {
+                    mgr.set_wizard_directory(path);
+                }
+            }
+            Message::PickedWizardFolder(None) => {}
+            Message::PickedWizardImportYaml(Some(yaml)) => {
+                if let Some(mgr) = &mut self.stacks {
+                    mgr.set_wizard_compose_yaml(yaml);
+                }
+            }
+            Message::PickedWizardImportYaml(None) => {}
             Message::Save => self.save_compose(),
             Message::Compose(compose::Message::Save) => self.save_compose(),
             Message::Compose(compose::Message::ShowOutput) => {
                 return self.update(Message::ShowComposeOutputTab);
+            }
+            Message::Compose(compose::Message::SetMenuAnchor(rect)) => {
+                if let Some(mgr) = &mut self.stacks {
+                    mgr.set_run_anchor(rect);
+                }
+            }
+            Message::Compose(compose::Message::ToggleMenu) => {
+                return self.update(Message::Stacks(stacks::Message::ToggleRunMenu));
             }
             Message::Compose(msg) => {
                 self.focus_target = None;
@@ -1368,6 +2405,7 @@ impl Shell {
                 {
                     self.focus_target = Some(focus);
                 }
+                self.refresh_pending_stack_op();
                 let (finished, output_task) = self.compose_output.refresh(&self.store);
                 if finished == Some(compose_output::RunState::Failed) {
                     self.compose_output.reopen_tab();
@@ -1565,6 +2603,12 @@ impl Shell {
                     return select_task;
                 }
                 Some(tree::Action::ContextMenu(id, pos)) => self.open_context_menu(id, pos),
+                Some(tree::Action::NewStack) => {
+                    return self.update(Message::Stacks(stacks::Message::OpenNewWizard));
+                }
+                Some(tree::Action::OpenStack) => {
+                    return self.update(Message::Stacks(stacks::Message::PickComposeFile));
+                }
                 None => {}
             },
             Message::Menu(msg) => match msg {
@@ -1643,6 +2687,31 @@ impl Shell {
                 modifiers,
                 captured,
             } => {
+                if self
+                    .stacks
+                    .as_ref()
+                    .is_some_and(stacks::Manager::is_modal_open)
+                {
+                    if key == Key::Named(Named::Escape)
+                        && !captured
+                        && let Some(mgr) = &mut self.stacks
+                    {
+                        mgr.handle_modal_escape();
+                    }
+                    return Task::none();
+                }
+                if self
+                    .connections
+                    .as_ref()
+                    .is_some_and(connections::Manager::is_modal_open)
+                {
+                    if key == Key::Named(Named::Escape)
+                        && let Some(mgr) = &mut self.connections
+                    {
+                        mgr.handle_modal_escape();
+                    }
+                    return Task::none();
+                }
                 if self.files.is_some() {
                     if key == Key::Named(Named::Escape) {
                         return self.close_files();
@@ -1658,6 +2727,52 @@ impl Shell {
                         && let Some(browser) = &mut self.files
                     {
                         return browser.update(message, &self.store).map(Message::Files);
+                    }
+                    return Task::none();
+                }
+                if self
+                    .stacks
+                    .as_ref()
+                    .is_some_and(stacks::Manager::is_dropdown_open)
+                {
+                    if let Some(mgr) = &mut self.stacks {
+                        match key {
+                            Key::Named(Named::Escape) => mgr.close_dropdown(),
+                            _ if modifiers.command() && key.to_latin(physical_key) == Some('k') => {
+                                mgr.close_dropdown();
+                                return self.open_search();
+                            }
+                            _ => {}
+                        }
+                    }
+                    return Task::none();
+                }
+                if self
+                    .connections
+                    .as_ref()
+                    .is_some_and(connections::Manager::is_dropdown_open)
+                {
+                    let dirty = self.active_compose_dirty();
+                    if let Some(mgr) = &mut self.connections {
+                        match key {
+                            Key::Named(Named::Escape) => {
+                                let _ = mgr.update(connections::Message::CloseDropdown, dirty);
+                            }
+                            Key::Named(Named::ArrowUp) => mgr.move_dropdown(-1),
+                            Key::Named(Named::ArrowDown) => mgr.move_dropdown(1),
+                            Key::Named(Named::Enter) => {
+                                if let connections::Outcome::Switched(switched) =
+                                    mgr.accept_dropdown(dirty)
+                                {
+                                    return self.apply_switched_backend(switched);
+                                }
+                            }
+                            _ if modifiers.command() && key.to_latin(physical_key) == Some('k') => {
+                                let _ = mgr.update(connections::Message::CloseDropdown, dirty);
+                                return self.open_search();
+                            }
+                            _ => {}
+                        }
                     }
                     return Task::none();
                 }
@@ -1708,6 +2823,12 @@ impl Shell {
                 if modifiers.command() && !captured {
                     match key.to_latin(physical_key) {
                         Some('s') => self.save_compose(),
+                        Some('o') if self.stacks.is_some() => {
+                            return self.update(Message::Stacks(stacks::Message::PickComposeFile));
+                        }
+                        Some('n') if self.stacks.is_some() => {
+                            return self.update(Message::Stacks(stacks::Message::OpenNewWizard));
+                        }
                         Some('1') => return self.update(Message::Tool(Tool::Services)),
                         Some('4') => return self.update(Message::Tool(Tool::Logs)),
                         Some('6') => return self.update(Message::Tool(Tool::Problems)),
@@ -1902,32 +3023,28 @@ impl Shell {
             }
             _ => ("Docker · Connecting…".into(), T.status.warn),
         };
-        let logo = container(
-            text("DY")
-                .font(font_code_medium())
-                .size(11.0)
-                .color(color(T.text.on_accent)),
-        )
-        .center(26.0)
-        .style(|_| container::Style {
-            background: Some(color(T.bg.brand).into()),
-            border: iced::border::rounded(U * 1.5),
-            ..Default::default()
-        });
-        let endpoint_chip = container(
-            text(format!(
-                "Docker · {}",
-                self.endpoint.as_deref().unwrap_or(target)
-            ))
-            .size(T.fonts.log_size)
-            .color(color(T.text.primary)),
-        )
-        .padding([U * 1.25, U * 2.5])
-        .style(|_| container::Style {
-            background: Some(color(T.bg.hover).into()),
-            border: iced::border::rounded(U * 1.5),
-            ..Default::default()
-        });
+        let logo = crate::logo::view(24.0);
+        let endpoint_chip: Element<'_, Message> = if let Some(connections) = &self.connections {
+            connections
+                .toolbar_chip(state.as_ref(), self.endpoint.as_deref().unwrap_or(target))
+                .map(Message::Connections)
+        } else {
+            container(
+                text(format!(
+                    "Docker · {}",
+                    self.endpoint.as_deref().unwrap_or(target)
+                ))
+                .size(T.fonts.log_size)
+                .color(color(T.text.primary)),
+            )
+            .padding([U * 1.25, U * 2.5])
+            .style(|_| container::Style {
+                background: Some(color(T.bg.hover).into()),
+                border: iced::border::rounded(U * 1.5),
+                ..Default::default()
+            })
+            .into()
+        };
         let demo_badge = self.fake.then(|| {
             tooltip(
                 container(
@@ -1949,12 +3066,13 @@ impl Shell {
         let active_controls = self.active_compose_controls();
         let compose_dirty = self.active_compose_dirty();
         let save_dirty = self.active_save_dirty();
-        let local_can_save = self.active_local_save().is_some();
-        let can_save = local_can_save
-            || self
-                .remote
-                .as_ref()
-                .is_some_and(|r| r.visible() && r.active_controls().is_some());
+        let local_can_save = !self.is_read_only() && self.active_local_save().is_some();
+        let can_save = !self.is_read_only()
+            && (local_can_save
+                || self
+                    .remote
+                    .as_ref()
+                    .is_some_and(|r| r.visible() && r.active_controls().is_some()));
         let service = self.selected_compose_service();
         let actions_enabled = self.actions_enabled();
         let compose_controls: Option<Element<'_, Message>> = active_controls.map(|c| {
@@ -1987,6 +3105,8 @@ impl Shell {
             } else {
                 "Undo Compose edits to run"
             }
+        } else if self.is_read_only() {
+            "Read-only connection"
         } else if local_can_save
             || self.fake
             || self.lifecycle.is_some()
@@ -1998,6 +3118,10 @@ impl Shell {
         } else {
             "Read only"
         };
+        let stacks_button: Option<Element<'_, Message>> = self
+            .stacks
+            .as_ref()
+            .map(|mgr| mgr.toolbar_button().map(Message::Stacks));
         let toolbar = row![
             logo,
             text("Dockyard")
@@ -2005,6 +3129,7 @@ impl Shell {
                 .font(font_ui_semibold()),
             text("/").color(color(T.text.muted)).size(T.fonts.ui_size),
             endpoint_chip,
+            stacks_button,
             demo_badge,
             Space::new().width(Fill),
             (!toolbar_note.is_empty()).then(|| {
@@ -2028,15 +3153,6 @@ impl Shell {
                     .on_press_maybe(save_dirty.then_some(Message::Save))
                     .style(style)
             }),
-            self.remote
-                .as_ref()
-                .filter(|remote| remote.visible())
-                .map(|remote| {
-                    button(text("Reload YAML").size(T.fonts.log_size))
-                        .padding([U * 1.25, U * 2.5])
-                        .on_press_maybe(remote.can_reload(&self.store).then_some(Message::Reload))
-                        .style(secondary_button_style)
-                }),
             compact.then(|| {
                 button(
                     text(if show_inspector {
@@ -2150,31 +3266,47 @@ impl Shell {
         if self.show_tree {
             upper = upper.push(
                 self.tree
-                    .view(
+                    .view_with_stack_actions(
                         self.selected.as_ref(),
                         !(self.search.open
                             || self.menu.is_open()
                             || self.editor_tags_open()
-                            || self.files.is_some()),
+                            || self.files.is_some()
+                            || self
+                                .connections
+                                .as_ref()
+                                .is_some_and(connections::Manager::is_overlay_open)
+                            || self
+                                .stacks
+                                .as_ref()
+                                .is_some_and(stacks::Manager::is_overlay_open)),
+                        self.stacks.is_some(),
                     )
                     .map(Message::Tree),
             );
         }
-        if show_editor && let Some(editor) = &self.editor {
-            upper = upper.push(editor.view().map(Message::Editor));
-        }
-        if show_editor
-            && let Some(preview) = self
+        let disconnected = matches!(&state, Some(ConnState::Disconnected { .. }));
+        if show_editor && !disconnected {
+            if let Some(editor) = &self.editor {
+                upper = upper.push(editor.view().map(Message::Editor));
+            } else if let Some(preview) = self
                 .remote
                 .as_ref()
                 .and_then(|remote| remote.view(&self.store))
-        {
-            upper = upper.push(preview.map(Message::Remote));
+            {
+                upper = upper.push(preview.map(Message::Remote));
+            } else {
+                upper = upper.push(self.empty_editor_view());
+            }
         }
         upper = match &state {
             Some(ConnState::Disconnected { reason }) => {
                 let guidance = if self.backend.0 == "docker:unavailable" {
-                    "Check the Docker context or DOCKER_HOST, then relaunch Dockyard."
+                    if self.connections.is_some() {
+                        "Choose Switch Connection… or check your Docker context / daemon."
+                    } else {
+                        "Check the Docker context or DOCKER_HOST, then relaunch Dockyard."
+                    }
                 } else {
                     "Retrying automatically. Dockyard will reconnect when this endpoint is available."
                 };
@@ -2207,6 +3339,23 @@ impl Shell {
                     border: iced::border::rounded(U),
                     ..Default::default()
                 });
+                let actions_row = self.connections.as_ref().map(|_| {
+                    row![
+                        button(
+                            text("Reconnect")
+                                .size(T.fonts.log_size)
+                                .font(font_ui_medium()),
+                        )
+                        .padding([U * 1.5, U * 3.0])
+                        .style(primary_button_style)
+                        .on_press(Message::Connections(connections::Message::Reconnect)),
+                        button(text("Switch Connection…").size(T.fonts.log_size))
+                            .padding([U * 1.5, U * 3.0])
+                            .style(secondary_button_style)
+                            .on_press(Message::Connections(connections::Message::OpenModal)),
+                    ]
+                    .spacing(U * 2.0)
+                });
                 upper.push(
                     container(
                         container(
@@ -2230,6 +3379,7 @@ impl Shell {
                                 text(guidance)
                                     .size(T.fonts.log_size)
                                     .color(color(T.text.muted)),
+                                actions_row,
                             ]
                             .spacing(U * 3.)
                             .max_width(440.0),
@@ -2251,9 +3401,7 @@ impl Shell {
             }
             _ if !show_inspector => upper,
             _ => {
-                let no_editor = !show_editor
-                    || (self.editor.is_none()
-                        && !self.remote.as_ref().is_some_and(remote::Preview::visible));
+                let fill_inspector = !show_editor;
                 let copied_label = self
                     .copied
                     .as_ref()
@@ -2279,8 +3427,8 @@ impl Shell {
                     &self.store,
                     &self.diagnostics,
                     self.selected.as_ref(),
-                    no_editor && self.window.width > T.sizes.tree_width * 3.,
-                    no_editor,
+                    fill_inspector && self.window.width > T.sizes.tree_width * 3.,
+                    fill_inspector,
                     self.labels_expanded,
                     copied_label,
                     (&drift_notices, show_diff),
@@ -2403,8 +3551,24 @@ impl Shell {
         .spacing(U * 3.)
         .padding([0., U * 3.])
         .height(T.sizes.status_bar);
+        let is_production = self.is_production();
+        let toolbar_container: Element<'_, Message> = if is_production {
+            column![
+                container(toolbar).style(|_| container::Style {
+                    background: Some(color(T.bg.error).into()),
+                    ..Default::default()
+                }),
+                container(Space::new())
+                    .width(Fill)
+                    .height(1.0)
+                    .style(|_| container::Style::default().background(color(T.border.error_hint))),
+            ]
+            .into()
+        } else {
+            container(toolbar).style(panel).into()
+        };
         let root: Element<'_, Message> = column![
-            container(toolbar).style(panel),
+            toolbar_container,
             compose_banner,
             row![
                 container(strip).style(panel),
@@ -2417,8 +3581,45 @@ impl Shell {
         ]
         .spacing(U / 4.)
         .into();
-        if let Some(files) = &self.files {
+        if let Some(stacks) = &self.stacks
+            && stacks.is_modal_open()
+        {
+            let ctx = self.stack_context();
+            if let Some(modal) = stacks.modal_view(self.window, &ctx) {
+                return stack![root, modal.map(Message::Stacks)].into();
+            }
+        }
+        if let Some(connections) = &self.connections
+            && connections.is_modal_open()
+        {
+            stack![
+                root,
+                connections
+                    .modal_view(self.window)
+                    .map(Message::Connections)
+            ]
+            .into()
+        } else if let Some(files) = &self.files {
             stack![root, files.view(self.window).map(Message::Files)].into()
+        } else if let Some(stacks) = &self.stacks
+            && stacks.is_dropdown_open()
+        {
+            let ctx = self.stack_context();
+            stack![
+                root,
+                stacks.dropdown_view(self.window, &ctx).map(Message::Stacks)
+            ]
+            .into()
+        } else if let Some(connections) = &self.connections
+            && connections.is_dropdown_open()
+        {
+            stack![
+                root,
+                connections
+                    .dropdown_view(self.window)
+                    .map(Message::Connections)
+            ]
+            .into()
         } else if self.search.open {
             stack![root, self.search.view().map(Message::Search)].into()
         } else if let Some(menu) = self.menu.view(self.window) {
@@ -2427,6 +3628,88 @@ impl Shell {
             root
         }
     }
+
+    fn empty_editor_view(&self) -> Element<'_, Message> {
+        let mod_key = if cfg!(target_os = "macos") {
+            "⌘"
+        } else {
+            "Ctrl+"
+        };
+        let hint_row =
+            |label: &'static str, shortcut: String, msg: Message| -> Element<'_, Message> {
+                let keycap = container(
+                    text(shortcut)
+                        .size(11.0)
+                        .font(crate::font_code())
+                        .color(color(T.text.muted)),
+                )
+                .padding([U * 0.5, U * 1.5])
+                .style(|_| container::Style {
+                    background: Some(color(T.bg.panel).into()),
+                    border: iced::Border {
+                        color: color(T.border.divider),
+                        width: 1.0,
+                        radius: U.into(),
+                    },
+                    ..Default::default()
+                });
+                button(
+                    row![
+                        text(label)
+                            .size(T.fonts.log_size)
+                            .color(color(T.text.secondary)),
+                        Space::new().width(Fill),
+                        keycap,
+                    ]
+                    .align_y(Center),
+                )
+                .width(Fill)
+                .padding([U * 1.25, U * 2.0])
+                .style(ghost_button_style(false))
+                .on_press(msg)
+                .into()
+            };
+
+        let mut actions = column![hint_row(
+            "Search Everywhere",
+            format!("{mod_key}K"),
+            Message::OpenSearch,
+        )]
+        .spacing(U * 0.75)
+        .width(260.0);
+        if self.stacks.is_some() {
+            actions = actions
+                .push(hint_row(
+                    "New Compose Stack",
+                    format!("{mod_key}N"),
+                    Message::Stacks(stacks::Message::OpenNewWizard),
+                ))
+                .push(hint_row(
+                    "Open Compose File",
+                    format!("{mod_key}O"),
+                    Message::Stacks(stacks::Message::PickComposeFile),
+                ));
+        }
+
+        container(
+            column![
+                crate::logo::welcome_lockup("Select a Compose stack to edit its YAML"),
+                actions,
+            ]
+            .spacing(U * 6.0)
+            .align_x(Center),
+        )
+        .center(Fill)
+        .width(Fill)
+        .height(Fill)
+        .clip(true)
+        .style(|_| container::Style {
+            background: Some(color(T.bg.editor).into()),
+            ..Default::default()
+        })
+        .into()
+    }
+
     fn bottom_panel<'a>(
         &'a self,
         problem_rows: &[problems::Row],
@@ -4364,5 +5647,313 @@ mod files_tests {
         let _ = rx.try_recv().unwrap();
         let _ = shell.update(Message::Files(files::Message::Close));
         assert!(shell.files.is_none());
+    }
+
+    #[test]
+    fn read_only_connection_disables_writes_while_keeping_files_available() {
+        let store = Store::new(Default::default());
+        let backend = BackendId("docker:local".into());
+        let id = ResourceId::new(&backend, ResourceKind::Container, "c1");
+        store.apply(BackendEvent::Connection(backend.clone(), connected()));
+        store.apply(BackendEvent::Upsert(ResourceSnapshot {
+            id: id.clone(),
+            parent: None,
+            name: "web".into(),
+            health: Health::Running,
+            labels: Default::default(),
+            detail: serde_json::json!({"running": true}),
+        }));
+        let (commands, mut rx) = mpsc::channel(4);
+        let save_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let save_hits_clone = Arc::clone(&save_hits);
+        let save: SaveFn = Arc::new(move |_| {
+            save_hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        let profile = ConnectionProfile {
+            id: "saved:ro".into(),
+            name: "Prod RO".into(),
+            host: "unix:///var/run/docker.sock".into(),
+            source: dockyard_core::ConnectionSource::Saved,
+            production: true,
+            read_only: true,
+            stacks_root: None,
+        };
+        let (mut shell, _) = Shell::boot_with_connections(
+            store,
+            backend.clone(),
+            Some(Workspace::Compose {
+                name: "compose.yaml".into(),
+                source: "services:\n  web:\n    image: nginx:1.27\n".into(),
+                providers: vec![],
+                fake: false,
+                actions: Some(ComposeActions {
+                    project: dockyard_core::ProjectRef {
+                        name: "demo".into(),
+                        files: vec![],
+                        workdir: Default::default(),
+                    },
+                    commands: commands.clone(),
+                    endpoint: "Prod RO".into(),
+                }),
+                save: Some(save),
+                extra_files: vec![],
+            }),
+            Some(DockerActions {
+                commands,
+                endpoint: "Prod RO".into(),
+                fake: false,
+            }),
+            None,
+            Some(profile),
+            None,
+            None,
+        );
+        assert!(shell.is_read_only());
+        assert!(shell.is_production());
+        assert!(!shell.lifecycle_enabled());
+        assert!(!shell.actions_enabled());
+
+        let _ = shell.update(Message::Editor(editor::Message::Action(
+            iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Insert('#')),
+        )));
+        let _ = shell.update(Message::Save);
+        assert_eq!(save_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let _ = shell.update(Message::OpenContainerFiles(id));
+        assert!(shell.files.is_some());
+        let cmd = rx.try_recv().unwrap();
+        assert!(matches!(cmd.cmd, Command::ListContainerDir(..)));
+    }
+
+    #[test]
+    fn apply_switched_backend_resets_modal_selection_and_rebinds_remote_preview() {
+        let store = Store::new(Default::default());
+        let backend_a = BackendId("docker:local".into());
+        let id = ResourceId::new(&backend_a, ResourceKind::Container, "c1");
+        store.apply(BackendEvent::Connection(backend_a.clone(), connected()));
+        store.apply(BackendEvent::Upsert(ResourceSnapshot {
+            id: id.clone(),
+            parent: None,
+            name: "web".into(),
+            health: Health::Running,
+            labels: Default::default(),
+            detail: serde_json::Value::Null,
+        }));
+        let (tx_a, mut rx_a) = mpsc::channel(4);
+        fn dummy_provider(_: String) -> Arc<dyn Provider> {
+            Arc::new(dockyard_compose::Services::new(None, None))
+        }
+        let (mut shell, _) = Shell::boot_with_connections(
+            store.clone(),
+            backend_a.clone(),
+            None,
+            Some(DockerActions {
+                commands: tx_a,
+                endpoint: "Local Docker".into(),
+                fake: false,
+            }),
+            Some(dummy_provider),
+            None,
+            None,
+            None,
+        );
+        let _ = shell.select(id.clone(), false);
+        let _ = shell.update(Message::OpenContainerFiles(id));
+        let old_cmd = rx_a.try_recv().unwrap();
+        assert!(shell.files.is_some());
+        assert!(shell.selected.is_some());
+        assert!(shell.remote.is_none());
+
+        let (tx_b, _rx_b) = mpsc::channel(4);
+        let backend_b = BackendId("docker:ssh://rocky".into());
+        let _ = shell.apply_switched_backend(connections::SwitchedBackend {
+            profile: ConnectionProfile {
+                id: "saved:rocky".into(),
+                name: "Rocky".into(),
+                host: "ssh://rocky".into(),
+                source: dockyard_core::ConnectionSource::Saved,
+                production: true,
+                read_only: false,
+                stacks_root: None,
+            },
+            backend: backend_b.clone(),
+            docker: DockerActions {
+                commands: tx_b,
+                endpoint: "ssh://rocky".into(),
+                fake: false,
+            },
+            compose_actions: None,
+            remote_compose: true,
+        });
+
+        assert!(shell.files.is_none());
+        assert!(shell.selected.is_none());
+        assert_eq!(shell.backend, backend_b);
+        assert!(shell.is_production());
+        assert!(shell.remote.is_some());
+        // Old in-flight container file inbox should have been forgotten.
+        store.apply(BackendEvent::ContainerFiles(old_cmd.id, empty_listing()));
+        assert_eq!(store.take_container_files(old_cmd.id), None);
+    }
+
+    #[derive(Default)]
+    struct TestStackHost {
+        recent: std::sync::Mutex<Vec<dockyard_core::RecentStack>>,
+        created_siblings: std::sync::Mutex<Vec<(PathBuf, String)>>,
+        closed: std::sync::Mutex<usize>,
+        removed: std::sync::Mutex<Vec<(PathBuf, Vec<PathBuf>)>>,
+    }
+
+    impl stacks::StackHost for TestStackHost {
+        fn recent_stacks(&self) -> Vec<dockyard_core::RecentStack> {
+            self.recent.lock().unwrap().clone()
+        }
+
+        fn open_local_stack(&self, path: PathBuf) -> Result<stacks::OpenedLocalStack, String> {
+            Ok(stacks::OpenedLocalStack {
+                project_name: "demo-local".into(),
+                compose_path: path.join("compose.yaml"),
+                workdir: path.clone(),
+                compose: LocalCompose {
+                    name: "compose.yaml".into(),
+                    source: "services:\n  web:\n    image: nginx:1.27\n".into(),
+                    save: None,
+                    extra_files: Vec::new(),
+                },
+                providers: Vec::new(),
+                actions: None,
+                tracked_files: vec![path.join("compose.yaml")],
+            })
+        }
+
+        fn create_local_stack(
+            &self,
+            req: stacks::CreateLocalStackRequest,
+        ) -> Result<stacks::OpenedLocalStack, String> {
+            Ok(stacks::OpenedLocalStack {
+                project_name: req.project_name,
+                compose_path: req.directory.join(&req.compose_filename),
+                workdir: req.directory.clone(),
+                compose: LocalCompose {
+                    name: req.compose_filename.clone(),
+                    source: req.compose_content,
+                    save: None,
+                    extra_files: Vec::new(),
+                },
+                providers: Vec::new(),
+                actions: None,
+                tracked_files: vec![req.directory.join(req.compose_filename)],
+            })
+        }
+
+        fn create_local_sibling(
+            &self,
+            workdir: PathBuf,
+            filename: String,
+            content: String,
+        ) -> Result<stacks::SiblingFileCreated, String> {
+            self.created_siblings
+                .lock()
+                .unwrap()
+                .push((workdir.clone(), filename.clone()));
+            Ok(stacks::SiblingFileCreated {
+                file: LocalFile {
+                    name: filename.clone(),
+                    source: content,
+                    save: None,
+                },
+                path: workdir.join(filename),
+                actions: None,
+            })
+        }
+
+        fn close_local_stack(&self) {
+            *self.closed.lock().unwrap() += 1;
+        }
+
+        fn remove_local_stack(&self, workdir: PathBuf, files: Vec<PathBuf>) -> Result<(), String> {
+            self.removed.lock().unwrap().push((workdir, files));
+            Ok(())
+        }
+
+        fn forget_recent_stack(&self, compose_file: PathBuf) {
+            self.recent
+                .lock()
+                .unwrap()
+                .retain(|r| r.compose_file != compose_file);
+        }
+    }
+
+    #[test]
+    fn runtime_stack_open_sibling_creation_close_and_remote_stack_commands_work() {
+        let store = Store::new(Default::default());
+        let backend = BackendId("docker:ssh://rocky".into());
+        store.apply(BackendEvent::Connection(backend.clone(), connected()));
+        let (commands, mut rx) = mpsc::channel(8);
+        fn dummy_provider(_: String) -> Arc<dyn Provider> {
+            Arc::new(dockyard_compose::Services::new(None, None))
+        }
+        let host = Arc::new(TestStackHost::default());
+        let profile = ConnectionProfile {
+            id: "saved:rocky".into(),
+            name: "Rocky".into(),
+            host: "ssh://rocky".into(),
+            source: dockyard_core::ConnectionSource::Saved,
+            production: false,
+            read_only: false,
+            stacks_root: Some("/app/data/stacks".into()),
+        };
+        let (mut shell, _) = Shell::boot_with_connections(
+            store.clone(),
+            backend,
+            Some(Workspace::Remote(dummy_provider)),
+            Some(DockerActions {
+                commands,
+                endpoint: "ssh://rocky".into(),
+                fake: false,
+            }),
+            Some(dummy_provider),
+            Some(profile),
+            None,
+            Some(host.clone()),
+        );
+        assert!(shell.remote.is_some());
+        assert!(shell.editor.is_none());
+
+        // Opening a local stack switches editor into place and drops remote preview.
+        let _ = shell.update(Message::PickedComposeFile(Some(PathBuf::from(
+            "/tmp/demo-local",
+        ))));
+        assert!(shell.editor.is_some());
+        assert!(shell.remote.is_none());
+        assert!(shell.local_stack.is_some());
+
+        // Creating sibling .env adds tab to local editor.
+        let _ = shell.update(Message::Stacks(stacks::Message::OpenOrCreateSibling(
+            stacks::SiblingKind::Env,
+        )));
+        assert_eq!(host.created_siblings.lock().unwrap().len(), 1);
+        assert_eq!(shell.editor.as_ref().unwrap().tab_names().len(), 2);
+
+        // Closing local stack restores remote preview on SSH connection.
+        let _ = shell.update(Message::Stacks(stacks::Message::CloseLocalStack));
+        assert_eq!(*host.closed.lock().unwrap(), 1);
+        assert!(shell.editor.is_none());
+        assert!(shell.remote.is_some());
+        assert!(shell.local_stack.is_none());
+
+        // Remote New Stack wizard dispatches CreateRemoteStack and closes modal on CommandDone.
+        let _ = shell.update(Message::Stacks(stacks::Message::OpenNewWizard));
+        let _ = shell.update(Message::Stacks(stacks::Message::WizardSetTarget(true)));
+        let _ = shell.update(Message::Stacks(stacks::Message::WizardEditProject(
+            "cache".into(),
+        )));
+        let _ = shell.update(Message::Stacks(stacks::Message::WizardSubmit));
+        let env = rx.try_recv().unwrap();
+        assert!(matches!(env.cmd, Command::CreateRemoteStack(ref spec) if spec.project == "cache"));
+        store.apply(BackendEvent::CommandDone(env.id, Ok(())));
+        shell.refresh_pending_stack_op();
+        assert!(!shell.stacks.as_ref().unwrap().is_modal_open());
     }
 }

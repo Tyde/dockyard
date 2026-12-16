@@ -12,7 +12,7 @@ use iced::widget::{
 use iced::{Alignment, Element, Fill, Length, Task};
 
 const U: f32 = T.sizes.unit;
-const MAX_ITEMS: usize = 40;
+const MAX_ITEMS: usize = 64;
 pub(crate) const INPUT_ID: &str = "search-everywhere-input";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,6 +21,8 @@ pub(crate) enum Target {
     ProblemContainer(ResourceId),
     ProblemFile(usize),
     EditorTab(usize),
+    SwitchConnection(String),
+    OpenRecentStack(std::path::PathBuf),
     Action(QuickAction),
 }
 
@@ -33,16 +35,36 @@ pub(crate) enum QuickAction {
     ToggleProblems,
     ShowComposeOutput,
     ComposeUp,
+    ComposePull,
+    ComposeStart,
+    ComposeStop,
+    ComposeRestart,
     ComposeDown,
+    OpenComposeFile,
+    OpenStackFolder,
+    NewStack,
+    AddEnvFile,
+    AddOverrideFile,
+    CloseLocalStack,
+    RemoveStack,
     SaveCompose,
     ReloadYaml,
     ShowDefinition,
     ToggleLiveDiff,
+    ManageConnections,
+    Reconnect,
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Context {
     pub editor_tabs: Vec<String>,
+    pub connections: Vec<(String, String, String, bool)>,
+    pub recent_stacks: Vec<(String, std::path::PathBuf)>,
+    pub has_connections: bool,
+    pub has_stacks: bool,
+    pub can_add_stack_files: bool,
+    pub can_close_local_stack: bool,
+    pub can_remove_stack: bool,
     pub can_save: bool,
     pub can_compose: bool,
     pub can_reload: bool,
@@ -232,6 +254,33 @@ impl Palette {
             });
         }
 
+        // 3b. Switchable connections.
+        for (id, name, host, active) in ctx.connections {
+            all.push(Item {
+                kind_badge: "Host",
+                title: name,
+                subtitle: if active {
+                    format!("{host} · active")
+                } else {
+                    host
+                },
+                tint: T.status.ok,
+                target: Target::SwitchConnection(id),
+            });
+        }
+
+        // 3c. Recent Compose stacks.
+        for (name, compose_file) in ctx.recent_stacks {
+            let subtitle = compose_file.display().to_string();
+            all.push(Item {
+                kind_badge: "Stack",
+                title: name,
+                subtitle,
+                tint: T.syntax.key,
+                target: Target::OpenRecentStack(compose_file),
+            });
+        }
+
         // 4. Quick actions.
         let mut actions = vec![
             (
@@ -295,9 +344,72 @@ impl Palette {
                 QuickAction::ComposeUp,
             ));
             actions.push((
+                "Compose Pull",
+                "Pull images for active Compose stack",
+                QuickAction::ComposePull,
+            ));
+            actions.push((
+                "Compose Start",
+                "Start stopped containers in active stack",
+                QuickAction::ComposeStart,
+            ));
+            actions.push((
+                "Compose Stop",
+                "Stop running containers in active stack",
+                QuickAction::ComposeStop,
+            ));
+            actions.push((
+                "Compose Restart",
+                "Restart containers in active stack",
+                QuickAction::ComposeRestart,
+            ));
+            actions.push((
                 "Compose Down",
                 "Stop and remove Compose project",
                 QuickAction::ComposeDown,
+            ));
+        }
+        if ctx.has_stacks {
+            actions.push((
+                "Open Compose File…",
+                "Open a local Compose YAML file",
+                QuickAction::OpenComposeFile,
+            ));
+            actions.push((
+                "Open Stack Folder…",
+                "Open a directory containing a Compose file",
+                QuickAction::OpenStackFolder,
+            ));
+            actions.push((
+                "New Compose Stack…",
+                "Create a new local or remote Compose stack",
+                QuickAction::NewStack,
+            ));
+        }
+        if ctx.can_add_stack_files {
+            actions.push((
+                "Open / Create .env file",
+                "Open or create .env in the active stack",
+                QuickAction::AddEnvFile,
+            ));
+            actions.push((
+                "Open / Create compose.override.yaml",
+                "Open or create override file in the active stack",
+                QuickAction::AddOverrideFile,
+            ));
+        }
+        if ctx.can_close_local_stack {
+            actions.push((
+                "Close Local Stack",
+                "Detach the open local Compose stack",
+                QuickAction::CloseLocalStack,
+            ));
+        }
+        if ctx.can_remove_stack {
+            actions.push((
+                "Remove Active Stack…",
+                "Confirm and delete active Compose stack files",
+                QuickAction::RemoveStack,
             ));
         }
         if ctx.can_reload {
@@ -305,6 +417,18 @@ impl Palette {
                 "Reload remote YAML",
                 "Fetch Compose files from remote host",
                 QuickAction::ReloadYaml,
+            ));
+        }
+        if ctx.has_connections {
+            actions.push((
+                "Manage Connections…",
+                "Add, edit, test or switch Docker hosts",
+                QuickAction::ManageConnections,
+            ));
+            actions.push((
+                "Reconnect Docker",
+                "Restart the active Docker endpoint connection",
+                QuickAction::Reconnect,
             ));
         }
         for (title, subtitle, action) in actions {
@@ -530,6 +654,21 @@ mod tests {
             &problem_rows,
             Context {
                 editor_tabs: vec!["docker-compose.yml".into(), "api/Dockerfile".into()],
+                connections: vec![(
+                    "saved:rocky".into(),
+                    "Rocky".into(),
+                    "ssh://rocky".into(),
+                    false,
+                )],
+                recent_stacks: vec![(
+                    "shop".into(),
+                    std::path::PathBuf::from("/tmp/shop/compose.yaml"),
+                )],
+                has_connections: true,
+                has_stacks: true,
+                can_add_stack_files: true,
+                can_close_local_stack: true,
+                can_remove_stack: true,
                 can_save: true,
                 can_compose: true,
                 can_reload: false,
@@ -540,6 +679,16 @@ mod tests {
         );
         assert!(palette.open);
         assert_eq!(palette.items[0].kind_badge, "Problem");
+        assert!(palette.items.iter().any(|i| matches!(
+            &i.target,
+            Target::SwitchConnection(id) if id == "saved:rocky"
+        )));
+        assert!(
+            palette
+                .items
+                .iter()
+                .any(|i| matches!(i.target, Target::Action(QuickAction::ManageConnections)))
+        );
 
         palette.query = "redis".into();
         palette.rebuild(

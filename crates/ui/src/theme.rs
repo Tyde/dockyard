@@ -241,6 +241,17 @@ pub const FONT_FILES: [&str; 5] = [
     "JetBrainsMono-Medium.ttf",
 ];
 
+/// Dockyard brand palette from `design/logo`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Brand {
+    /// Rounded tile background and dark one-colour mark (`#0E1A2B`).
+    pub harbour: Rgba,
+    /// Top and bottom container bars (`#3574F0`).
+    pub signal_blue: Rgba,
+    /// Middle container bar (`#2BC0A4`).
+    pub berth_teal: Rgba,
+}
+
 /// All theme tokens.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Theme {
@@ -250,6 +261,7 @@ pub struct Theme {
     pub status: Status,
     pub syntax: Syntax,
     pub log: LogPalette,
+    pub brand: Brand,
     pub sizes: Sizes,
     pub fonts: Fonts,
 }
@@ -268,7 +280,7 @@ impl Theme {
                 warn: Rgba::rgb(0x3D3223),
                 error: Rgba::rgb(0x3D2A2E),
                 selection: Rgba::rgb(0x2E436E),
-                brand: Rgba::rgb(0x1F6FEB),
+                brand: Rgba::rgb(0x0E1A2B),
                 accent_button: Rgba::rgb(0x2F6BE8),
                 accent_button_hover: Rgba::rgb(0x255ED9),
             },
@@ -312,6 +324,11 @@ impl Theme {
                     Rgba::rgb(0xE6C07B),
                     Rgba::rgb(0x7AA4F9),
                 ],
+            },
+            brand: Brand {
+                harbour: Rgba::rgb(0x0E1A2B),
+                signal_blue: Rgba::rgb(0x3574F0),
+                berth_teal: Rgba::rgb(0x2BC0A4),
             },
             sizes: Sizes {
                 log_row: 19.0,
@@ -411,6 +428,7 @@ impl Theme {
             ),
             ("warn.card_text on warn bg", t.warn_card_text, bg.warn),
             ("primary on error bg (card)", t.primary, bg.error),
+            ("secondary on error bg", t.secondary, bg.error),
             ("link.on_panel on warn bg", t.link_on_panel, bg.warn),
             ("link.on_panel on error bg", t.link_on_panel, bg.error),
             ("on_accent on accent.button", t.on_accent, bg.accent_button),
@@ -532,5 +550,14 @@ mod tests {
         const T: Theme = Theme::dark();
         assert_eq!(T.sizes.toolbar, 44.0);
         assert_eq!(FONT_FILES.len(), 5);
+    }
+
+    #[test]
+    fn brand_palette_matches_logo_sheet() {
+        let t = Theme::dark();
+        assert_eq!(t.brand.harbour.to_hex(), "#0E1A2B");
+        assert_eq!(t.brand.signal_blue.to_hex(), "#3574F0");
+        assert_eq!(t.brand.berth_teal.to_hex(), "#2BC0A4");
+        assert_eq!(t.bg.brand, t.brand.harbour);
     }
 }

@@ -8,8 +8,8 @@ use dockyard_core::{
     Command, CommandEnvelope, CommandId, ProjectRef, RemoteComposeAction, ResourceId, Store,
 };
 use iced::{
-    Alignment, Element, Length,
-    widget::{Space, button, column, container, row, text, text_input, tooltip},
+    Alignment, Element, Length, Rectangle,
+    widget::{Space, button, checkbox, column, container, row, text, text_input, tooltip},
 };
 use tokio::sync::mpsc;
 
@@ -26,7 +26,14 @@ pub enum Message {
     Save,
     Up,
     Recreate(String),
+    Pull,
+    Start,
+    Stop,
+    Restart,
     Down,
+    ToggleDownVolumes(bool),
+    SetMenuAnchor(Rectangle),
+    ToggleMenu,
     Confirm,
     Cancel,
     TypeProject(String),
@@ -38,7 +45,11 @@ pub enum Message {
 enum Intent {
     Up,
     Recreate(String),
-    Down,
+    Pull,
+    Start,
+    Stop,
+    Restart,
+    Down { remove_volumes: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +79,7 @@ pub struct Controls {
     target: Target,
     commands: mpsc::Sender<CommandEnvelope>,
     fake: bool,
+    production: bool,
     confirmation: Option<Intent>,
     typed_project: String,
     pending: Option<CommandId>,
@@ -84,6 +96,7 @@ impl Controls {
             target: Target::Local(project),
             commands,
             fake,
+            production: false,
             confirmation: None,
             typed_project: String::new(),
             pending: None,
@@ -104,6 +117,7 @@ impl Controls {
             target: Target::Remote { id, name },
             commands,
             fake: false,
+            production: false,
             confirmation: None,
             typed_project: String::new(),
             pending: None,
@@ -115,12 +129,23 @@ impl Controls {
         }
     }
 
+    pub fn set_production(&mut self, production: bool) {
+        self.production = production;
+    }
+
     pub fn busy(&self) -> bool {
         self.pending.is_some() || self.saving
     }
 
     pub fn has_confirmation(&self) -> bool {
         self.confirmation.is_some()
+    }
+
+    pub(crate) fn dispatch_up_now(
+        &mut self,
+        store: &Store,
+    ) -> Option<crate::compose_output::RunInfo> {
+        self.send(Intent::Up, store)
     }
 
     pub fn project_name(&self) -> &str {
@@ -167,53 +192,47 @@ impl Controls {
         service: Option<&str>,
     ) -> Element<'_, Message> {
         let busy = self.busy();
-        let project_pill = container(
-            row![
-                text(self.project_name())
-                    .size(T.fonts.log_size)
-                    .font(font_ui_medium())
-                    .color(color(T.text.primary)),
-                text(" (compose)")
-                    .size(T.fonts.log_size)
-                    .color(color(T.text.muted)),
-            ]
-            .align_y(Alignment::Center),
-        )
-        .padding([U, U * 2.5])
-        .style(|_| container::Style {
-            background: Some(color(T.bg.hover).into()),
-            border: iced::border::rounded(U * 1.5),
-            ..Default::default()
-        });
-        let mut toolbar = row![project_pill]
-            .spacing(U * 1.5)
-            .align_y(Alignment::Center);
-        if can_save {
-            let can_press_save = dirty && !busy;
-            let save_style = if can_press_save {
-                primary_button_style
-            } else {
-                secondary_button_style
-            };
-            let save_label = if can_press_save { "Save •" } else { "Save" };
+        let mut outer = row![].spacing(U * 1.5).align_y(Alignment::Center);
+
+        if can_save && dirty {
+            let can_press_save = !busy;
             let save_tip = if cfg!(target_os = "macos") {
                 "Save Compose file (⌘S)"
             } else {
                 "Save Compose file (Ctrl+S)"
             };
-            toolbar = toolbar.push(tooltip(
-                button(
-                    text(save_label)
-                        .size(T.fonts.log_size)
-                        .font(font_ui_medium()),
-                )
-                .padding([U * 1.25, U * 2.5])
-                .style(save_style)
-                .on_press_maybe(can_press_save.then_some(Message::Save)),
+            outer = outer.push(tooltip(
+                button(text("Save").size(T.fonts.log_size).font(font_ui_medium()))
+                    .padding([U * 1.25, U * 2.5])
+                    .style(primary_button_style)
+                    .on_press_maybe(can_press_save.then_some(Message::Save)),
                 tooltip_box(save_tip),
                 tooltip::Position::Bottom,
             ));
         }
+
+        let name = shorten_name(self.project_name(), 18);
+        let name_tip = match service {
+            Some(svc) => format!(
+                "Active stack: {} (selected service: {svc})",
+                self.project_name()
+            ),
+            None => format!("Active stack: {}", self.project_name()),
+        };
+        let label_chip = tooltip(
+            container(
+                text(name)
+                    .size(T.fonts.log_size)
+                    .font(font_ui_medium())
+                    .color(color(T.text.primary))
+                    .wrapping(text::Wrapping::None),
+            )
+            .padding([0., U * 2.5])
+            .center_y(26.0),
+            tooltip_box(name_tip),
+            tooltip::Position::Bottom,
+        );
+
         let up_tip = if busy {
             "Compose action in progress"
         } else if !enabled {
@@ -221,73 +240,112 @@ impl Controls {
         } else {
             "Compose up"
         };
-        toolbar = toolbar.push(tooltip(
-            button(
-                row![
-                    text("▶")
-                        .size(T.fonts.log_size)
-                        .color(color(if enabled && !busy {
-                            T.status.ok
-                        } else {
-                            T.text.muted
-                        })),
-                    text("Up").size(T.fonts.log_size),
-                ]
-                .spacing(U)
-                .align_y(Alignment::Center),
-            )
-            .padding([U * 1.25, U * 2.])
-            .style(ghost_button_style(false))
-            .on_press_maybe((enabled && !busy).then_some(Message::Up)),
-            tooltip_box(up_tip),
-            tooltip::Position::Bottom,
-        ));
-        if let Some(service) = service {
-            toolbar = toolbar.push(
-                button(text(format!("Recreate {service}")).size(T.fonts.log_size))
-                    .padding([U * 1.25, U * 2.5])
-                    .style(secondary_button_style)
-                    .on_press_maybe(
-                        (enabled && !busy).then(|| Message::Recreate(service.to_owned())),
-                    ),
-            );
-        }
+        let restart_tip = if busy {
+            "Compose action in progress"
+        } else if !enabled {
+            "Connect Docker and save edits to restart project"
+        } else {
+            "Restart Compose containers"
+        };
         let down_tip = if busy {
             "Compose action in progress"
         } else if !enabled {
             "Connect Docker and save edits to run Compose down"
         } else {
-            "Compose down"
+            "Compose down…"
         };
-        toolbar = toolbar.push(tooltip(
-            button(
-                row![
-                    text("■")
-                        .size(T.fonts.log_size - 1.0)
-                        .color(color(if enabled && !busy {
+
+        let run_widget = container(
+            row![
+                label_chip,
+                widget_divider(),
+                tooltip(
+                    button(
+                        container(crate::icons::play(if enabled && !busy {
+                            T.status.ok
+                        } else {
+                            T.text.muted
+                        }))
+                        .center(26.0),
+                    )
+                    .padding(0)
+                    .style(ghost_button_style(false))
+                    .on_press_maybe((enabled && !busy).then_some(Message::Up)),
+                    tooltip_box(up_tip),
+                    tooltip::Position::Bottom,
+                ),
+                tooltip(
+                    button(
+                        container(crate::icons::restart(if enabled && !busy {
+                            T.text.secondary
+                        } else {
+                            T.text.muted
+                        }))
+                        .center(26.0),
+                    )
+                    .padding(0)
+                    .style(ghost_button_style(false))
+                    .on_press_maybe((enabled && !busy).then_some(Message::Restart)),
+                    tooltip_box(restart_tip),
+                    tooltip::Position::Bottom,
+                ),
+                tooltip(
+                    button(
+                        container(crate::icons::stop(if enabled && !busy {
                             T.status.error
                         } else {
                             T.text.muted
-                        })),
-                    text("Down").size(T.fonts.log_size),
-                ]
-                .spacing(U)
-                .align_y(Alignment::Center),
-            )
-            .padding([U * 1.25, U * 2.])
-            .style(ghost_button_style(false))
-            .on_press_maybe((enabled && !busy).then_some(Message::Down)),
-            tooltip_box(down_tip),
-            tooltip::Position::Bottom,
-        ));
-        toolbar.into()
+                        }))
+                        .center(26.0),
+                    )
+                    .padding(0)
+                    .style(ghost_button_style(false))
+                    .on_press_maybe((enabled && !busy).then_some(Message::Down)),
+                    tooltip_box(down_tip),
+                    tooltip::Position::Bottom,
+                ),
+                widget_divider(),
+                tooltip(
+                    crate::click_anchor(
+                        button(
+                            container(crate::icons::more_vertical(T.text.secondary)).center(24.0),
+                        )
+                        .padding(0)
+                        .style(ghost_button_style(false))
+                        .on_press(Message::ToggleMenu),
+                        Message::SetMenuAnchor,
+                    ),
+                    tooltip_box("More stack & Compose actions…"),
+                    tooltip::Position::Bottom,
+                ),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .style(|_| container::Style {
+            background: Some(color(T.bg.hover).into()),
+            border: iced::Border {
+                color: color(T.border.divider),
+                width: 1.0,
+                radius: (U * 1.5).into(),
+            },
+            ..Default::default()
+        });
+
+        outer.push(run_widget).into()
     }
 
     pub fn banner(&self, enabled: bool, service: Option<&str>) -> Option<Element<'_, Message>> {
         let busy = self.busy();
         if let Some(intent) = &self.confirmation {
-            let is_down = matches!(intent, Intent::Down);
-            let (title, impact) = match intent {
+            let down_volumes = matches!(
+                intent,
+                Intent::Down {
+                    remove_volumes: true
+                }
+            );
+            let is_down = matches!(intent, Intent::Down { .. });
+            let require_typed = is_down || self.production;
+            let (raw_title, impact) = match intent {
                 Intent::Up => (
                     format!("Start project {}?", self.project_name()),
                     "Creates or recreates the project's service containers.",
@@ -300,42 +358,90 @@ impl Controls {
                         "Runs docker compose up --detach for this service using the saved file."
                     },
                 ),
-                Intent::Down => (
+                Intent::Pull => (
+                    format!("Pull images for {}?", self.project_name()),
+                    "Downloads updated images declared in the Compose files.",
+                ),
+                Intent::Start => (
+                    format!("Start containers for {}?", self.project_name()),
+                    "Starts existing stopped containers for this Compose project.",
+                ),
+                Intent::Stop => (
+                    format!("Stop containers for {}?", self.project_name()),
+                    "Stops running containers without removing them.",
+                ),
+                Intent::Restart => (
+                    format!("Restart containers for {}?", self.project_name()),
+                    "Restarts all service containers in this Compose project.",
+                ),
+                Intent::Down {
+                    remove_volumes: false,
+                } => (
                     format!("Take down project {}?", self.project_name()),
                     "Stops and removes the project's containers and networks. Named volumes are kept.",
                 ),
+                Intent::Down {
+                    remove_volumes: true,
+                } => (
+                    format!(
+                        "Take down {} and DELETE named volumes?",
+                        self.project_name()
+                    ),
+                    "Stops and removes containers, networks, AND all named volumes. Stored volume data cannot be recovered!",
+                ),
             };
-            let title_color = if is_down {
+            let title = if self.production {
+                format!("Production · {raw_title}")
+            } else {
+                raw_title
+            };
+            let title_color = if self.production || down_volumes {
+                T.text.error
+            } else if is_down {
                 T.text.warn_card_title
             } else {
                 T.text.primary
             };
-            let impact_color = if is_down {
+            let impact_color = if self.production || down_volumes {
+                T.text.primary
+            } else if is_down {
                 T.text.warn_card_text
             } else {
                 T.text.secondary
             };
-            let mut row_items = row![
-                column![
-                    text(title)
-                        .size(T.fonts.ui_size)
-                        .font(font_ui_semibold())
-                        .color(color(title_color)),
-                    text(impact)
-                        .size(T.fonts.log_size)
-                        .color(color(impact_color)),
-                ]
-                .spacing(U * 0.5)
-                .width(Length::FillPortion(2)),
+            let mut left_col = column![
+                text(title)
+                    .size(T.fonts.ui_size)
+                    .font(font_ui_semibold())
+                    .color(color(title_color)),
+                text(impact)
+                    .size(T.fonts.log_size)
+                    .color(color(impact_color)),
             ]
-            .spacing(U * 2.0)
-            .align_y(Alignment::Center);
-            if is_down {
+            .spacing(U * 0.5);
+            if let Intent::Down { remove_volumes } = intent {
+                left_col = left_col.push(
+                    checkbox(*remove_volumes)
+                        .label("Also remove named volumes (--volumes)")
+                        .on_toggle(Message::ToggleDownVolumes)
+                        .style(crate::checkbox_style)
+                        .size(14.0)
+                        .text_size(T.fonts.log_size),
+                );
+            }
+            let mut row_items = row![left_col.width(Length::FillPortion(2))]
+                .spacing(U * 2.0)
+                .align_y(Alignment::Center);
+            if require_typed {
                 row_items = row_items.push(
                     column![
                         text("Type the project name to confirm")
                             .size(T.fonts.log_size)
-                            .color(color(T.text.warn_card_text)),
+                            .color(color(if self.production {
+                                T.text.primary
+                            } else {
+                                T.text.warn_card_text
+                            })),
                         text_input("project name", &self.typed_project)
                             .on_input(Message::TypeProject)
                             .style(crate::filter_style)
@@ -347,7 +453,7 @@ impl Controls {
                     .width(Length::Fill),
                 );
             }
-            let confirm_style = if is_down {
+            let confirm_style = if require_typed {
                 danger_button_style
             } else {
                 primary_button_style
@@ -364,7 +470,7 @@ impl Controls {
                     .on_press_maybe(
                         (enabled
                             && !busy
-                            && (!is_down || self.typed_project == self.project_name()))
+                            && (!require_typed || self.typed_project == self.project_name()))
                         .then_some(Message::Confirm),
                     ),
                 )
@@ -374,7 +480,13 @@ impl Controls {
                         .style(secondary_button_style)
                         .on_press(Message::Cancel),
                 );
-            let bg = if is_down { T.bg.warn } else { T.bg.panel };
+            let bg = if self.production || down_volumes {
+                T.bg.error
+            } else if is_down {
+                T.bg.warn
+            } else {
+                T.bg.panel
+            };
             return Some(
                 column![
                     container(row_items)
@@ -484,24 +596,64 @@ impl Controls {
         store: &Store,
     ) -> Option<crate::compose_output::RunInfo> {
         match msg {
-            Message::Save | Message::ShowOutput => {}
+            Message::Save
+            | Message::ShowOutput
+            | Message::ToggleMenu
+            | Message::SetMenuAnchor(_) => {}
             Message::Up if enabled && !self.busy() => {
                 self.confirmation = Some(Intent::Up);
+                self.typed_project.clear();
                 self.status = Status::Idle;
                 self.just_saved = false;
             }
             Message::Recreate(service) if enabled && !self.busy() && !service.is_empty() => {
                 self.confirmation = Some(Intent::Recreate(service));
-                self.status = Status::Idle;
-                self.just_saved = false;
-            }
-            Message::Down if enabled && !self.busy() => {
-                self.confirmation = Some(Intent::Down);
                 self.typed_project.clear();
                 self.status = Status::Idle;
                 self.just_saved = false;
             }
-            Message::TypeProject(value) if matches!(self.confirmation, Some(Intent::Down)) => {
+            Message::Pull if enabled && !self.busy() => {
+                self.confirmation = Some(Intent::Pull);
+                self.typed_project.clear();
+                self.status = Status::Idle;
+                self.just_saved = false;
+            }
+            Message::Start if enabled && !self.busy() => {
+                self.confirmation = Some(Intent::Start);
+                self.typed_project.clear();
+                self.status = Status::Idle;
+                self.just_saved = false;
+            }
+            Message::Stop if enabled && !self.busy() => {
+                self.confirmation = Some(Intent::Stop);
+                self.typed_project.clear();
+                self.status = Status::Idle;
+                self.just_saved = false;
+            }
+            Message::Restart if enabled && !self.busy() => {
+                self.confirmation = Some(Intent::Restart);
+                self.typed_project.clear();
+                self.status = Status::Idle;
+                self.just_saved = false;
+            }
+            Message::Down if enabled && !self.busy() => {
+                self.confirmation = Some(Intent::Down {
+                    remove_volumes: false,
+                });
+                self.typed_project.clear();
+                self.status = Status::Idle;
+                self.just_saved = false;
+            }
+            Message::ToggleDownVolumes(checked) => {
+                if let Some(Intent::Down { remove_volumes }) = &mut self.confirmation {
+                    *remove_volumes = checked;
+                }
+            }
+            Message::TypeProject(value)
+                if self.confirmation.is_some()
+                    && (matches!(self.confirmation, Some(Intent::Down { .. }))
+                        || self.production) =>
+            {
                 self.typed_project = value;
             }
             Message::Cancel => {
@@ -517,7 +669,8 @@ impl Controls {
             }
             Message::Confirm if enabled && !self.busy() => {
                 let intent = self.confirmation.clone()?;
-                if matches!(intent, Intent::Down) && self.typed_project != self.project_name() {
+                let require_typed = matches!(intent, Intent::Down { .. }) || self.production;
+                if require_typed && self.typed_project != self.project_name() {
                     return None;
                 }
                 return self.send(intent, store);
@@ -534,29 +687,85 @@ impl Controls {
             (Target::Local(project), Intent::Recreate(service)) => {
                 Command::ComposeUp(project.clone(), vec![service.clone()])
             }
-            (Target::Local(project), Intent::Down) => Command::ComposeDown(project.clone()),
+            (Target::Local(project), Intent::Pull) => Command::ComposePull(project.clone()),
+            (Target::Local(project), Intent::Start) => Command::ComposeStart(project.clone()),
+            (Target::Local(project), Intent::Stop) => Command::ComposeStop(project.clone()),
+            (Target::Local(project), Intent::Restart) => Command::ComposeRestart(project.clone()),
+            (
+                Target::Local(project),
+                Intent::Down {
+                    remove_volumes: false,
+                },
+            ) => Command::ComposeDown(project.clone()),
+            (
+                Target::Local(project),
+                Intent::Down {
+                    remove_volumes: true,
+                },
+            ) => Command::ComposeDownVolumes(project.clone()),
             (Target::Remote { id, .. }, Intent::Up) => {
                 Command::RemoteCompose(id.clone(), RemoteComposeAction::Up)
             }
             (Target::Remote { id, .. }, Intent::Recreate(service)) => {
                 Command::RemoteCompose(id.clone(), RemoteComposeAction::Recreate(service.clone()))
             }
-            (Target::Remote { id, .. }, Intent::Down) => {
-                Command::RemoteCompose(id.clone(), RemoteComposeAction::Down)
+            (Target::Remote { id, .. }, Intent::Pull) => {
+                Command::RemoteCompose(id.clone(), RemoteComposeAction::Pull)
             }
+            (Target::Remote { id, .. }, Intent::Start) => {
+                Command::RemoteCompose(id.clone(), RemoteComposeAction::Start)
+            }
+            (Target::Remote { id, .. }, Intent::Stop) => {
+                Command::RemoteCompose(id.clone(), RemoteComposeAction::Stop)
+            }
+            (Target::Remote { id, .. }, Intent::Restart) => {
+                Command::RemoteCompose(id.clone(), RemoteComposeAction::Restart)
+            }
+            (
+                Target::Remote { id, .. },
+                Intent::Down {
+                    remove_volumes: false,
+                },
+            ) => Command::RemoteCompose(id.clone(), RemoteComposeAction::Down),
+            (
+                Target::Remote { id, .. },
+                Intent::Down {
+                    remove_volumes: true,
+                },
+            ) => Command::RemoteCompose(id.clone(), RemoteComposeAction::DownVolumes),
         };
         let project_name = self.project_name().to_owned();
         let summary = match &intent {
             Intent::Up => format!("Starting {project_name}…"),
             Intent::Recreate(service) => format!("Recreating {service}…"),
-            Intent::Down => format!("Taking down {project_name}…"),
+            Intent::Pull => format!("Pulling {project_name}…"),
+            Intent::Start => format!("Starting {project_name}…"),
+            Intent::Stop => format!("Stopping {project_name}…"),
+            Intent::Restart => format!("Restarting {project_name}…"),
+            Intent::Down {
+                remove_volumes: false,
+            } => format!("Taking down {project_name}…"),
+            Intent::Down {
+                remove_volumes: true,
+            } => format!("Taking down {project_name} + volumes…"),
         };
         let detail = match &intent {
             Intent::Up => format!("Waiting for Compose up to complete for {project_name}."),
             Intent::Recreate(service) => {
                 format!("Waiting for Compose up to recreate {service} in {project_name}.")
             }
-            Intent::Down => format!("Waiting for Compose down to complete for {project_name}."),
+            Intent::Pull => format!("Waiting for Compose pull to complete for {project_name}."),
+            Intent::Start => format!("Waiting for Compose start to complete for {project_name}."),
+            Intent::Stop => format!("Waiting for Compose stop to complete for {project_name}."),
+            Intent::Restart => {
+                format!("Waiting for Compose restart to complete for {project_name}.")
+            }
+            Intent::Down {
+                remove_volumes: false,
+            } => format!("Waiting for Compose down to complete for {project_name}."),
+            Intent::Down {
+                remove_volumes: true,
+            } => format!("Waiting for Compose down --volumes to complete for {project_name}."),
         };
         let (action, command_line) = match &intent {
             Intent::Up => (
@@ -567,9 +776,33 @@ impl Controls {
                 format!("recreate {service}"),
                 format!("docker compose --project-name {project_name} up --detach {service}"),
             ),
-            Intent::Down => (
+            Intent::Pull => (
+                "pull".to_owned(),
+                format!("docker compose --project-name {project_name} pull"),
+            ),
+            Intent::Start => (
+                "start".to_owned(),
+                format!("docker compose --project-name {project_name} start"),
+            ),
+            Intent::Stop => (
+                "stop".to_owned(),
+                format!("docker compose --project-name {project_name} stop"),
+            ),
+            Intent::Restart => (
+                "restart".to_owned(),
+                format!("docker compose --project-name {project_name} restart"),
+            ),
+            Intent::Down {
+                remove_volumes: false,
+            } => (
                 "down".to_owned(),
                 format!("docker compose --project-name {project_name} down"),
+            ),
+            Intent::Down {
+                remove_volumes: true,
+            } => (
+                "down --volumes".to_owned(),
+                format!("docker compose --project-name {project_name} down --volumes"),
             ),
         };
         store.watch_command_output(id);
@@ -629,6 +862,33 @@ impl Controls {
                 summary: "Compose up completed".into(),
                 detail: format!("Compose up completed successfully for project {project_name}."),
             },
+            (Ok(()), Some(Intent::Pull)) => Status::Success {
+                summary: "Compose pull completed".into(),
+                detail: format!("Pulled images for project {project_name}."),
+            },
+            (Ok(()), Some(Intent::Start)) => Status::Success {
+                summary: "Compose start completed".into(),
+                detail: format!("Started containers for project {project_name}."),
+            },
+            (Ok(()), Some(Intent::Stop)) => Status::Success {
+                summary: "Compose stop completed".into(),
+                detail: format!("Stopped containers for project {project_name}."),
+            },
+            (Ok(()), Some(Intent::Restart)) => Status::Success {
+                summary: "Compose restart completed".into(),
+                detail: format!("Restarted containers for project {project_name}."),
+            },
+            (
+                Ok(()),
+                Some(Intent::Down {
+                    remove_volumes: true,
+                }),
+            ) => Status::Success {
+                summary: "Compose down --volumes completed".into(),
+                detail: format!(
+                    "Removed containers, networks, and named volumes for {project_name}."
+                ),
+            },
             (Ok(()), _) => Status::Success {
                 summary: "Compose down completed".into(),
                 detail: format!("Compose down completed successfully for project {project_name}."),
@@ -639,6 +899,24 @@ impl Controls {
             },
         };
         focus
+    }
+}
+
+fn widget_divider<'a>() -> Element<'a, Message> {
+    container(Space::new())
+        .width(1.0)
+        .height(16.0)
+        .style(|_| container::Style::default().background(color(T.border.divider)))
+        .into()
+}
+
+fn shorten_name(name: &str, max: usize) -> String {
+    let mut chars = name.chars();
+    let head: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
     }
 }
 
@@ -802,6 +1080,130 @@ mod tests {
         assert_eq!(
             cmd.cmd,
             Command::RemoteCompose(id, RemoteComposeAction::Down)
+        );
+    }
+
+    #[test]
+    fn production_requires_typed_project_name_for_up_and_recreate() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let store = Store::new(Default::default());
+        let project = ProjectRef {
+            name: "prod-stack".into(),
+            files: vec![],
+            workdir: Default::default(),
+        };
+        let mut controls = Controls::new(project, tx, true);
+        controls.set_production(true);
+
+        controls.update(Message::Up, true, &store);
+        controls.update(Message::Confirm, true, &store);
+        assert!(rx.try_recv().is_err());
+
+        controls.update(Message::TypeProject("prod-stack".into()), true, &store);
+        controls.update(Message::Confirm, true, &store);
+        assert!(matches!(
+            rx.try_recv().unwrap().cmd,
+            Command::ComposeUp(_, services) if services.is_empty()
+        ));
+
+        controls.pending = None;
+        controls.update(Message::Recreate("api".into()), true, &store);
+        controls.update(Message::Confirm, true, &store);
+        assert!(rx.try_recv().is_err());
+
+        controls.update(Message::TypeProject("prod-stack".into()), true, &store);
+        controls.update(Message::Confirm, true, &store);
+        assert!(matches!(
+            rx.try_recv().unwrap().cmd,
+            Command::ComposeUp(_, services) if services == ["api"]
+        ));
+    }
+
+    #[test]
+    fn pull_start_stop_restart_and_down_volumes_dispatch_correctly_and_reset_checkbox() {
+        let (tx, mut rx) = mpsc::channel(12);
+        let store = Store::new(Default::default());
+        let project = ProjectRef {
+            name: "dev-stack".into(),
+            files: vec![],
+            workdir: Default::default(),
+        };
+        let mut local = Controls::new(project, tx.clone(), true);
+
+        for (msg, pred) in [
+            (Message::Pull, "pull"),
+            (Message::Start, "start"),
+            (Message::Stop, "stop"),
+            (Message::Restart, "restart"),
+        ] {
+            local.update(msg, true, &store);
+            let run = local.update(Message::Confirm, true, &store).unwrap();
+            assert_eq!(run.action, pred);
+            let sent = rx.try_recv().unwrap();
+            match pred {
+                "pull" => assert!(matches!(sent.cmd, Command::ComposePull(_))),
+                "start" => assert!(matches!(sent.cmd, Command::ComposeStart(_))),
+                "stop" => assert!(matches!(sent.cmd, Command::ComposeStop(_))),
+                "restart" => assert!(matches!(sent.cmd, Command::ComposeRestart(_))),
+                _ => unreachable!(),
+            }
+            local.pending = None;
+        }
+
+        // Down always starts with remove_volumes = false; toggling sends ComposeDownVolumes.
+        local.update(Message::Down, true, &store);
+        assert_eq!(
+            local.confirmation,
+            Some(Intent::Down {
+                remove_volumes: false
+            })
+        );
+        local.update(Message::ToggleDownVolumes(true), true, &store);
+        assert_eq!(
+            local.confirmation,
+            Some(Intent::Down {
+                remove_volumes: true
+            })
+        );
+        local.update(Message::TypeProject("dev-stack".into()), true, &store);
+        let run = local.update(Message::Confirm, true, &store).unwrap();
+        assert_eq!(run.action, "down --volumes");
+        assert!(matches!(
+            rx.try_recv().unwrap().cmd,
+            Command::ComposeDownVolumes(_)
+        ));
+        local.pending = None;
+
+        // Re-opening Down resets remove_volumes back to false.
+        local.update(Message::Down, true, &store);
+        assert_eq!(
+            local.confirmation,
+            Some(Intent::Down {
+                remove_volumes: false
+            })
+        );
+
+        // Remote controls also dispatch Pull and DownVolumes.
+        let id = ResourceId::new(
+            &dockyard_core::BackendId("docker:ssh://rocky".into()),
+            dockyard_core::ResourceKind::ComposeProject,
+            "immich",
+        );
+        let mut remote = Controls::new_remote(id.clone(), "immich".into(), tx);
+        remote.update(Message::Pull, true, &store);
+        remote.update(Message::Confirm, true, &store);
+        assert_eq!(
+            rx.try_recv().unwrap().cmd,
+            Command::RemoteCompose(id.clone(), RemoteComposeAction::Pull)
+        );
+        remote.pending = None;
+        remote.update(Message::Down, true, &store);
+        remote.update(Message::ToggleDownVolumes(true), true, &store);
+        remote.update(Message::TypeProject("immich".into()), true, &store);
+        remote.update(Message::Confirm, true, &store);
+        assert_eq!(
+            rx.try_recv().unwrap().cmd,
+            Command::RemoteCompose(id, RemoteComposeAction::DownVolumes)
         );
     }
 }

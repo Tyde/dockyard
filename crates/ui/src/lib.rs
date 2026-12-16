@@ -1,17 +1,21 @@
 //! Native Dockyard window. iced stays behind this boundary.
 mod compose;
 mod compose_output;
+mod connections;
 mod diagnostics;
 mod editor;
 mod files;
+mod icons;
 mod inspector;
 mod lifecycle;
+mod logo;
 mod logs;
 mod menu;
 mod problems;
 mod remote;
 mod search;
 mod shell;
+mod stacks;
 mod terminal;
 pub mod theme;
 mod tree;
@@ -24,10 +28,13 @@ fn color(c: Rgba) -> iced::Color {
     let [r, g, b, a] = c.to_f32();
     iced::Color::from_rgba(r, g, b, a)
 }
+pub use connections::{ConnectionHost, SwitchedBackend};
+pub use dockyard_editor::Provider;
 pub use shell::{
-    ComposeActions, DockerActions, LocalCompose, LocalFile, SaveFn, run, run_compose, run_demo,
-    run_demo_with, run_docker, run_simulation, run_ssh,
+    AppWorkspace, ComposeActions, DockerActions, LocalCompose, LocalFile, SaveFn, run, run_app,
+    run_compose, run_demo, run_demo_with, run_docker, run_simulation, run_ssh,
 };
+pub use stacks::{CreateLocalStackRequest, OpenedLocalStack, SiblingFileCreated, StackHost};
 
 // UI actions share the upper end of the ID space. Log subscriptions count up from 1.
 fn next_command_id() -> dockyard_core::CommandId {
@@ -244,6 +251,57 @@ pub(crate) fn filter_style(_: &iced::Theme, status: text_input::Status) -> text_
     }
 }
 
+pub(crate) fn checkbox_style(
+    _: &iced::Theme,
+    status: iced::widget::checkbox::Status,
+) -> iced::widget::checkbox::Style {
+    use iced::widget::checkbox::{Status, Style};
+    match status {
+        Status::Active { is_checked } | Status::Hovered { is_checked } => {
+            let hovered = matches!(status, Status::Hovered { .. });
+            Style {
+                background: color(if is_checked {
+                    if hovered {
+                        T.bg.accent_button_hover
+                    } else {
+                        T.bg.accent_button
+                    }
+                } else {
+                    T.bg.editor
+                })
+                .into(),
+                icon_color: color(T.text.on_accent),
+                border: iced::Border {
+                    color: color(if is_checked {
+                        if hovered {
+                            T.bg.accent_button_hover
+                        } else {
+                            T.bg.accent_button
+                        }
+                    } else if hovered {
+                        T.border.accent
+                    } else {
+                        T.border.button
+                    }),
+                    width: 1.0,
+                    radius: T.sizes.unit.into(),
+                },
+                text_color: Some(color(T.text.primary)),
+            }
+        }
+        Status::Disabled { is_checked } => Style {
+            background: color(if is_checked { T.bg.active } else { T.bg.panel }).into(),
+            icon_color: color(T.text.muted),
+            border: iced::Border {
+                color: color(T.border.divider),
+                width: 1.0,
+                radius: T.sizes.unit.into(),
+            },
+            text_color: Some(color(T.text.muted)),
+        },
+    }
+}
+
 fn clear_filter<'a, M: Clone + 'a>(message: M) -> iced::Element<'a, M> {
     tooltip(
         button(text("×").size(T.fonts.ui_size))
@@ -254,4 +312,148 @@ fn clear_filter<'a, M: Clone + 'a>(message: M) -> iced::Element<'a, M> {
         tooltip::Position::Bottom,
     )
     .into()
+}
+
+pub(crate) fn click_anchor<'a, M: 'a>(
+    content: impl Into<iced::Element<'a, M>>,
+    on_press: impl Fn(iced::Rectangle) -> M + 'a,
+) -> iced::Element<'a, M> {
+    ClickAnchor {
+        content: content.into(),
+        on_press: Box::new(on_press),
+    }
+    .into()
+}
+
+struct ClickAnchor<'a, M> {
+    content: iced::Element<'a, M>,
+    on_press: Box<dyn Fn(iced::Rectangle) -> M + 'a>,
+}
+
+impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for ClickAnchor<'_, M> {
+    fn children(&self) -> Vec<iced::advanced::widget::Tree> {
+        vec![iced::advanced::widget::Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut iced::advanced::widget::Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> iced::Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        renderer: &iced::Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        event: &iced::Event,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, M>,
+        viewport: &iced::Rectangle,
+    ) {
+        if matches!(
+            event,
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left))
+        ) && cursor.is_over(layout.bounds())
+        {
+            shell.publish((self.on_press)(layout.bounds()));
+        }
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+        renderer: &iced::Renderer,
+    ) -> iced::mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &iced::Rectangle,
+        translation: iced::Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, M, iced::Theme, iced::Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+impl<'a, M: 'a> From<ClickAnchor<'a, M>> for iced::Element<'a, M> {
+    fn from(anchor: ClickAnchor<'a, M>) -> Self {
+        iced::Element::new(anchor)
+    }
 }

@@ -10,14 +10,17 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 
 use crate::backend::Backend;
-use crate::command::{Command, CommandEnvelope, ProjectRef};
+use crate::command::{Command, CommandEnvelope, ProjectRef, RemoteComposeAction};
 use crate::event::{
-    BackendError, BackendEvent, ConnState, ContainerEntry, ContainerEntryKind, ContainerFile,
-    ContainerFilesResponse, ContainerListing, EventSink, LifecycleEvent, LogLine, ResourceSnapshot,
-    SinkClosed, StatsSample,
+    BackendError, BackendEvent, ComposeFile, ConnState, ContainerEntry, ContainerEntryKind,
+    ContainerFile, ContainerFilesResponse, ContainerListing, EventSink, LifecycleEvent, LogLine,
+    ResourceSnapshot, SinkClosed, StatsSample,
 };
 use crate::health::Health;
 use crate::ids::{BackendId, CommandId, ExecSessionId, ResourceId, ResourceKind};
+use crate::stack::{
+    is_allowed_compose_filename, is_allowed_sibling_filename, validate_stack_project_name,
+};
 
 const MOCKUP_JSON: &str = include_str!("../fixtures/mockup.json");
 
@@ -79,6 +82,61 @@ pub struct FakeBackend {
     id: BackendId,
     data: FakeBackendData,
     opts: FakeOptions,
+}
+
+#[derive(Clone, Default)]
+struct FakeStackEntry {
+    workdir: String,
+    /// `(full_path, content)`
+    files: Vec<(String, String)>,
+    /// Synthetic template snapshots for stacks created via `CreateRemoteStack`.
+    template: Vec<ResourceSnapshot>,
+}
+
+#[derive(Default)]
+struct FakeStackStore {
+    stacks: HashMap<String, FakeStackEntry>,
+}
+
+impl FakeStackStore {
+    fn seed(backend: &BackendId, resources: &[ResourceSnapshot]) -> Self {
+        let mut stacks = HashMap::new();
+        for project in resources
+            .iter()
+            .filter(|r| r.id.kind == ResourceKind::ComposeProject && r.id.backend == *backend)
+        {
+            let workdir = format!("/app/data/stacks/{}", project.name);
+            let mut yaml = String::from("services:\n");
+            let services: Vec<_> = resources
+                .iter()
+                .filter(|r| {
+                    r.id.kind == ResourceKind::ComposeService
+                        && r.parent.as_ref() == Some(&project.id)
+                })
+                .collect();
+            if services.is_empty() {
+                yaml.push_str("  app:\n    image: alpine:3.20\n");
+            } else {
+                for svc in &services {
+                    let image = svc
+                        .detail
+                        .get("image")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("alpine:3.20");
+                    yaml.push_str(&format!("  {}:\n    image: {image}\n", svc.name));
+                }
+            }
+            stacks.insert(
+                project.name.clone(),
+                FakeStackEntry {
+                    workdir: workdir.clone(),
+                    files: vec![(format!("{workdir}/compose.yaml"), yaml)],
+                    template: Vec::new(),
+                },
+            );
+        }
+        Self { stacks }
+    }
 }
 
 impl FakeBackend {
@@ -145,14 +203,136 @@ impl FakeBackend {
     fn apply_command(
         &self,
         state: &mut HashMap<ResourceId, ResourceSnapshot>,
+        stacks: &mut FakeStackStore,
         cmd_id: CommandId,
         cmd: &Command,
     ) -> Result<Vec<BackendEvent>, BackendError> {
         match cmd {
             Command::ComposeUp(project, services) => {
-                return self.compose_up(state, cmd_id, project, services);
+                return self.compose_up(state, stacks, cmd_id, project, services);
             }
-            Command::ComposeDown(project) => return self.compose_down(state, cmd_id, project),
+            Command::ComposeDown(project) => {
+                return self.compose_down(state, stacks, cmd_id, project, false);
+            }
+            Command::ComposeDownVolumes(project) => {
+                return self.compose_down(state, stacks, cmd_id, project, true);
+            }
+            Command::ComposePull(project) => {
+                return self.compose_pull(state, stacks, cmd_id, project);
+            }
+            Command::ComposeStart(project) => {
+                return self.compose_state_transition(state, stacks, cmd_id, project, false, false);
+            }
+            Command::ComposeStop(project) => {
+                return self.compose_state_transition(state, stacks, cmd_id, project, true, false);
+            }
+            Command::ComposeRestart(project) => {
+                return self.compose_state_transition(state, stacks, cmd_id, project, false, true);
+            }
+            Command::ReadCompose(project) => {
+                if project.kind != ResourceKind::ComposeProject {
+                    return Err(BackendError::Failed(
+                        "expected a Compose project resource".into(),
+                    ));
+                }
+                let Some(entry) = stacks.stacks.get(&project.key) else {
+                    return Err(BackendError::NotFound(project.clone()));
+                };
+                let files = entry
+                    .files
+                    .iter()
+                    .map(|(path, content)| ComposeFile {
+                        path: path.clone(),
+                        source: Ok(content.clone()),
+                    })
+                    .collect();
+                return Ok(vec![BackendEvent::ComposeFiles(cmd_id, files)]);
+            }
+            Command::WriteCompose(write) => {
+                let Some(entry) = stacks.stacks.get_mut(&write.project.key) else {
+                    return Err(BackendError::NotFound(write.project.clone()));
+                };
+                let Some((_, current)) = entry.files.iter_mut().find(|(p, _)| *p == write.path)
+                else {
+                    return Err(BackendError::Failed(
+                        "Compose file path is not part of this project".into(),
+                    ));
+                };
+                if *current != write.expected {
+                    return Err(BackendError::Failed(
+                        "Compose file changed on the host. Reload YAML before saving.".into(),
+                    ));
+                }
+                *current = write.content.clone();
+                return Ok(Vec::new());
+            }
+            Command::RemoteCompose(project, action) => {
+                let pref = ProjectRef {
+                    name: project.key.clone(),
+                    files: Vec::new(),
+                    workdir: Default::default(),
+                };
+                return match action {
+                    RemoteComposeAction::Up => self.compose_up(state, stacks, cmd_id, &pref, &[]),
+                    RemoteComposeAction::Recreate(service) => {
+                        self.compose_up(state, stacks, cmd_id, &pref, std::slice::from_ref(service))
+                    }
+                    RemoteComposeAction::Down => {
+                        self.compose_down(state, stacks, cmd_id, &pref, false)
+                    }
+                    RemoteComposeAction::DownVolumes => {
+                        self.compose_down(state, stacks, cmd_id, &pref, true)
+                    }
+                    RemoteComposeAction::Pull => self.compose_pull(state, stacks, cmd_id, &pref),
+                    RemoteComposeAction::Start => {
+                        self.compose_state_transition(state, stacks, cmd_id, &pref, false, false)
+                    }
+                    RemoteComposeAction::Stop => {
+                        self.compose_state_transition(state, stacks, cmd_id, &pref, true, false)
+                    }
+                    RemoteComposeAction::Restart => {
+                        self.compose_state_transition(state, stacks, cmd_id, &pref, false, true)
+                    }
+                };
+            }
+            Command::CreateRemoteStack(spec) => {
+                return self.create_remote_stack(state, stacks, cmd_id, spec);
+            }
+            Command::CreateRemoteStackFile(file) => {
+                if !is_allowed_sibling_filename(&file.filename) {
+                    return Err(BackendError::Failed(format!(
+                        "Disallowed sibling filename {:?}",
+                        file.filename
+                    )));
+                }
+                let Some(entry) = stacks.stacks.get_mut(&file.project.key) else {
+                    return Err(BackendError::NotFound(file.project.clone()));
+                };
+                let full_path =
+                    format!("{}/{}", entry.workdir.trim_end_matches('/'), file.filename);
+                if entry.files.iter().any(|(p, _)| *p == full_path) {
+                    return Err(BackendError::Failed(
+                        "File already exists on the remote host — refusing to overwrite".into(),
+                    ));
+                }
+                entry.files.push((full_path, file.content.clone()));
+                return Ok(Vec::new());
+            }
+            Command::DeleteRemoteStack(project) => {
+                if project.kind != ResourceKind::ComposeProject {
+                    return Err(BackendError::Failed(
+                        "expected a Compose project resource".into(),
+                    ));
+                }
+                let pref = ProjectRef {
+                    name: project.key.clone(),
+                    files: Vec::new(),
+                    workdir: Default::default(),
+                };
+                let events = self.compose_down(state, stacks, cmd_id, &pref, false)?;
+                stacks.stacks.remove(&project.key);
+                return Ok(events);
+            }
             Command::ListContainerDir(target, path) | Command::ReadContainerFile(target, path) => {
                 if target.kind != ResourceKind::Container {
                     return Err(BackendError::Unsupported(
@@ -253,18 +433,77 @@ impl FakeBackend {
         }
     }
 
+    fn project_template_resources<'a>(
+        &'a self,
+        stacks: &'a FakeStackStore,
+        name: &str,
+    ) -> Option<(
+        &'a ResourceSnapshot,
+        Vec<&'a ResourceSnapshot>,
+        Vec<&'a ResourceSnapshot>,
+    )> {
+        let from_data = self
+            .data
+            .resources
+            .iter()
+            .find(|r| r.id.kind == ResourceKind::ComposeProject && r.name == name);
+        if let Some(proj) = from_data {
+            let pid = &proj.id;
+            let services: Vec<_> = self
+                .data
+                .resources
+                .iter()
+                .filter(|r| {
+                    r.id.kind == ResourceKind::ComposeService && r.parent.as_ref() == Some(pid)
+                })
+                .collect();
+            let containers: Vec<_> = self
+                .data
+                .resources
+                .iter()
+                .filter(|r| {
+                    r.id.kind == ResourceKind::Container
+                        && r.parent
+                            .as_ref()
+                            .is_some_and(|svc| services.iter().any(|s| &s.id == svc))
+                })
+                .collect();
+            return Some((proj, services, containers));
+        }
+        let custom = stacks.stacks.get(name)?;
+        let proj = custom
+            .template
+            .iter()
+            .find(|r| r.id.kind == ResourceKind::ComposeProject)?;
+        let pid = &proj.id;
+        let services: Vec<_> = custom
+            .template
+            .iter()
+            .filter(|r| r.id.kind == ResourceKind::ComposeService && r.parent.as_ref() == Some(pid))
+            .collect();
+        let containers: Vec<_> = custom
+            .template
+            .iter()
+            .filter(|r| {
+                r.id.kind == ResourceKind::Container
+                    && r.parent
+                        .as_ref()
+                        .is_some_and(|svc| services.iter().any(|s| &s.id == svc))
+            })
+            .collect();
+        Some((proj, services, containers))
+    }
+
     fn compose_up(
         &self,
         state: &mut HashMap<ResourceId, ResourceSnapshot>,
+        stacks: &FakeStackStore,
         cmd_id: CommandId,
         project: &ProjectRef,
         requested: &[String],
     ) -> Result<Vec<BackendEvent>, BackendError> {
-        let project_template = self
-            .data
-            .resources
-            .iter()
-            .find(|r| r.id.kind == ResourceKind::ComposeProject && r.name == project.name)
+        let (project_template, services, all_containers) = self
+            .project_template_resources(stacks, &project.name)
             .ok_or_else(|| {
                 BackendError::NotFound(ResourceId::new(
                     &self.id,
@@ -273,14 +512,6 @@ impl FakeBackend {
                 ))
             })?;
         let project_id = project_template.id.clone();
-        let services: Vec<_> = self
-            .data
-            .resources
-            .iter()
-            .filter(|r| {
-                r.id.kind == ResourceKind::ComposeService && r.parent.as_ref() == Some(&project_id)
-            })
-            .collect();
 
         let selected: Vec<_> = if requested.is_empty() {
             services.clone()
@@ -330,14 +561,10 @@ impl FakeBackend {
             service_snapshot.health = Health::Running;
             restored.push(service_snapshot);
             restored.extend(
-                self.data
-                    .resources
+                all_containers
                     .iter()
-                    .filter(|r| {
-                        r.id.kind == ResourceKind::Container
-                            && r.parent.as_ref() == Some(&service.id)
-                    })
-                    .cloned()
+                    .filter(|r| r.parent.as_ref() == Some(&service.id))
+                    .map(|&r| r.clone())
                     .map(|mut container| {
                         container.health = Health::Running;
                         set_detail(&mut container, "running", true.into());
@@ -395,21 +622,21 @@ impl FakeBackend {
                 ));
             }
         }
+        let _ = project_id;
         Ok(events)
     }
 
     fn compose_down(
         &self,
         state: &mut HashMap<ResourceId, ResourceSnapshot>,
+        stacks: &mut FakeStackStore,
         cmd_id: CommandId,
         project: &ProjectRef,
+        remove_volumes: bool,
     ) -> Result<Vec<BackendEvent>, BackendError> {
         let project_id = self
-            .data
-            .resources
-            .iter()
-            .find(|r| r.id.kind == ResourceKind::ComposeProject && r.name == project.name)
-            .map(|r| r.id.clone())
+            .project_template_resources(stacks, &project.name)
+            .map(|(p, _, _)| p.id.clone())
             .ok_or_else(|| {
                 BackendError::NotFound(ResourceId::new(
                     &self.id,
@@ -418,7 +645,19 @@ impl FakeBackend {
                 ))
             })?;
         if !state.contains_key(&project_id) {
-            return Ok(Vec::new());
+            let cli_out = if remove_volumes {
+                format!(
+                    "[+] Running 1/1\n \u{2714} Volume {}_data  Removed\n",
+                    project.name
+                )
+            } else {
+                String::new()
+            };
+            return Ok(if cli_out.is_empty() {
+                Vec::new()
+            } else {
+                vec![BackendEvent::CommandOutput(cmd_id, cli_out.into_bytes())]
+            });
         }
         let mut containers: Vec<String> = state
             .values()
@@ -432,7 +671,7 @@ impl FakeBackend {
             .map(|s| s.name.clone())
             .collect();
         containers.sort();
-        let total = containers.len() + 1;
+        let total = containers.len() + 1 + usize::from(remove_volumes);
         let mut cli_out = format!("[+] Running {total}/{total}\n");
         for name in containers {
             cli_out.push_str(&format!(" \u{2714} Container {name}  Removed\n"));
@@ -441,9 +680,253 @@ impl FakeBackend {
             " \u{2714} Network {}_default  Removed\n",
             project.name
         ));
+        if remove_volumes {
+            cli_out.push_str(&format!(
+                " \u{2714} Volume {}_data  Removed\n",
+                project.name
+            ));
+        }
         let mut events = vec![BackendEvent::CommandOutput(cmd_id, cli_out.into_bytes())];
-        events.extend(self.apply_command(state, cmd_id, &Command::Remove(project_id))?);
+        events.extend(self.apply_command(state, stacks, cmd_id, &Command::Remove(project_id))?);
         Ok(events)
+    }
+
+    fn compose_pull(
+        &self,
+        state: &HashMap<ResourceId, ResourceSnapshot>,
+        stacks: &FakeStackStore,
+        cmd_id: CommandId,
+        project: &ProjectRef,
+    ) -> Result<Vec<BackendEvent>, BackendError> {
+        let (_, services, _) = self
+            .project_template_resources(stacks, &project.name)
+            .ok_or_else(|| {
+                BackendError::NotFound(ResourceId::new(
+                    &self.id,
+                    ResourceKind::ComposeProject,
+                    &project.name,
+                ))
+            })?;
+        let mut cli_out = format!(
+            "[+] Pulling {}/{} (simulated)\n",
+            services.len(),
+            services.len()
+        );
+        for svc in services {
+            cli_out.push_str(&format!(" \u{2714} {} Pulled\n", svc.name));
+        }
+        let _ = state;
+        Ok(vec![BackendEvent::CommandOutput(
+            cmd_id,
+            cli_out.into_bytes(),
+        )])
+    }
+
+    fn compose_state_transition(
+        &self,
+        state: &mut HashMap<ResourceId, ResourceSnapshot>,
+        stacks: &FakeStackStore,
+        cmd_id: CommandId,
+        project: &ProjectRef,
+        stop: bool,
+        restart: bool,
+    ) -> Result<Vec<BackendEvent>, BackendError> {
+        let (proj_tpl, _, _) = self
+            .project_template_resources(stacks, &project.name)
+            .ok_or_else(|| {
+                BackendError::NotFound(ResourceId::new(
+                    &self.id,
+                    ResourceKind::ComposeProject,
+                    &project.name,
+                ))
+            })?;
+        let project_id = proj_tpl.id.clone();
+        if !state.contains_key(&project_id) {
+            return Err(BackendError::Failed(format!(
+                "Project {} has no created containers",
+                project.name
+            )));
+        }
+        let service_ids: Vec<ResourceId> = state
+            .values()
+            .filter(|s| {
+                s.id.kind == ResourceKind::ComposeService && s.parent.as_ref() == Some(&project_id)
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        let container_ids: Vec<ResourceId> = state
+            .values()
+            .filter(|s| {
+                s.id.kind == ResourceKind::Container
+                    && s.parent.as_ref().is_some_and(|p| service_ids.contains(p))
+            })
+            .map(|s| s.id.clone())
+            .collect();
+
+        let next_health = if stop {
+            Health::Exited {
+                code: 0,
+                oom: false,
+            }
+        } else {
+            Health::Running
+        };
+        let action_word = if stop {
+            "Stopped"
+        } else if restart {
+            "Restarted"
+        } else {
+            "Started"
+        };
+        let mut cli_out = format!("[+] Running {total}/{total}\n", total = container_ids.len());
+        let mut events = Vec::new();
+        for cid in &container_ids {
+            if let Some(c) = state.get_mut(cid) {
+                c.health = next_health.clone();
+                set_detail(c, "running", (!stop).into());
+                if !stop {
+                    set_detail(c, "exit_code", 0.into());
+                }
+                cli_out.push_str(&format!(" \u{2714} Container {}  {action_word}\n", c.name));
+                events.push(BackendEvent::Upsert(c.clone()));
+            }
+        }
+        for sid in &service_ids {
+            if let Some(s) = state.get_mut(sid) {
+                s.health = next_health.clone();
+                events.push(BackendEvent::Upsert(s.clone()));
+            }
+        }
+        if let Some(p) = state.get_mut(&project_id) {
+            p.health = if stop {
+                Health::Degraded {
+                    ready: 0,
+                    want: service_ids.len() as u32,
+                }
+            } else {
+                Health::Running
+            };
+            events.push(BackendEvent::Upsert(p.clone()));
+        }
+        events.insert(0, BackendEvent::CommandOutput(cmd_id, cli_out.into_bytes()));
+        Ok(events)
+    }
+
+    fn create_remote_stack(
+        &self,
+        state: &mut HashMap<ResourceId, ResourceSnapshot>,
+        stacks: &mut FakeStackStore,
+        cmd_id: CommandId,
+        spec: &crate::command::RemoteStackSpec,
+    ) -> Result<Vec<BackendEvent>, BackendError> {
+        validate_stack_project_name(&spec.project).map_err(BackendError::Failed)?;
+        if !spec.workdir.starts_with('/') || spec.workdir == "/" || spec.workdir.contains("..") {
+            return Err(BackendError::Failed(
+                "Stack workdir must be an absolute non-root path".into(),
+            ));
+        }
+        if !is_allowed_compose_filename(&spec.compose_file) {
+            return Err(BackendError::Failed(format!(
+                "Disallowed Compose filename {:?}",
+                spec.compose_file
+            )));
+        }
+        if spec.compose_content.trim().is_empty() {
+            return Err(BackendError::Failed("Compose YAML cannot be empty".into()));
+        }
+        if stacks.stacks.contains_key(&spec.project) {
+            return Err(BackendError::Failed(
+                "Stack already exists — refusing to overwrite".into(),
+            ));
+        }
+        let base = spec.workdir.trim_end_matches('/');
+        let compose_path = format!("{base}/{}", spec.compose_file);
+        let mut files = vec![(compose_path.clone(), spec.compose_content.clone())];
+        if let Some(env_text) = &spec.env_content {
+            files.push((format!("{base}/.env"), env_text.clone()));
+        }
+
+        let proj_id = ResourceId::new(&self.id, ResourceKind::ComposeProject, &spec.project);
+        let svc_id = ResourceId::new(
+            &self.id,
+            ResourceKind::ComposeService,
+            format!("{}/app", spec.project),
+        );
+        let ctr_id = ResourceId::new(
+            &self.id,
+            ResourceKind::Container,
+            format!("fake-{}-app-1", spec.project),
+        );
+        let mut svc_labels = std::collections::BTreeMap::new();
+        svc_labels.insert(
+            "com.docker.compose.project.config_files".to_owned(),
+            compose_path,
+        );
+        svc_labels.insert(
+            "com.docker.compose.project.working_dir".to_owned(),
+            spec.workdir.clone(),
+        );
+        let template = vec![
+            ResourceSnapshot {
+                id: proj_id,
+                parent: None,
+                name: spec.project.clone(),
+                health: Health::Running,
+                labels: Default::default(),
+                detail: serde_json::json!({ "working_dir": spec.workdir }),
+            },
+            ResourceSnapshot {
+                id: svc_id.clone(),
+                parent: Some(ResourceId::new(
+                    &self.id,
+                    ResourceKind::ComposeProject,
+                    &spec.project,
+                )),
+                name: "app".into(),
+                health: Health::Running,
+                labels: svc_labels,
+                detail: serde_json::json!({ "image": "alpine:3.20" }),
+            },
+            ResourceSnapshot {
+                id: ctr_id,
+                parent: Some(svc_id),
+                name: format!("{}-app-1", spec.project),
+                health: Health::Running,
+                labels: Default::default(),
+                detail: serde_json::json!({
+                    "image": "alpine:3.20",
+                    "running": true,
+                    "restart_count": 0,
+                    "exit_code": 0,
+                }),
+            },
+        ];
+
+        stacks.stacks.insert(
+            spec.project.clone(),
+            FakeStackEntry {
+                workdir: spec.workdir.clone(),
+                files,
+                template,
+            },
+        );
+        if spec.start_after_create {
+            let pref = ProjectRef {
+                name: spec.project.clone(),
+                files: Vec::new(),
+                workdir: Default::default(),
+            };
+            self.compose_up(state, stacks, cmd_id, &pref, &[])
+        } else {
+            Ok(vec![BackendEvent::CommandOutput(
+                cmd_id,
+                format!(
+                    "Created remote stack {} at {}\n",
+                    spec.project, spec.workdir
+                )
+                .into_bytes(),
+            )])
+        }
     }
 
     fn tick_samples(
@@ -848,6 +1331,7 @@ impl Backend for FakeBackend {
             .map(|period| tokio::time::interval_at(tokio::time::Instant::now() + period, period));
         let mut n: u64 = 0;
         let mut shells: HashMap<ExecSessionId, FakeShell> = HashMap::new();
+        let mut stacks = FakeStackStore::seed(&self.id, &self.data.resources);
         loop {
             tokio::select! {
                 cmd = commands.recv() => {
@@ -856,7 +1340,7 @@ impl Backend for FakeBackend {
                         if !handle_shell_command(self, &env, &state, &events, &mut shells).await { return; }
                         continue;
                     }
-                    let result = self.apply_command(&mut state, env.id, &env.cmd);
+                    let result = self.apply_command(&mut state, &mut stacks, env.id, &env.cmd);
                     let done = match result {
                         Ok(evs) => {
                             for ev in evs {
@@ -1908,5 +2392,171 @@ mod tests {
             .take_container_files(id)
             .expect("ContainerFiles response must be stored before CommandDone");
         assert!(matches!(response, ContainerFilesResponse::Listing(_)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stack_lifecycle_and_remote_stack_crud_work_in_fake_backend() {
+        let h = harness(FakeOptions::default()).await;
+        let dev = rid(&docker(), ResourceKind::ComposeProject, "dev-stack");
+
+        // Local Pull / Stop / Start / Restart / DownVolumes on fixture stack.
+        h.store.watch_command_output(CommandId(100));
+        h.send(
+            &docker(),
+            100,
+            Command::ComposePull(project_ref("dev-stack")),
+        )
+        .await;
+        assert_eq!(h.store.command_result(CommandId(100)), Some(Ok(())));
+        let pull_out =
+            String::from_utf8(h.store.take_command_output(CommandId(100)).unwrap()).unwrap();
+        assert!(pull_out.contains("Pulled"));
+
+        h.send(
+            &docker(),
+            101,
+            Command::ComposeStop(project_ref("dev-stack")),
+        )
+        .await;
+        assert_eq!(h.store.command_result(CommandId(101)), Some(Ok(())));
+        let api = rid(&docker(), ResourceKind::Container, "fc40fd8b1bfd");
+        assert!(matches!(
+            h.store.get(&api).unwrap().health,
+            Health::Exited { .. }
+        ));
+
+        h.send(
+            &docker(),
+            102,
+            Command::ComposeStart(project_ref("dev-stack")),
+        )
+        .await;
+        assert_eq!(h.store.command_result(CommandId(102)), Some(Ok(())));
+        assert_eq!(h.store.get(&api).unwrap().health, Health::Running);
+
+        h.send(
+            &docker(),
+            103,
+            Command::ComposeRestart(project_ref("dev-stack")),
+        )
+        .await;
+        assert_eq!(h.store.command_result(CommandId(103)), Some(Ok(())));
+        assert_eq!(h.store.get(&api).unwrap().health, Health::Running);
+
+        // ReadCompose & WriteCompose on seeded fixture stack.
+        h.store.watch_compose(CommandId(104));
+        h.send(&docker(), 104, Command::ReadCompose(dev.clone()))
+            .await;
+        assert_eq!(h.store.command_result(CommandId(104)), Some(Ok(())));
+        let files = h.store.take_compose(CommandId(104));
+        assert_eq!(files.len(), 1);
+        let original = files[0].source.as_ref().unwrap().clone();
+
+        h.send(
+            &docker(),
+            105,
+            Command::WriteCompose(crate::command::ComposeWrite {
+                project: dev.clone(),
+                path: files[0].path.clone(),
+                expected: original.clone(),
+                content: format!("{original}# edited\n"),
+            }),
+        )
+        .await;
+        assert_eq!(h.store.command_result(CommandId(105)), Some(Ok(())));
+
+        // Conflict check rejects stale baseline.
+        h.send(
+            &docker(),
+            106,
+            Command::WriteCompose(crate::command::ComposeWrite {
+                project: dev,
+                path: files[0].path.clone(),
+                expected: original,
+                content: "stale".into(),
+            }),
+        )
+        .await;
+        assert!(matches!(
+            h.store.command_result(CommandId(106)),
+            Some(Err(BackendError::Failed(_)))
+        ));
+
+        // CreateRemoteStack + refuse duplicate.
+        let spec = crate::command::RemoteStackSpec {
+            project: "new-stack".into(),
+            workdir: "/app/data/stacks/new-stack".into(),
+            compose_file: "compose.yaml".into(),
+            compose_content: "services:\n  app:\n    image: alpine:3.20\n".into(),
+            env_content: Some("FOO=bar\n".into()),
+            start_after_create: true,
+        };
+        h.send(&docker(), 107, Command::CreateRemoteStack(spec.clone()))
+            .await;
+        assert_eq!(h.store.command_result(CommandId(107)), Some(Ok(())));
+        let new_proj = rid(&docker(), ResourceKind::ComposeProject, "new-stack");
+        assert!(h.store.get(&new_proj).is_some());
+
+        h.send(&docker(), 108, Command::CreateRemoteStack(spec))
+            .await;
+        assert!(matches!(
+            h.store.command_result(CommandId(108)),
+            Some(Err(BackendError::Failed(msg))) if msg.contains("already exists")
+        ));
+
+        // CreateRemoteStackFile adds override file once and refuses duplicate.
+        h.send(
+            &docker(),
+            109,
+            Command::CreateRemoteStackFile(crate::command::RemoteStackFile {
+                project: new_proj.clone(),
+                filename: "compose.override.yaml".into(),
+                content: "services: {}\n".into(),
+            }),
+        )
+        .await;
+        assert_eq!(h.store.command_result(CommandId(109)), Some(Ok(())));
+
+        h.send(
+            &docker(),
+            110,
+            Command::CreateRemoteStackFile(crate::command::RemoteStackFile {
+                project: new_proj.clone(),
+                filename: "compose.override.yaml".into(),
+                content: "services: {}\n".into(),
+            }),
+        )
+        .await;
+        assert!(matches!(
+            h.store.command_result(CommandId(110)),
+            Some(Err(BackendError::Failed(msg))) if msg.contains("already exists")
+        ));
+
+        // RemoteCompose stop + down --volumes + DeleteRemoteStack.
+        h.send(
+            &docker(),
+            111,
+            Command::RemoteCompose(new_proj.clone(), RemoteComposeAction::Stop),
+        )
+        .await;
+        assert_eq!(h.store.command_result(CommandId(111)), Some(Ok(())));
+
+        h.store.watch_command_output(CommandId(112));
+        h.send(&docker(), 112, Command::DeleteRemoteStack(new_proj.clone()))
+            .await;
+        assert_eq!(h.store.command_result(CommandId(112)), Some(Ok(())));
+        assert!(h.store.get(&new_proj).is_none());
+
+        h.store.watch_command_output(CommandId(113));
+        h.send(
+            &docker(),
+            113,
+            Command::ComposeDownVolumes(project_ref("dev-stack")),
+        )
+        .await;
+        assert_eq!(h.store.command_result(CommandId(113)), Some(Ok(())));
+        let dv_out =
+            String::from_utf8(h.store.take_command_output(CommandId(113)).unwrap()).unwrap();
+        assert!(dv_out.contains("Volume dev-stack_data  Removed"));
     }
 }

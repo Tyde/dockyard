@@ -709,7 +709,7 @@ impl Browser {
         .on_middle_release(Message::Noop)
         .on_scroll(|_| Message::Noop)
         .interaction(mouse::Interaction::Idle);
-        PointerShield::new(backdrop).into()
+        pointer_shield(backdrop)
     }
 
     fn breadcrumb(&self) -> Element<'_, Message> {
@@ -1279,19 +1279,23 @@ fn is_pointer_event(event: &Event) -> bool {
     matches!(event, Event::Mouse(_) | Event::Touch(_))
 }
 
-struct PointerShield<'a> {
-    content: Element<'a, Message>,
+pub(crate) fn pointer_shield<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    PointerShield::new(content).into()
 }
 
-impl<'a> PointerShield<'a> {
-    fn new(content: impl Into<Element<'a, Message>>) -> Self {
+struct PointerShield<'a, M> {
+    content: Element<'a, M>,
+}
+
+impl<'a, M> PointerShield<'a, M> {
+    fn new(content: impl Into<Element<'a, M>>) -> Self {
         Self {
             content: content.into(),
         }
     }
 }
 
-impl Widget<Message, iced::Theme, iced::Renderer> for PointerShield<'_> {
+impl<M> Widget<M, iced::Theme, iced::Renderer> for PointerShield<'_, M> {
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.content)]
     }
@@ -1335,7 +1339,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for PointerShield<'_> {
         cursor: mouse::Cursor,
         renderer: &iced::Renderer,
         clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, Message>,
+        shell: &mut Shell<'_, M>,
         viewport: &Rectangle,
     ) {
         self.content.as_widget_mut().update(
@@ -1408,7 +1412,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for PointerShield<'_> {
         renderer: &iced::Renderer,
         viewport: &Rectangle,
         translation: Vector,
-    ) -> Option<overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+    ) -> Option<overlay::Element<'b, M, iced::Theme, iced::Renderer>> {
         self.content.as_widget_mut().overlay(
             &mut tree.children[0],
             layout,
@@ -1419,8 +1423,8 @@ impl Widget<Message, iced::Theme, iced::Renderer> for PointerShield<'_> {
     }
 }
 
-impl<'a> From<PointerShield<'a>> for Element<'a, Message> {
-    fn from(shield: PointerShield<'a>) -> Self {
+impl<'a, M: 'a> From<PointerShield<'a, M>> for Element<'a, M> {
+    fn from(shield: PointerShield<'a, M>) -> Self {
         Element::new(shield)
     }
 }

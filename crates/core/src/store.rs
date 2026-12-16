@@ -442,6 +442,40 @@ impl Store {
         self.inner.read().connections.get(backend).cloned()
     }
 
+    /// Clears all state associated with `backend` and notifies subscribers.
+    pub fn clear_backend(&self, backend: &BackendId) {
+        {
+            let mut g = self.inner.write();
+            let ids: Vec<ResourceId> = g
+                .resources
+                .keys()
+                .filter(|id| id.backend == *backend)
+                .cloned()
+                .collect();
+            for rid in &ids {
+                g.resources.remove(rid);
+                g.first_seen.remove(rid);
+                g.children.remove(rid);
+                g.logs.remove(rid);
+                g.stats.remove(rid);
+                g.lifecycle.remove(rid);
+                g.tombstones.remove(rid);
+            }
+            g.tombstone_order.retain(|id| id.backend != *backend);
+            g.roots.remove(backend);
+            g.kinds.retain(|(b, _), _| b != backend);
+            g.children.retain(|parent, _| parent.backend != *backend);
+            g.connections.remove(backend);
+            g.compose.clear();
+            g.container_files.clear();
+            g.watched_container_files.clear();
+            g.command_output.clear();
+            g.exec.clear();
+            g.version += 1;
+        }
+        let _ = self.changes.send(StoreChange::Connection(backend.clone()));
+    }
+
     /// Log lines of one resource, oldest first.
     pub fn logs(&self, id: &ResourceId) -> Vec<LogLine> {
         let g = self.inner.read();
@@ -1466,5 +1500,53 @@ mod lifecycle_tests {
             ev(5, LifecycleKind::Die, Some(137)),
         ));
         assert_eq!(s.lifecycle(&id).len(), 1);
+    }
+
+    #[test]
+    fn clear_backend_removes_only_target_backend_and_notifies() {
+        let s = Store::new(StoreConfig::default());
+        let a = BackendId("docker:local".into());
+        let b = BackendId("docker:other".into());
+        let ca = ResourceId::new(&a, ResourceKind::Container, "c1");
+        let cb = ResourceId::new(&b, ResourceKind::Container, "c2");
+        s.apply(BackendEvent::Connection(
+            a.clone(),
+            ConnState::Connected {
+                server: "Docker".into(),
+                version: "27.0".into(),
+            },
+        ));
+        s.apply(BackendEvent::Connection(
+            b.clone(),
+            ConnState::Connected {
+                server: "Docker".into(),
+                version: "27.0".into(),
+            },
+        ));
+        s.apply(BackendEvent::Upsert(snap(&ca)));
+        s.apply(BackendEvent::Upsert(snap(&cb)));
+        s.apply(BackendEvent::Log(
+            ca.clone(),
+            LogLine {
+                at: jiff::Timestamp::UNIX_EPOCH,
+                stream: crate::event::LogStream::Stdout,
+                level: crate::event::LogLevel::Info,
+                tag: None,
+                text: "hello".into(),
+            },
+        ));
+
+        let mut rx = s.subscribe();
+        s.clear_backend(&a);
+
+        assert!(s.get(&ca).is_none());
+        assert!(s.roots(&a).is_empty());
+        assert!(s.by_kind(&a, ResourceKind::Container).is_empty());
+        assert!(s.logs(&ca).is_empty());
+        assert!(s.connection(&a).is_none());
+
+        assert!(s.get(&cb).is_some());
+        assert!(s.connection(&b).is_some());
+        assert_eq!(rx.try_recv().unwrap(), StoreChange::Connection(a));
     }
 }

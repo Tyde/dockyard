@@ -1,12 +1,14 @@
 //! Own the backend runtime for the lifetime of the native window.
+mod connections;
 mod options;
 use anyhow::{Context, Result};
 use dockyard_core::{
-    Backend, BackendId, Command, CommandEnvelope, CommandId, EventSink, FakeBackend, FakeOptions,
-    LogOpts, ResourceKind, Store, StoreChange, pump,
+    BackendId, Command, CommandEnvelope, CommandId, LogOpts, ProjectRef, ResourceKind, Store,
+    StoreChange, default_connections_path, default_recent_stacks_path,
 };
 use std::collections::HashMap;
-use tokio::sync::{broadcast, mpsc};
+use std::sync::Arc;
+use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
 fn main() -> Result<()> {
@@ -16,214 +18,114 @@ fn main() -> Result<()> {
         )
         .init();
     let options = options::parse(std::env::args_os().skip(1))?;
-    if options.fake {
-        let backend = FakeBackend::mockup(FakeOptions::default())
-            .into_iter()
-            .find(|b| b.id().0.starts_with("docker:"))
-            .context("missing Docker fixture")?
-            .with_recent_times(jiff::Timestamp::now());
-        run(backend, options, None)
-    } else {
-        use dockyard_docker::DockerBackend;
-        // Pin both clients to one resolved endpoint even if the CLI context
-        // changes while the window is open. Keep normal disconnected handling.
-        let backend = options
-            .host
-            .as_deref()
-            .map(DockerBackend::at)
-            .unwrap_or_default();
-        let host = backend.host().map(str::to_owned);
-        run(backend, options, host)
-    }
+    run(options)
 }
 
-fn run(
-    backend: impl Backend + 'static,
-    options: options::Options,
-    host: Option<String>,
-) -> Result<()> {
-    let file = options
+fn remote_provider(project: String) -> Arc<dyn dockyard_ui::Provider> {
+    Arc::new(dockyard_compose::Services::new(Some(project), None))
+}
+
+fn fake_remote_provider(project: String) -> Arc<dyn dockyard_ui::Provider> {
+    Arc::new(dockyard_compose::Services::new(Some(project), None).with_fake_registry(true))
+}
+
+fn run(options: options::Options) -> Result<()> {
+    let loaded = options
         .compose
-        .map(|path| -> Result<_> {
-            let source = std::fs::read_to_string(&path)
-                .with_context(|| format!("opening Compose file {}", path.display()))?;
-            let name = path
-                .file_name()
-                .context("missing file name")?
-                .to_string_lossy()
-                .into_owned();
-            let absolute = path
-                .canonicalize()
-                .with_context(|| format!("resolving {}", path.display()))?;
-            let workdir = absolute
-                .parent()
-                .context("missing Compose directory")?
-                .to_owned();
-            let fallback = workdir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(str::to_owned);
-            let services = dockyard_compose::Services::new(options.project_name, fallback)
-                .with_fake_registry(options.fake);
-            let project = services
-                .project_name(&source)
-                .filter(|name| dockyard_compose::valid_project_name(name))
-                .map(|name| dockyard_core::ProjectRef {
-                    name,
-                    files: vec![absolute.clone()],
-                    workdir,
-                });
-            Ok((name, absolute, source, services, project))
+        .as_deref()
+        .map(|path| {
+            connections::load_local_compose(path, options.project_name.clone(), options.fake)
         })
-        .transpose()?;
+        .transpose()
+        .map_err(|err| anyhow::anyhow!(err))?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     let store = Store::new(Default::default());
-    let (sink, rx) = EventSink::channel(4096);
-    let (commands, crx) = mpsc::channel(64);
-    let id = backend.id();
-    // Fixture logs are already supplied by FakeBackend.
-    if !options.fake {
-        rt.spawn(follow_containers(
-            store.clone(),
-            id.clone(),
-            commands.clone(),
-        ));
-    }
-    rt.spawn(pump(store.clone(), rx));
-    let backend_sink = sink.clone();
-    rt.spawn(async move { backend.run(backend_sink, crx).await });
-    let docker = dockyard_ui::DockerActions {
-        commands: commands.clone(),
-        endpoint: host.clone().unwrap_or_else(|| {
-            if options.fake {
-                "Fixture".into()
-            } else {
-                id.0.clone()
+
+    let (local_compose_ui, compose_providers, local_compose_spec, fake_project, examples) =
+        match loaded {
+            Some((opened, spec)) => {
+                let fake_proj = spec.as_ref().map(|s| s.project.clone()).or_else(|| {
+                    Some(ProjectRef {
+                        name: opened.project_name.clone(),
+                        files: vec![opened.compose_path.clone()],
+                        workdir: opened.workdir.clone(),
+                    })
+                });
+                (
+                    Some(opened.compose),
+                    opened.providers,
+                    spec,
+                    fake_proj,
+                    false,
+                )
             }
-        }),
-        fake: options.fake,
+            None if options.fake => (
+                None,
+                vec![Arc::new(dockyard_compose::DemoServices) as Arc<dyn dockyard_ui::Provider>],
+                None,
+                Some(ProjectRef {
+                    name: "dev-stack".into(),
+                    files: vec![],
+                    workdir: Default::default(),
+                }),
+                true,
+            ),
+            None => (None, Vec::new(), None, None, false),
+        };
+
+    let (connection_host, stack_host, switched): (
+        Arc<dyn dockyard_ui::ConnectionHost>,
+        Arc<dyn dockyard_ui::StackHost>,
+        dockyard_ui::SwitchedBackend,
+    ) = if options.fake {
+        let (host, switched) = connections::FakeConnectionHost::boot(
+            rt.handle().clone(),
+            store.clone(),
+            fake_project,
+        )?;
+        (host.clone(), host, switched)
+    } else {
+        let env_host = std::env::var("DOCKER_HOST")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let (host, switched) = connections::LiveConnectionHost::boot(
+            rt.handle().clone(),
+            store.clone(),
+            default_connections_path(),
+            default_recent_stacks_path(),
+            options.host,
+            env_host,
+            local_compose_spec,
+        )?;
+        (host.clone(), host, switched)
     };
-    match file {
-        Some((name, absolute, source, services, project)) => {
-            let workdir = absolute
-                .parent()
-                .map(std::path::Path::to_path_buf)
-                .unwrap_or_default();
-            let extra_candidates = discover_local_env_files(&workdir, &source);
-            let (actions, save, extra_files) = match project {
-                Some(project) => {
-                    if options.fake {
-                        let extra_files = extra_candidates
-                            .into_iter()
-                            .map(|(rel_name, _, env_src)| dockyard_ui::LocalFile {
-                                name: rel_name,
-                                source: env_src,
-                                save: None,
-                            })
-                            .collect();
-                        (
-                            Some(dockyard_ui::ComposeActions {
-                                project,
-                                commands,
-                                endpoint: "Fixture".to_owned(),
-                            }),
-                            None,
-                            extra_files,
-                        )
-                    } else if let Some(host) = host {
-                        let (tx, rx) = mpsc::channel(1);
-                        let tracked = dockyard_compose::TrackedFile::new(absolute, source.clone());
-                        let session = dockyard_compose::Session {
-                            backend: id.clone(),
-                            host: host.clone(),
-                            project: project.clone(),
-                            file: tracked.clone(),
-                        };
-                        rt.spawn(dockyard_compose::run(session, store.clone(), sink, rx));
-                        let save: dockyard_ui::SaveFn =
-                            std::sync::Arc::new(move |text: &str| tracked.save(text));
-                        let extra_files = extra_candidates
-                            .into_iter()
-                            .map(|(rel_name, env_path, env_src)| {
-                                let tracked_env =
-                                    dockyard_compose::TrackedFile::new(env_path, env_src.clone());
-                                let save_env: dockyard_ui::SaveFn =
-                                    std::sync::Arc::new(move |text: &str| tracked_env.save(text));
-                                dockyard_ui::LocalFile {
-                                    name: rel_name,
-                                    source: env_src,
-                                    save: Some(save_env),
-                                }
-                            })
-                            .collect();
-                        (
-                            Some(dockyard_ui::ComposeActions {
-                                project,
-                                commands: tx,
-                                endpoint: host,
-                            }),
-                            Some(save),
-                            extra_files,
-                        )
-                    } else {
-                        let extra_files = extra_candidates
-                            .into_iter()
-                            .map(|(rel_name, _, env_src)| dockyard_ui::LocalFile {
-                                name: rel_name,
-                                source: env_src,
-                                save: None,
-                            })
-                            .collect();
-                        (None, None, extra_files)
-                    }
-                }
-                None => {
-                    let extra_files = extra_candidates
-                        .into_iter()
-                        .map(|(rel_name, _, env_src)| dockyard_ui::LocalFile {
-                            name: rel_name,
-                            source: env_src,
-                            save: None,
-                        })
-                        .collect();
-                    (None, None, extra_files)
-                }
-            };
-            dockyard_ui::run_compose(
-                store,
-                id,
-                dockyard_ui::LocalCompose {
-                    name,
-                    source,
-                    save,
-                    extra_files,
-                },
-                vec![std::sync::Arc::new(services)],
-                docker,
-                actions,
-            )
-        }
-        None if docker.endpoint.starts_with("ssh://") => {
-            dockyard_ui::run_ssh(store, id, docker, |project| {
-                std::sync::Arc::new(dockyard_compose::Services::new(Some(project), None))
-            })
-        }
-        None if !options.fake => dockyard_ui::run_docker(store, id, docker),
-        None => dockyard_ui::run_simulation(
-            store,
-            id,
-            vec![std::sync::Arc::new(dockyard_compose::DemoServices)],
-            commands,
-        ),
-    }
+
+    dockyard_ui::run_app(dockyard_ui::AppWorkspace {
+        store,
+        backend: switched.backend,
+        docker: switched.docker,
+        compose: local_compose_ui,
+        compose_providers,
+        compose_actions: switched.compose_actions,
+        remote_compose: switched.remote_compose,
+        remote_provider: Some(if options.fake {
+            fake_remote_provider
+        } else {
+            remote_provider
+        }),
+        examples,
+        profile: Some(switched.profile),
+        connections: connection_host,
+        stacks: Some(stack_host),
+    })
     .context("opening Dockyard")
 }
 
 /// Keep a combined stream available while the user changes local filters.
 /// Docker cancels its workers on removal or session shutdown.
-async fn follow_containers(
+pub(crate) async fn follow_containers(
     store: Store,
     backend: BackendId,
     commands: mpsc::Sender<CommandEnvelope>,
@@ -266,77 +168,19 @@ async fn follow_containers(
                 }
             }
             Ok(_) => {}
-            Err(broadcast::error::RecvError::Lagged(_)) => {
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                 pending = store.by_kind(&backend, ResourceKind::Container);
                 following.retain(|id, version| store.first_seen_version(id) == Some(*version));
             }
-            Err(broadcast::error::RecvError::Closed) => return,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
         }
     }
-}
-
-/// Discover existing env files in `workdir` (`.env` plus declared `env_file:` paths) without escaping `workdir`.
-fn discover_local_env_files(
-    workdir: &std::path::Path,
-    compose_source: &str,
-) -> Vec<(String, std::path::PathBuf, String)> {
-    const LIMIT: u64 = 1024 * 1024;
-    let Ok(base) = workdir.canonicalize() else {
-        return Vec::new();
-    };
-    let mut candidates = vec![".env".to_owned()];
-    for path in dockyard_compose::extract_env_files(compose_source) {
-        if !candidates.contains(&path) {
-            candidates.push(path);
-        }
-    }
-    let mut found = Vec::new();
-    let mut seen_paths = std::collections::HashSet::new();
-    for raw in candidates {
-        let candidate = std::path::Path::new(&raw);
-        if candidate
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            continue;
-        }
-        let joined = if candidate.is_absolute() {
-            candidate.to_path_buf()
-        } else {
-            base.join(candidate)
-        };
-        let Ok(canonical) = joined.canonicalize() else {
-            continue;
-        };
-        if !canonical.starts_with(&base)
-            || canonical == base
-            || !seen_paths.insert(canonical.clone())
-        {
-            continue;
-        }
-        let Ok(meta) = std::fs::metadata(&canonical) else {
-            continue;
-        };
-        if !meta.is_file() || meta.len() > LIMIT {
-            continue;
-        }
-        let Ok(contents) = std::fs::read_to_string(&canonical) else {
-            continue;
-        };
-        let display = canonical
-            .strip_prefix(&base)
-            .unwrap_or(&canonical)
-            .to_string_lossy()
-            .into_owned();
-        found.push((display, canonical, contents));
-    }
-    found
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dockyard_core::{BackendEvent, ResourceId};
+    use dockyard_core::{Backend, BackendEvent, FakeBackend, ResourceId};
     #[tokio::test]
     async fn follows_existing_and_new_containers_once() {
         // Force lag recovery when removal and re-addition happen in one batch.

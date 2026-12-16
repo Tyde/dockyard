@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 64 64" role="img" aria-label="Dockyard logo, small-size cut">
+  <rect width="64" height="64" rx="14" fill="#0E1A2B"/>
+  <path d="M15 14H31A18 18 0 0 1 46.39 22.667H15Z" fill="#3574F0"/>
+  <path d="M19 27.667H48.47A18 18 0 0 1 48.47 36.333H19Z" fill="#2BC0A4"/>
+  <path d="M15 41.333H46.39A18 18 0 0 1 31 50H15Z" fill="#3574F0"/>
+</svg>

@@ -9,16 +9,25 @@
 
 pub mod backend;
 pub mod command;
+pub mod connection;
 pub mod event;
 pub mod fake;
 pub mod health;
 pub mod ids;
+pub mod stack;
 pub mod store;
 
 pub use backend::Backend;
 pub use command::{
     Command, CommandEnvelope, ComposeWrite, ExecOpts, LogOpts, ManifestRef, ProjectRef,
-    RemoteComposeAction,
+    RemoteComposeAction, RemoteStackFile, RemoteStackSpec,
+};
+pub use connection::{
+    ConnectionProfile, ConnectionSource, ConnectionTestResult, SavedConnections,
+    default_config_dir, default_connections_path, default_platform_host, discover_all,
+    discover_docker_contexts_in, discover_ssh_hosts_from, merge_connections,
+    parse_docker_context_meta, parse_ssh_config_hosts, slugify_connection_id,
+    validate_connection_host,
 };
 pub use event::{
     BackendError, BackendEvent, ComposeFile, ConnState, ContainerEntry, ContainerEntryKind,
@@ -28,4 +37,10 @@ pub use event::{
 pub use fake::{FakeBackend, FakeError, FakeOptions};
 pub use health::{Health, HealthClass};
 pub use ids::{BackendId, CommandId, ExecSessionId, ResourceId, ResourceKind};
+pub use stack::{
+    OVERRIDE_COMPOSE_FILENAMES, PRIMARY_COMPOSE_FILENAMES, RecentStack, RecentStacks,
+    StackTemplate, default_recent_stacks_path, detect_compose_file_in_dir,
+    detect_override_file_in_dir, is_allowed_compose_filename, is_allowed_sibling_filename,
+    stack_templates, validate_stack_project_name,
+};
 pub use store::{LogBatch, Store, StoreChange, StoreConfig, pump};

@@ -5,6 +5,18 @@ use tokio::{io::AsyncReadExt, process::Command as ProcessCommand};
 const STDERR_TAIL: usize = 8 * 1024;
 const UP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const DOWN_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+const PULL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Clone, Copy)]
+enum LocalAction<'a> {
+    Up(&'a [String]),
+    Down,
+    DownVolumes,
+    Pull,
+    Start,
+    Stop,
+    Restart,
+}
 
 /// Execute a Compose up/down request with Docker's native Compose plugin.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -32,17 +44,20 @@ async fn execute_with(
     if host.trim().is_empty() {
         return Err(failed("Docker host must not be empty"));
     }
-    let (project, services, up) = match command {
-        Command::ComposeUp(project, services) => (project, services.as_slice(), true),
-        Command::ComposeDown(project) => (project, &[][..], false),
+    let (project, action) = match command {
+        Command::ComposeUp(project, services) => (project, LocalAction::Up(services.as_slice())),
+        Command::ComposeDown(project) => (project, LocalAction::Down),
+        Command::ComposeDownVolumes(project) => (project, LocalAction::DownVolumes),
+        Command::ComposePull(project) => (project, LocalAction::Pull),
+        Command::ComposeStart(project) => (project, LocalAction::Start),
+        Command::ComposeStop(project) => (project, LocalAction::Stop),
+        Command::ComposeRestart(project) => (project, LocalAction::Restart),
         _ => {
-            return Err(BackendError::Unsupported(
-                "not a Compose up/down command".into(),
-            ));
+            return Err(BackendError::Unsupported("not a Compose command".into()));
         }
     };
     validate_project(project)?;
-    if up {
+    if let LocalAction::Up(services) = action {
         for service in services {
             if !valid_service(service) {
                 return Err(failed(format!("invalid Compose service name {service:?}")));
@@ -53,7 +68,7 @@ async fn execute_with(
     process
         .arg("--host")
         .arg(host)
-        .args(compose_args(project, services, up));
+        .args(compose_args(project, action));
     process.current_dir(&project.workdir);
 
     process
@@ -74,7 +89,11 @@ async fn execute_with(
         .stderr
         .take()
         .ok_or_else(|| failed("could not capture docker compose stderr"))?;
-    let timeout = if up { UP_TIMEOUT } else { DOWN_TIMEOUT };
+    let timeout = match action {
+        LocalAction::Up(_) | LocalAction::Start | LocalAction::Restart => UP_TIMEOUT,
+        LocalAction::Down | LocalAction::DownVolumes | LocalAction::Stop => DOWN_TIMEOUT,
+        LocalAction::Pull => PULL_TIMEOUT,
+    };
     // A CLI plugin can inherit pipes. Bound the drains as well as the wait.
     let (status, _, stderr) = tokio::time::timeout(timeout, async {
         tokio::join!(
@@ -129,7 +148,7 @@ fn validate_project(project: &ProjectRef) -> Result<(), BackendError> {
     Ok(())
 }
 
-fn compose_args(project: &ProjectRef, services: &[String], up: bool) -> Vec<OsString> {
+fn compose_args(project: &ProjectRef, action: LocalAction<'_>) -> Vec<OsString> {
     let mut args = vec![
         OsString::from("compose"),
         OsString::from("--project-name"),
@@ -139,11 +158,19 @@ fn compose_args(project: &ProjectRef, services: &[String], up: bool) -> Vec<OsSt
         args.push(OsString::from("--file"));
         args.push(file.as_os_str().to_owned());
     }
-    if up {
-        args.extend([OsString::from("up"), OsString::from("--detach")]);
-        args.extend(services.iter().map(OsString::from));
-    } else {
-        args.push(OsString::from("down"));
+    match action {
+        LocalAction::Up(services) => {
+            args.extend([OsString::from("up"), OsString::from("--detach")]);
+            args.extend(services.iter().map(OsString::from));
+        }
+        LocalAction::Down => args.push(OsString::from("down")),
+        LocalAction::DownVolumes => {
+            args.extend([OsString::from("down"), OsString::from("--volumes")]);
+        }
+        LocalAction::Pull => args.push(OsString::from("pull")),
+        LocalAction::Start => args.push(OsString::from("start")),
+        LocalAction::Stop => args.push(OsString::from("stop")),
+        LocalAction::Restart => args.push(OsString::from("restart")),
     }
     args
 }
@@ -204,7 +231,7 @@ fn failed(message: impl Into<String>) -> BackendError {
 
 #[cfg(test)]
 mod tests {
-    use super::{compose_args, valid_project_name, valid_service, validate_project};
+    use super::{LocalAction, compose_args, valid_project_name, valid_service, validate_project};
     use dockyard_core::{BackendError, ProjectRef};
     #[cfg(unix)]
     use dockyard_core::{BackendEvent, CommandId, EventSink};
@@ -317,7 +344,7 @@ mod tests {
             ],
             workdir: PathBuf::from("/tmp"),
         };
-        let up = compose_args(&project, &["web".into(), "worker".into()], true)
+        let up = compose_args(&project, LocalAction::Up(&["web".into(), "worker".into()]))
             .into_iter()
             .map(|arg| arg.into_string().unwrap())
             .collect::<Vec<_>>();
@@ -337,11 +364,41 @@ mod tests {
                 "worker",
             ]
         );
-        let down = compose_args(&project, &[], false)
+        let down = compose_args(&project, LocalAction::Down)
             .into_iter()
             .map(|arg| arg.into_string().unwrap())
             .collect::<Vec<_>>();
         assert_eq!(&down[down.len() - 1], "down");
+
+        let pull = compose_args(&project, LocalAction::Pull)
+            .into_iter()
+            .map(|arg| arg.into_string().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(pull.last().unwrap(), "pull");
+
+        let start = compose_args(&project, LocalAction::Start)
+            .into_iter()
+            .map(|arg| arg.into_string().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(start.last().unwrap(), "start");
+
+        let stop = compose_args(&project, LocalAction::Stop)
+            .into_iter()
+            .map(|arg| arg.into_string().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(stop.last().unwrap(), "stop");
+
+        let restart = compose_args(&project, LocalAction::Restart)
+            .into_iter()
+            .map(|arg| arg.into_string().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(restart.last().unwrap(), "restart");
+
+        let down_vols = compose_args(&project, LocalAction::DownVolumes)
+            .into_iter()
+            .map(|arg| arg.into_string().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(&down_vols[down_vols.len() - 2..], ["down", "--volumes"]);
     }
 
     #[test]

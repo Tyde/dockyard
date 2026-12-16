@@ -60,12 +60,20 @@ pub(crate) fn view<'a, M: Clone + 'a>(
     };
     let Some(snapshot) = selected.and_then(|id| store.get(id)) else {
         let header = panel_header("none", copied_label);
-        let empty = container(
-            text("Select a resource to inspect")
-                .size(T.fonts.log_size)
-                .color(color(T.text.muted)),
-        )
-        .center(Length::Fill);
+        let empty_content: Element<'_, M> = if fill_width {
+            crate::logo::welcome_lockup("Select a resource to inspect")
+        } else {
+            column![
+                crate::logo::view(44.0),
+                text("Select a resource to inspect")
+                    .size(T.fonts.log_size)
+                    .color(color(T.text.muted)),
+            ]
+            .spacing(unit(3.0))
+            .align_x(Alignment::Center)
+            .into()
+        };
+        let empty = container(empty_content).center(Length::Fill);
         return container(column![header, h_divider(), empty].height(Length::Fill))
             .width(panel_width)
             .height(Length::Fill)

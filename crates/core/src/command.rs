@@ -68,6 +68,53 @@ pub enum RemoteComposeAction {
     Up,
     Recreate(String),
     Down,
+    DownVolumes,
+    Pull,
+    Start,
+    Stop,
+    Restart,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteStackSpec {
+    pub project: String,
+    pub workdir: String,
+    pub compose_file: String,
+    pub compose_content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_content: Option<String>,
+    #[serde(default)]
+    pub start_after_create: bool,
+}
+
+impl std::fmt::Debug for RemoteStackSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteStackSpec")
+            .field("project", &self.project)
+            .field("workdir", &self.workdir)
+            .field("compose_file", &self.compose_file)
+            .field("compose_bytes", &self.compose_content.len())
+            .field("env_bytes", &self.env_content.as_ref().map(String::len))
+            .field("start_after_create", &self.start_after_create)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteStackFile {
+    pub project: ResourceId,
+    pub filename: String,
+    pub content: String,
+}
+
+impl std::fmt::Debug for RemoteStackFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteStackFile")
+            .field("project", &self.project)
+            .field("filename", &self.filename)
+            .field("content_bytes", &self.content.len())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +138,14 @@ pub enum Command {
     RemoteCompose(ResourceId, RemoteComposeAction),
     ComposeUp(ProjectRef, Vec<String>),
     ComposeDown(ProjectRef),
+    ComposePull(ProjectRef),
+    ComposeStart(ProjectRef),
+    ComposeStop(ProjectRef),
+    ComposeRestart(ProjectRef),
+    ComposeDownVolumes(ProjectRef),
+    CreateRemoteStack(RemoteStackSpec),
+    CreateRemoteStackFile(RemoteStackFile),
+    DeleteRemoteStack(ResourceId),
     Apply(ManifestRef),
     Scale(ResourceId, u32),
     RolloutRestart(ResourceId),
@@ -106,6 +161,7 @@ impl Command {
             | Command::Restart(id)
             | Command::ReadCompose(id)
             | Command::RemoteCompose(id, _)
+            | Command::DeleteRemoteStack(id)
             | Command::Remove(id)
             | Command::Exec(id, _)
             | Command::FollowLogs(id, _)
@@ -116,11 +172,18 @@ impl Command {
             | Command::RolloutRestart(id)
             | Command::RolloutUndo(id) => Some(id),
             Command::WriteCompose(write) => Some(&write.project),
+            Command::CreateRemoteStackFile(file) => Some(&file.project),
             Command::ExecInput(..)
             | Command::ExecResize(..)
             | Command::ExecClose(_)
             | Command::ComposeUp(..)
             | Command::ComposeDown(_)
+            | Command::ComposePull(_)
+            | Command::ComposeStart(_)
+            | Command::ComposeStop(_)
+            | Command::ComposeRestart(_)
+            | Command::ComposeDownVolumes(_)
+            | Command::CreateRemoteStack(_)
             | Command::Apply(_) => None,
         }
     }
@@ -220,5 +283,79 @@ mod tests {
             let json = serde_json::to_string(&cmd).unwrap();
             assert_eq!(serde_json::from_str::<Command>(&json).unwrap(), cmd);
         }
+    }
+
+    #[test]
+    fn stack_commands_redact_debug_and_roundtrip() {
+        let project = ResourceId::new(
+            &BackendId("docker:ssh://rocky".into()),
+            ResourceKind::ComposeProject,
+            "my-stack",
+        );
+        let p = ProjectRef {
+            name: "my-stack".into(),
+            files: vec![PathBuf::from("/tmp/compose.yaml")],
+            workdir: PathBuf::from("/tmp"),
+        };
+        for cmd in [
+            Command::ComposePull(p.clone()),
+            Command::ComposeStart(p.clone()),
+            Command::ComposeStop(p.clone()),
+            Command::ComposeRestart(p.clone()),
+            Command::ComposeDownVolumes(p),
+        ] {
+            assert_eq!(cmd.target(), None);
+            let json = serde_json::to_string(&cmd).unwrap();
+            assert_eq!(serde_json::from_str::<Command>(&json).unwrap(), cmd);
+        }
+
+        for action in [
+            RemoteComposeAction::DownVolumes,
+            RemoteComposeAction::Pull,
+            RemoteComposeAction::Start,
+            RemoteComposeAction::Stop,
+            RemoteComposeAction::Restart,
+        ] {
+            let cmd = Command::RemoteCompose(project.clone(), action);
+            assert_eq!(cmd.target(), Some(&project));
+            let json = serde_json::to_string(&cmd).unwrap();
+            assert_eq!(serde_json::from_str::<Command>(&json).unwrap(), cmd);
+        }
+
+        let spec = RemoteStackSpec {
+            project: "my-stack".into(),
+            workdir: "/app/data/stacks/my-stack".into(),
+            compose_file: "compose.yaml".into(),
+            compose_content: "SUPER_SECRET_YAML_TOKEN".into(),
+            env_content: Some("DB_PASSWORD=SECRET_ENV_VALUE".into()),
+            start_after_create: true,
+        };
+        let dbg_spec = format!("{spec:?}");
+        assert!(!dbg_spec.contains("SUPER_SECRET_YAML_TOKEN"));
+        assert!(!dbg_spec.contains("SECRET_ENV_VALUE"));
+        assert!(dbg_spec.contains("compose_bytes"));
+        assert!(dbg_spec.contains("env_bytes"));
+        let cmd = Command::CreateRemoteStack(spec);
+        assert_eq!(cmd.target(), None);
+        let json = serde_json::to_string(&cmd).unwrap();
+        assert_eq!(serde_json::from_str::<Command>(&json).unwrap(), cmd);
+
+        let sibling = RemoteStackFile {
+            project: project.clone(),
+            filename: ".env".into(),
+            content: "TOP_SECRET_KEY=123".into(),
+        };
+        let dbg_file = format!("{sibling:?}");
+        assert!(!dbg_file.contains("TOP_SECRET_KEY"));
+        assert!(dbg_file.contains("content_bytes"));
+        let file_cmd = Command::CreateRemoteStackFile(sibling);
+        assert_eq!(file_cmd.target(), Some(&project));
+        let json = serde_json::to_string(&file_cmd).unwrap();
+        assert_eq!(serde_json::from_str::<Command>(&json).unwrap(), file_cmd);
+
+        let del_cmd = Command::DeleteRemoteStack(project.clone());
+        assert_eq!(del_cmd.target(), Some(&project));
+        let json = serde_json::to_string(&del_cmd).unwrap();
+        assert_eq!(serde_json::from_str::<Command>(&json).unwrap(), del_cmd);
     }
 }

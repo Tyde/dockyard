@@ -34,10 +34,10 @@ const CELL: f32 = T.fonts.code_size * 0.6;
 pub(crate) const INPUT_ID: &str = "editor-input";
 const SCROLL_ID: &str = "editor-scroll";
 
-type Span = (Range<usize>, Token);
+pub(crate) type Span = (Range<usize>, Token);
 
 #[derive(Clone)]
-struct Highlights(Arc<Vec<Vec<Span>>>);
+pub(crate) struct Highlights(pub(crate) Arc<Vec<Vec<Span>>>);
 
 impl PartialEq for Highlights {
     fn eq(&self, other: &Self) -> bool {
@@ -45,7 +45,7 @@ impl PartialEq for Highlights {
     }
 }
 
-struct Lines {
+pub(crate) struct Lines {
     spans: Highlights,
     next: usize,
 }
@@ -83,7 +83,7 @@ impl Highlighter for Lines {
     }
 }
 
-fn format_token(token: &Token, _: &iced::Theme) -> Format<Font> {
+pub(crate) fn format_token(token: &Token, _: &iced::Theme) -> Format<Font> {
     Format {
         color: Some(color(match token {
             Token::Key => T.syntax.key,
@@ -521,6 +521,28 @@ impl Editor {
         if let Some(tab) = self.tabs.get_mut(index) {
             tab.history.mark_saved();
         }
+    }
+
+    pub fn add_tab(
+        &mut self,
+        name: String,
+        source: String,
+        store: &Store,
+        backend: &BackendId,
+    ) -> usize {
+        let lang = dockyard_editor::language_for_path(&name);
+        self.tabs.push(Tab::new((&name, lang, &source)));
+        let idx = self.tabs.len() - 1;
+        self.active = idx;
+        self.rebuild_env();
+        self.refresh(store, backend);
+        idx
+    }
+
+    pub fn select_tab_matching(&mut self, pred: impl Fn(&str) -> bool) -> Option<usize> {
+        let idx = self.tabs.iter().position(|t| pred(&t.name))?;
+        self.active = idx;
+        Some(idx)
     }
 
     pub fn diagnostics_count(&self) -> usize {

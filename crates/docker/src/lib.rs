@@ -4,6 +4,7 @@ mod compose_paths;
 mod compose_ssh;
 mod container_files;
 mod endpoint;
+pub use endpoint::{test_connection, validate_host};
 mod exec;
 mod mapping;
 mod streams;
@@ -148,16 +149,12 @@ impl DockerBackend {
                     };
                     let result = match result {
                         Ok(files) => {
-                            let env_paths: Vec<String> = files
+                            let extra_paths: Vec<String> = files
                                 .iter()
-                                .filter(|f| {
-                                    f.source.is_ok()
-                                        && !f.path.ends_with(".yml")
-                                        && !f.path.ends_with(".yaml")
-                                })
+                                .filter(|f| f.source.is_ok())
                                 .map(|f| f.path.clone())
                                 .collect();
-                            state.compose_env_paths.insert(project, env_paths);
+                            state.compose_extra_paths.insert(project, extra_paths);
                             sink.send(BackendEvent::ComposeFiles(id, files))
                                 .await
                                 .map_err(reason)?;
@@ -269,8 +266,8 @@ impl DockerBackend {
                         }
                         Command::WriteCompose(write) => {
                             let host = self.host().unwrap_or_default();
-                            let allowed_env = state
-                                .compose_env_paths
+                            let allowed_extra = state
+                                .compose_extra_paths
                                 .get(&write.project)
                                 .map(Vec::as_slice)
                                 .unwrap_or(&[]);
@@ -278,7 +275,7 @@ impl DockerBackend {
                                 host,
                                 write,
                                 &state.inventory,
-                                allowed_env,
+                                allowed_extra,
                             ) {
                                 Ok(request) => {
                                     let permits = Arc::clone(&op_permits);
@@ -295,11 +292,89 @@ impl DockerBackend {
                         }
                         Command::RemoteCompose(project, action) => {
                             let host = self.host().unwrap_or_default();
+                            let allowed_extra = state
+                                .compose_extra_paths
+                                .get(&project)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
                             match compose_files::ComposeRequest::new(
                                 host,
                                 project,
                                 action,
                                 &state.inventory,
+                                allowed_extra,
+                            ) {
+                                Ok(request) => {
+                                    let permits = Arc::clone(&op_permits);
+                                    let client = docker.clone();
+                                    let cmd_id = envelope.id;
+                                    let cmd_sink = sink.clone();
+                                    let handle = ops.spawn(async move {
+                                        let _permit = permits.acquire_owned().await.ok();
+                                        request.execute(client, cmd_id, cmd_sink).await
+                                    });
+                                    state.ops.insert(handle.id(), envelope.id);
+                                    continue;
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }
+                        Command::CreateRemoteStack(spec) => {
+                            let host = self.host().unwrap_or_default();
+                            let backend_id = self.id();
+                            match compose_files::CreateStackRequest::new(
+                                host,
+                                &backend_id,
+                                spec,
+                                &state.inventory,
+                            ) {
+                                Ok(request) => {
+                                    let permits = Arc::clone(&op_permits);
+                                    let client = docker.clone();
+                                    let cmd_id = envelope.id;
+                                    let cmd_sink = sink.clone();
+                                    let handle = ops.spawn(async move {
+                                        let _permit = permits.acquire_owned().await.ok();
+                                        request.execute(client, cmd_id, cmd_sink).await
+                                    });
+                                    state.ops.insert(handle.id(), envelope.id);
+                                    continue;
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }
+                        Command::CreateRemoteStackFile(file) => {
+                            let host = self.host().unwrap_or_default();
+                            match compose_files::CreateFileRequest::new(
+                                host,
+                                file,
+                                &state.inventory,
+                            ) {
+                                Ok(request) => {
+                                    let permits = Arc::clone(&op_permits);
+                                    let client = docker.clone();
+                                    let handle = ops.spawn(async move {
+                                        let _permit = permits.acquire_owned().await.ok();
+                                        request.execute(client).await
+                                    });
+                                    state.ops.insert(handle.id(), envelope.id);
+                                    continue;
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }
+                        Command::DeleteRemoteStack(project) => {
+                            let host = self.host().unwrap_or_default();
+                            let allowed_extra = state
+                                .compose_extra_paths
+                                .get(&project)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            match compose_files::DeleteStackRequest::new(
+                                host,
+                                project,
+                                &state.inventory,
+                                allowed_extra,
                             ) {
                                 Ok(request) => {
                                     let permits = Arc::clone(&op_permits);
@@ -628,7 +703,7 @@ struct Session {
     reads: HashMap<tokio::task::Id, (dockyard_core::CommandId, ResourceId)>,
     files: HashMap<tokio::task::Id, dockyard_core::CommandId>,
     ops: HashMap<tokio::task::Id, dockyard_core::CommandId>,
-    compose_env_paths: HashMap<ResourceId, Vec<String>>,
+    compose_extra_paths: HashMap<ResourceId, Vec<String>>,
     connected_at: Option<tokio::time::Instant>,
     inventory: HashMap<ResourceId, ResourceSnapshot>,
     stats: HashMap<ResourceId, Worker>,

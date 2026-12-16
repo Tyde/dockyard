@@ -4,9 +4,10 @@
 
 Phase 1 is complete. Phase 2 continues with Docker and Compose, and Phase 3 cross-workstream
 features have started. Keep Kubernetes on hold.
-The latest committed milestones include the container files core contract, read-only Files
-browser, and bounded archive/metadata-only fallback for stopped and shell-less containers on
-local `main`; check `git status --short --branch` and `git log -5 --oneline` for newer work.
+Phase 3.5 M1 (in-app connection manager, atomic `connections.json`, auto-discovery, live hot-swap,
+Production/Read-only flags) and M2 (runtime stack open/`RecentStacks`, local & SSH/Dockhand **New Stack**
+wizard, sibling `.env`/override helpers, confirmed removal, `Pull`/`Start`/`Stop`/`Restart`/`Down --volumes`)
+are implemented in the working tree (unit and HTTP stand-in tests passed; native-window visual verification pending).
 GitHub Actions CI (`ci.yml`) and release (`release.yml`) workflows are active on `origin/main`.
 
 - Start with [CLAUDE.md](../CLAUDE.md), the [current UI](UI-SPEC.md#current-docker-ui) and
@@ -106,9 +107,12 @@ GitHub Actions CI (`ci.yml`) and release (`release.yml`) workflows are active on
   fetches, zerolog/Pino/Postgres log colours, quieted old exits, jump-to-definition, Compose hover
   tooltips & Image Versions/Tags modal, Phase 3 diagnostics, Compose output console, and the Files
   modal/save dialog.
-- **Suggested next steps, pending user direction**: begin Phase 4 hardening (large clusters/slow
-  connections, Windows named pipes & Podman verification, startup performance budget, packaging/
-  signing) or begin Kubernetes (Workstream E) when ready.
+- **Suggested next steps, pending user direction**: visual pass on M1 (`cargo run -p app -- --fake`
+  and live host switching) and continue
+  [Phase 3.5: Docker & Compose feature completeness](#phase-35-docker--compose-feature-completeness)
+  with **M2–M5** (stack creation/management, full Docker resource lifecycle, workspace
+  persistence/Settings, Dockerfile builds & registry auth), followed by Phase 4 hardening and
+  Kubernetes (Workstream E) when ready.
 - **Polish after a real-host review (2026-12-12 & 2026-12-15)**: log levels are detected from text, old
   exits no longer fill the inspector, and remote YAML uses one tab row. On 2026-12-15 Rocky was
   reachable and verified read-only (`integration`, `compose_files`, sample log prefixes and old
@@ -243,6 +247,67 @@ joint ticket with one named owner.
       with search/category/variant filters, major-track grouping, local Docker tag merge,
       `Refresh`, `Copy`, and one-click `Use` tag updates with undo. Covered by unit tests and a
       native-window visual pass.
+
+## Phase 3.5: Docker & Compose feature completeness
+
+Make Dockyard self-contained for everyday Docker and Compose workflows without relying on CLI flags
+(`--host`, `--compose`) or dropping to a terminal for routine operations. Keep `core` changes
+additive and exercise each milestone on `FakeBackend` and local stand-ins before live hosts.
+
+### M1: In-app connection manager & live host switching
+- [x] Saved connection registry persisted in the OS config dir (`connections.json`, atomic write, no
+      stored passwords/secrets), supporting local socket/pipe, SSH (`ssh://[user@]host[:port]`) and
+      auto-discovery of Docker CLI contexts and `~/.ssh/config` aliases.
+- [x] Per-connection metadata: display name, optional **Production** flag (tinted toolbar + stricter
+      confirmations), optional **Read-only** mode lock, and optional remote stacks root directory.
+- [x] Clickable toolbar connection switcher dropdown, **Manage Connections…** modal (add/edit/delete/
+      test connection with actionable SSH/socket diagnostics), and Search Everywhere switching.
+- [x] Live backend hot-swap inside `app` (cleanly abort old backend + log follower, clear `Store`,
+      close open modals/terminals, guard unsaved editor buffers, reconnect without restarting the app)
+      plus remembering the last-used connection (CLI `--host` / `--fake` still overrides). Covered by
+      unit and HTTP stand-in tests; native-window visual verification pending.
+
+### M2: Stack creation & local/remote Compose management
+- [x] Open local Compose file/folder at runtime via native file dialog (`Cmd/Ctrl+O`) plus a Recent
+      Stacks list (`recent_stacks.json`), removing the `--compose` CLI requirement.
+- [x] **New Stack** wizard modal for both local directories and remote SSH / Dockhand hosts
+      (validated project name, target path, starter templates or paste/import, optional `.env`),
+      backed by an additive create-if-not-exists remote command that never overwrites existing stacks.
+- [x] Stack file helpers: create/edit sibling `.env` and override files, and confirmed stack removal
+      (optional `docker compose down`, tracked/discovered file removal, `rmdir` when empty).
+- [x] Additional Compose lifecycle actions routed through the live Compose output console:
+      `Compose Pull`, `Start` / `Stop` / `Restart` stack, and opt-in `Down --volumes` (unchecked by
+      default with typed confirmation). Covered by unit and HTTP stand-in tests; native-window visual
+      verification pending.
+
+### M3: Full Docker resource lifecycle (Containers, Images, Volumes, Networks & Prune)
+- [ ] Wire `Command::Remove` (plus force/volumes options where appropriate) and `Pause` / `Unpause`
+      in `DockerBackend` and `FakeBackend` with inspector + right-click context menu parity and
+      confirmation dialogs.
+- [ ] Images: Pull image by ref with streaming progress, Remove/Untag image, "Run container from
+      image…" quick dialog (name, ports, env, volumes, restart policy), and "Copy as Compose service".
+- [ ] Volumes & Networks: Create and Remove volumes/networks, connect/disconnect containers on a
+      network, and guard removals when a resource is in use.
+- [ ] Disk usage & granular **Prune** modal (`System df` breakdown for stopped containers, unused
+      images, build cache, unused volumes, and unused networks, with checkboxes and confirmation).
+
+### M4: Workspace persistence, Settings modal & editor/observability upgrades
+- [ ] Persist workspace layout and preferences (`settings.json`: window size/position, panel
+      visibility/widths, recent stacks, log wrap/timestamps/tail, default exec shell).
+- [ ] **Settings** modal (`Cmd/Ctrl+,` + toolbar gear icon) covering General, Connections shortcut,
+      Editor (indent, wrap, YAML LSP, registry lookups), and Safety/Production rules.
+- [ ] Editor Find & Replace (`Cmd/Ctrl+F` / `Cmd/Ctrl+H`) and multi-file project/stack file switcher.
+- [ ] Observability polish: compact CPU/memory sparklines in the Container inspector using the
+      Store's existing 600-sample stats ring, log search/time-range/export to file, and exec shell
+      picker (`/bin/bash`, `/bin/sh`, custom command/user).
+
+### M5: Dockerfile editing, image builds & registry auth
+- [ ] Open, edit, and conflict-checked Save for local `Dockerfile`s (not just in-memory syntax
+      highlighting).
+- [ ] Streaming `docker build` runner wired into the bottom output console (▶ gutter / toolbar build,
+      tag selection, build args), plus Image tag & push actions from the inspector.
+- [ ] Private registry credential integration (`~/.docker/config.json` / credential helpers) for the
+      Image hover & Tags Overview panel.
 
 ## Phase 4: hardening
 Large clusters, slow connections, credential plugins, Windows pipes, Podman, accessibility,

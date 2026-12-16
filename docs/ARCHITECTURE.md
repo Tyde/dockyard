@@ -76,14 +76,20 @@ timestamped container `oom`/`die`/`restart` lifecycle events (with a 10-minute l
 connect). Running containers stream stats about once a second. The backend supports log following,
 interactive TTY exec and container Start, Stop and Restart. Podman compatibility remains unverified.
 
-Dockyard resolves the explicit `--host` first, then Bollard's `DOCKER_HOST`, Docker context
-and platform default. The Engine client and Compose worker share the resolved endpoint.
-On Unix, `ssh://[user@]host[:port]` selects Bollard's OpenSSH transport. The host can be
-an SSH config alias. The client uses strict host-key checking and batch authentication.
-Verify access with `ssh rocky docker version` before connecting. The remote CLI must support
-`docker system dial-stdio`. Passwords and remote socket paths in SSH URLs are rejected.
-An invalid endpoint leaves the window disconnected. The SSH destination appears in the
-Services tree, toolbar and status bar. Windows retains named pipe and TCP support.
+Dockyard resolves explicit `--host`, `DOCKER_HOST`, saved last-used connection profile
+(`connections.json` in the OS config dir, storing metadata only without passwords or secrets),
+Docker context, SSH config aliases, and platform default. Inside the window, users can switch, add,
+edit, delete, rediscover, and test Docker connections live without restarting: switching aborts old
+backend/log/Compose tasks, clears the previous backend from `Store`, resets open modals/terminals/
+selection, guards unsaved Compose edits, and starts the new endpoint cleanly (including toggling SSH
+remote Compose previews and **Production** / **Read-only** safety rules). The Engine client and
+Compose worker share the active endpoint. On Unix, `ssh://[user@]host[:port]` selects Bollard's
+OpenSSH transport. The host can be an SSH config alias. The client uses strict host-key checking and
+batch authentication. Verify access with `ssh rocky docker version` before connecting. The remote CLI
+must support `docker system dial-stdio`. Passwords and remote socket paths in SSH URLs are rejected.
+An invalid or offline endpoint leaves the window disconnected with inline Reconnect / Switch controls.
+The active destination appears in the Services tree, toolbar, and status bar. Windows retains named
+pipe and TCP support.
 
 If a resolved endpoint fails or its event stream ends, the backend clears stale inventory,
 closes exec sessions and retries with exponential backoff from 1 to 30 seconds. An unresolved
@@ -139,12 +145,14 @@ and fixes use the tab’s undo history. Neither gutter arrows nor fixes send com
 
 ### Local Compose files
 
-`cargo run -p app -- --compose path/to/compose.yaml` reads one UTF-8 file at startup.
-Add `--fake` to use the fixture inventory. Only the embedded demo starts a language server.
-When running without `--fake`, `TrackedFile` tracks the file path and last-known baseline so explicit
-Save (`Save` button or Cmd/Ctrl+S) writes atomically via a sibling temp file after verifying the
-on-disk file still matches that baseline. In `--fake` mode edits remain in memory only. Opening a
-file does not run Compose.
+`dockyard_compose::TrackedFile` supports both `cargo run -p app -- --compose path/to/compose.yaml`
+and runtime opening via the `Stacks` menu (`Cmd/Ctrl+O` file or stack folder picker, **Recent Stacks**,
+or the **New Stack** wizard). Sibling override files (`compose.override.{yaml,yml}`) and `.env` /
+declared `env_file:` tabs load automatically and can be created safely (`create_new`, refusing
+overwrite). In live mode `--fake` is off, and explicit Save (`Save` button or `Cmd/Ctrl+S`) writes
+atomically via a sibling temp file after verifying the on-disk file still matches its baseline. In
+`--fake` mode edits remain in memory only (except explicitly created local files inside user-selected
+folders during wizard/sibling checks). Opening a file does not start Compose unless requested.
 
 `dockyard_compose::Services` matches `--project-name` first, then a literal top-level
 `name`, then the exact parent directory name when the key is absent. Use the override for
@@ -156,13 +164,14 @@ removes links when the corresponding resources disappear.
 
 ### Compose lifecycle controls
 
-With a local `--compose` file and a valid project name, the Compose bar offers Save (for live
-files), Up, `Recreate <service>` (when a service or its container in that project is selected), and
-Down. Confirm Up to run `docker compose up --detach` for the whole project, or `Recreate <service>`
-to run `docker compose up --detach <service>`. Down requires typing the displayed project name and
-runs `docker compose down` without volume deletion flags. All actions use the displayed name,
-absolute file path and parent directory. Only run trusted configurations. The CLI interprets the
-file and any referenced files, build instructions and environment.
+With a local or remote Compose stack open, the Compose bar and `Stacks` / tree context menus offer
+Save (when writable), `Up`, `Pull`, `Start`, `Stop`, `Restart`, `Recreate <service>` (when a
+service or container is selected), and `Down` (with an unchecked-by-default `--volumes` option inside
+the typed-project-name confirmation banner). On **Production** connections, all lifecycle commands
+require typing the project name. Remote stack creation (`CreateRemoteStack`), sibling creation
+(`CreateRemoteStackFile`), and confirmed removal (`DeleteRemoteStack`: `down` + removing only
+tracked Compose/env files + `rmdir` when empty) support both ordinary SSH hosts and Dockhand
+`/app/data/stacks/` containers, never overwriting existing stacks or removing unrelated files.
 
 The editor disables commands while its Compose buffer has unsaved changes. Saving updates the shared
 `TrackedFile` baseline on success. Before launching, the worker checks the connection, project
@@ -248,6 +257,22 @@ If the server is absent or exits, the editor keeps local highlighting and diagno
 
 ## Contract changes
 
+- Phase 3.5 (M2) stack creation & Compose management extends `RemoteComposeAction` with
+  `DownVolumes`, `Pull`, `Start`, `Stop`, and `Restart`; adds `RemoteStackSpec` and
+  `RemoteStackFile` (custom `Debug` redacting file/env contents); adds additive `Command`
+  variants `ComposePull(ProjectRef)`, `ComposeStart(ProjectRef)`, `ComposeStop(ProjectRef)`,
+  `ComposeRestart(ProjectRef)`, `ComposeDownVolumes(ProjectRef)`, `CreateRemoteStack(RemoteStackSpec)`,
+  `CreateRemoteStackFile(RemoteStackFile)`, and `DeleteRemoteStack(ResourceId)`; and adds
+  `crates/core/src/stack.rs` (`RecentStack`, `RecentStacks` atomic load/save/dedup/cap,
+  `StackTemplate`, `stack_templates()`, `validate_stack_project_name`, `detect_compose_file_in_dir`,
+  `detect_override_file_in_dir`, `is_allowed_compose_filename`, `is_allowed_sibling_filename`).
+- Phase 3.5 (M1) in-app connection management adds additive connection registry and host-discovery
+  contracts in `crates/core/src/connection.rs` (`ConnectionProfile`, `ConnectionSource`,
+  `ConnectionTestResult`, `SavedConnections`, validation, atomic `save_to`/`load_from`,
+  `discover_docker_contexts_in`, `discover_ssh_hosts_from`, `merge_connections`), plus additive
+  `Store::clear_backend(&BackendId)` in `crates/core/src/store.rs` so live host switching clears a
+  prior backend's resources, logs, stats, lifecycle events, tombstones, and command inboxes without
+  touching any other backend.
 - Phase 2 read-only Container Files browser adds `Command::ListContainerDir(ResourceId, String)` and
   `Command::ReadContainerFile(ResourceId, String)` (container ID and absolute path), plus
   `ContainerEntryKind { File, Directory, Symlink, Other }`, `ContainerEntry { name, path, kind,

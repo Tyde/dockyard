@@ -34,11 +34,13 @@ pub(crate) enum Message {
     Tab(usize, usize),
     Close(usize),
     Pin(usize),
+    Reload,
 }
 
 pub(crate) struct Preview {
     docker: DockerActions,
     provider: ProviderFor,
+    production: bool,
     tabs: Vec<Project>,
     active: Option<usize>,
     clock: u64,
@@ -92,10 +94,18 @@ impl Preview {
         Self {
             docker,
             provider,
+            production: false,
             tabs: vec![],
             active: None,
             clock: 0,
             last_click: None,
+        }
+    }
+
+    pub(crate) fn set_production(&mut self, production: bool) {
+        self.production = production;
+        for tab in &mut self.tabs {
+            tab.controls.set_production(production);
         }
     }
     pub fn visible(&self) -> bool {
@@ -117,6 +127,32 @@ impl Preview {
     pub fn active_controls(&self) -> Option<&compose::Controls> {
         let p = self.current()?;
         p.editor.as_ref().map(|_| &p.controls)
+    }
+
+    pub fn active_project(&self) -> Option<(ResourceId, String, Vec<String>)> {
+        let p = self.current()?;
+        let names = p
+            .editor
+            .as_ref()
+            .map(editor::Editor::tab_names)
+            .unwrap_or_default();
+        Some((p.id.clone(), p.id.key.clone(), names))
+    }
+
+    pub fn select_tab_matching(&mut self, pred: impl Fn(&str) -> bool) -> bool {
+        let Some(index) = self.active else {
+            return false;
+        };
+        let Some(editor) = self.tabs.get_mut(index).and_then(|p| p.editor.as_mut()) else {
+            return false;
+        };
+        editor.select_tab_matching(pred).is_some()
+    }
+
+    pub fn close_project(&mut self, store: &Store, id: &ResourceId) {
+        if let Some(index) = self.tabs.iter().position(|p| &p.id == id) {
+            self.close(store, index);
+        }
     }
 
     pub fn active_dirty(&self) -> bool {
@@ -474,11 +510,15 @@ impl Preview {
             editor: None,
             baselines: Vec::new(),
             saving: None,
-            controls: compose::Controls::new_remote(
-                id.clone(),
-                id.key.clone(),
-                self.docker.commands.clone(),
-            ),
+            controls: {
+                let mut controls = compose::Controls::new_remote(
+                    id.clone(),
+                    id.key.clone(),
+                    self.docker.commands.clone(),
+                );
+                controls.set_production(self.production);
+                controls
+            },
         };
         let index = if let Some(i) = self.tabs.iter().position(|p| !p.pinned) {
             store.forget_compose(self.tabs[i].request);
@@ -614,6 +654,7 @@ impl Preview {
                     p.pinned = true;
                 }
             }
+            Message::Reload => self.reload(store),
             Message::Editor(id, editor::Message::Save) => {
                 if self.tabs.iter().any(|p| p.request == id) {
                     self.save_active(store);
@@ -642,7 +683,7 @@ impl Preview {
 
     /// One tab per file of every stack, in stack order. A stack without files yet gets a
     /// single placeholder tab so it can still be activated and closed.
-    fn strip(&self) -> Element<'_, Message> {
+    fn strip(&self, store: &Store) -> Element<'_, Message> {
         let mut tabs = row![].align_y(iced::Alignment::Center);
         for (index, p) in self.tabs.iter().enumerate() {
             let stack_active = self.active == Some(index);
@@ -820,6 +861,21 @@ impl Preview {
                         .on_press(Message::Pin(index)),
                 );
             }
+            controls = controls.push(tooltip(
+                button(
+                    container(crate::icons::reload(if self.can_reload(store) {
+                        T.text.secondary
+                    } else {
+                        T.text.muted
+                    }))
+                    .center(24.0),
+                )
+                .padding(0)
+                .style(ghost_button_style(false))
+                .on_press_maybe(self.can_reload(store).then_some(Message::Reload)),
+                tooltip_box("Reload remote Compose YAML"),
+                tooltip::Position::Bottom,
+            ));
         }
         column![
             row![
@@ -837,7 +893,7 @@ impl Preview {
 
     pub fn view(&self, store: &Store) -> Option<Element<'_, Message>> {
         let p = self.current()?;
-        let mut panel = column![self.strip()]
+        let mut panel = column![self.strip(store)]
             .width(Length::FillPortion(2))
             .height(Fill);
         if let Some(stale) = &p.stale {
