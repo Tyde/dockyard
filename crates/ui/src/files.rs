@@ -70,6 +70,7 @@ pub(crate) struct Browser {
     listing_loading: bool,
     listing_error: Option<String>,
     listing_truncated: bool,
+    listing_note: Option<String>,
     selected_path: Option<String>,
     selected_name: Option<String>,
     file_loading: bool,
@@ -99,6 +100,7 @@ impl Browser {
             listing_loading: false,
             listing_error: None,
             listing_truncated: false,
+            listing_note: None,
             selected_path: None,
             selected_name: None,
             file_loading: false,
@@ -170,6 +172,11 @@ impl Browser {
     #[cfg(test)]
     pub(crate) fn listing_truncated(&self) -> bool {
         self.listing_truncated
+    }
+
+    #[cfg(test)]
+    pub(crate) fn listing_note(&self) -> Option<&str> {
+        self.listing_note.as_deref()
     }
 
     #[cfg(test)]
@@ -375,6 +382,7 @@ impl Browser {
         self.listing_loading = false;
         self.listing_error = None;
         self.listing_truncated = listing.truncated;
+        self.listing_note = listing.note;
         if !listing.path.is_empty() {
             self.path = normalize_path(&listing.path);
         }
@@ -461,6 +469,7 @@ impl Browser {
         self.path = path.clone();
         self.entries.clear();
         self.listing_truncated = false;
+        self.listing_note = None;
         self.listing_error = None;
         self.notice = None;
         self.listing_loading = true;
@@ -549,6 +558,7 @@ impl Browser {
             && self.listing_error.is_none()
             && self.entries.is_empty()
             && !self.listing_truncated
+            && self.listing_note.is_none()
     }
 
     pub(crate) fn view(&self, viewport: Size) -> Element<'_, Message> {
@@ -785,12 +795,18 @@ impl Browser {
                 .spacing(U * 0.25)
                 .width(Fill)
                 .padding([U * 0.75, U * 0.75]);
-            if self.listing_truncated {
+            if self.listing_truncated || self.listing_note.is_some() {
+                let banner = self
+                    .listing_note
+                    .as_deref()
+                    .unwrap_or(TRUNCATED_LISTING_LABEL);
                 list = list.push(
                     container(
-                        text(TRUNCATED_LISTING_LABEL)
+                        text(banner)
                             .size(11.0)
-                            .color(color(T.text.warn_card_title)),
+                            .color(color(T.text.warn_card_title))
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                            .width(Fill),
                     )
                     .padding([U * 0.5, U * 1.0])
                     .width(Fill)
@@ -1572,6 +1588,7 @@ mod tests {
             path: path.into(),
             entries,
             truncated: false,
+            note: None,
         })
     }
 
@@ -1642,6 +1659,7 @@ mod tests {
                 entry("README.md", "/README.md", ContainerEntryKind::File, 2048),
             ],
             truncated: true,
+            note: None,
         });
         store.apply(BackendEvent::ContainerFiles(command.id, response));
         store.apply(BackendEvent::CommandDone(command.id, Ok(())));
@@ -1970,11 +1988,13 @@ mod tests {
                 path: "/".into(),
                 entries: vec![],
                 truncated: true,
+                note: None,
             }),
         ));
         store.apply(BackendEvent::CommandDone(command.id, Ok(())));
         browser.refresh(&store);
         assert!(browser.listing_truncated());
+        assert_eq!(browser.listing_note(), None);
         assert!(!browser.shows_empty_directory());
         assert_eq!(TRUNCATED_LISTING_LABEL, "Listing truncated");
 
@@ -1986,11 +2006,34 @@ mod tests {
                 path: "/".into(),
                 entries: vec![],
                 truncated: false,
+                note: Some("Partial metadata-only listing".into()),
             }),
         ));
         store.apply(BackendEvent::CommandDone(next.id, Ok(())));
         browser.refresh(&store);
         assert!(!browser.listing_truncated());
+        assert_eq!(
+            browser.listing_note(),
+            Some("Partial metadata-only listing")
+        );
+        assert!(!browser.shows_empty_directory());
+
+        let _ = browser.update(Message::Refresh, &store);
+        assert_eq!(browser.listing_note(), None);
+        let third = rx.try_recv().unwrap();
+        store.apply(BackendEvent::ContainerFiles(
+            third.id,
+            ContainerFilesResponse::Listing(ContainerListing {
+                path: "/".into(),
+                entries: vec![],
+                truncated: false,
+                note: None,
+            }),
+        ));
+        store.apply(BackendEvent::CommandDone(third.id, Ok(())));
+        browser.refresh(&store);
+        assert!(!browser.listing_truncated());
+        assert_eq!(browser.listing_note(), None);
         assert!(browser.shows_empty_directory());
     }
 

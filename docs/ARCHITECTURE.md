@@ -93,11 +93,16 @@ with a 200-line tail and resubscribes on reinsertion. Log filtering happens in t
 Read-only container file browsing (`crates/docker/src/container_files.rs`) lists running-container
 directories through a bounded read-only exec of a fixed `/bin/sh` script (requested path passed
 only as a positional argument, NUL-framed entry metadata, 2001 emitted records and 16 MiB output
-cap), avoiding Docker's recursive archive download for large directories. Stopped containers and
-minimal images without a usable shell/exec fall back to streaming the Docker archive endpoint
-through Bollard `download_from_container` into an incremental tar parser. File reads always use
-that archive stream, so only metadata for the requested directory or the first 4 MiB of a regular
-file is retained. Nothing is extracted or written to disk, and listing/file limits and path-safety
+cap), avoiding Docker's recursive archive download for large directories. Stopped, paused/restarting,
+and minimal images without a usable shell/exec fall back to streaming the Docker archive endpoint
+through Bollard `download_from_container` into a bounded incremental tar parser (6 s soft timeout,
+16 MiB byte budget, early stop when root hits the 2000-entry cap). When a large directory exceeds
+that archive budget, it switches to a read-only metadata-only fallback (`HEAD /containers/{id}/archive`
+to verify directory type and probe immediate child stats, `GET /containers/{id}/json` mounts/workdir/
+volumes/entrypoint/cmd, `GET /containers/{id}/changes` excluding deleted paths, and standard FHS
+candidates), surfacing a `ContainerListing.note` banner in the modal. File reads always use the
+archive stream, so only metadata for the requested directory or the first 4 MiB of a regular file
+is retained. Nothing is extracted or written to disk, and listing/file limits and path-safety
 checks are shared with the core contract above. `FakeBackend` serves a deterministic in-memory
 filesystem for the Files modal.
 
@@ -246,7 +251,7 @@ If the server is absent or exits, the editor keeps local highlighting and diagno
 - Phase 2 read-only Container Files browser adds `Command::ListContainerDir(ResourceId, String)` and
   `Command::ReadContainerFile(ResourceId, String)` (container ID and absolute path), plus
   `ContainerEntryKind { File, Directory, Symlink, Other }`, `ContainerEntry { name, path, kind,
-  size, link_target }`, `ContainerListing { path, entries, truncated }`, `ContainerFile { path,
+  size, link_target }`, `ContainerListing { path, entries, truncated, note }`, `ContainerFile { path,
   size, bytes, truncated }` (custom `Debug` redacts `bytes`), `ContainerFilesResponse { Listing,
   File }` and lossless `BackendEvent::ContainerFiles(CommandId, ContainerFilesResponse)`. The
   store adds per-command opt-in inboxes `Store::{watch_container_files, take_container_files,
@@ -254,8 +259,13 @@ If the server is absent or exits, the editor keeps local highlighting and diagno
   unwatched or forgotten responses are ignored. Directory listings for running containers use a
   bounded read-only exec of a fixed `/bin/sh` script (path strictly positional, NUL-framed
   type/size/link/name records, 2001-record bound, 16 MiB output cap) so large directories such as
-  `/` do not trigger Docker's recursive archive download; stopped containers, shell-less images
-  and exec failures fall back to Docker’s archive endpoint. File reads use that archive endpoint
+  `/` do not trigger Docker's recursive archive download; stopped, paused/restarting, shell-less
+  images and exec failures fall back to a bounded Docker archive stream (6 s soft timeout, 16 MiB
+  byte budget, early break on root entry cap) and, when a large directory exceeds that budget,
+  fall back to a read-only metadata-only probe (`HEAD /archive`, `GET /json` mounts/workdir/volumes/
+  entrypoint/cmd, `GET /changes` excluding deleted paths, and FHS probes up to 64 probes at
+  concurrency 6) setting `truncated: true` and an explanatory `note`. File reads use the archive
+  endpoint
   through Bollard `download_from_container` with an incremental streaming tar parser (USTAR, PAX
   and GNU long names, PAX size/path/linkpath, octal and base-256 sizes, checksum validation) that
   skips member payloads and padding without buffering file bodies. It accepts absolute paths only,

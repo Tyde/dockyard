@@ -3962,6 +3962,7 @@ mod files_tests {
             path: "/".into(),
             entries: Vec::new(),
             truncated: false,
+            note: None,
         })
     }
 
@@ -3996,6 +3997,7 @@ mod files_tests {
             path: "/".into(),
             entries,
             truncated: false,
+            note: None,
         })
     }
 
@@ -4116,6 +4118,7 @@ mod files_tests {
                     link_target: None,
                 }],
                 truncated: false,
+                note: None,
             }),
         ));
         store.apply(BackendEvent::CommandDone(command.id, Ok(())));
@@ -4212,6 +4215,7 @@ mod files_tests {
                 path: "/app".into(),
                 entries: vec![file_entry("notes.txt", "/app/notes.txt", 3)],
                 truncated: false,
+                note: None,
             }),
         ));
         store.apply(BackendEvent::CommandDone(command.id, Ok(())));

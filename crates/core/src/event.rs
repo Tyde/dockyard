@@ -161,6 +161,8 @@ pub struct ContainerListing {
     pub entries: Vec<ContainerEntry>,
     #[serde(default)]
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// A single file read from a container. Never print its bytes in debug output.
@@ -460,6 +462,7 @@ mod tests {
                 },
             ],
             truncated: true,
+            note: None,
         });
         let file = ContainerFilesResponse::File(ContainerFile {
             path: "/app/README.md".into(),
@@ -484,6 +487,16 @@ mod tests {
         let listing: ContainerListing =
             serde_json::from_str(r#"{"path":"/","entries":[]}"#).unwrap();
         assert!(!listing.truncated);
+        assert_eq!(listing.note, None);
+        let noted = ContainerListing {
+            path: "/".into(),
+            entries: vec![],
+            truncated: true,
+            note: Some("Partial metadata-only listing".into()),
+        };
+        let noted_json = serde_json::to_string(&noted).unwrap();
+        let noted_back: ContainerListing = serde_json::from_str(&noted_json).unwrap();
+        assert_eq!(noted, noted_back);
         let file: ContainerFile =
             serde_json::from_str(r#"{"path":"/x","size":3,"bytes":[1,2,3]}"#).unwrap();
         assert!(!file.truncated);

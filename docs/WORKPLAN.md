@@ -4,9 +4,10 @@
 
 Phase 1 is complete. Phase 2 continues with Docker and Compose, and Phase 3 cross-workstream
 features have started. Keep Kubernetes on hold.
-The latest committed milestones include the container files core contract and read-only Files
-browser on local `main`; check `git status --short --branch` and `git log -5 --oneline` for newer
-work. The workflow file exists but there is no remote or active CI.
+The latest committed milestones include the container files core contract, read-only Files
+browser, and bounded archive/metadata-only fallback for stopped and shell-less containers on
+local `main`; check `git status --short --branch` and `git log -5 --oneline` for newer work.
+GitHub Actions CI (`ci.yml`) and release (`release.yml`) workflows are active on `origin/main`.
 
 - Start with [CLAUDE.md](../CLAUDE.md), the [current UI](UI-SPEC.md#current-docker-ui) and
   [architecture decisions](ARCHITECTURE.md#decision-log), including [contract changes](ARCHITECTURE.md#contract-changes).
@@ -87,26 +88,27 @@ work. The workflow file exists but there is no remote or active CI.
   `ContainerFilesResponse` events and a per-command Store inbox. `crates/docker/src/container_files.rs`
   lists running-container directories through a bounded read-only `/bin/sh` exec (path strictly
   positional, NUL-framed records) to avoid Docker’s recursive archive download on large trees such
-  as `nginx-proxy-manager-app-1:/` (a ~1 GiB archive over SSH), with archive fallback for stopped
-  containers, shell-less images and exec failures. File reads stream Docker’s archive endpoint
-  through an incremental tar parser, with path-safety checks and caps (2000 entries / 1 MiB listing
-  strings, 4 MiB regular-file reads, 20 s timeout, 4 concurrent permits), never extracting or
-  writing container files; `FakeBackend` provides a deterministic virtual filesystem. The
-  JetBrains-New-UI-style overlay has Up/Refresh/×, breadcrumbs, a dense entry list with
-  truncation/error/empty states, text/binary preview capped at 64 KiB, Copy and native-dialog
+  as `nginx-proxy-manager-app-1:/` (a ~1 GiB archive over SSH). Stopped, paused/restarting, and
+  shell-less containers fall back to a bounded archive stream (6 s soft timeout, 16 MiB byte budget,
+  early break on root entry cap) and, when a large directory exceeds that budget, switch to a
+  read-only metadata-only fallback (`HEAD /containers/{id}/archive`, `GET /json` mounts/workdir/
+  volumes/entrypoint/cmd, `GET /changes` excluding deleted paths, and standard FHS probes)
+  returning a `ContainerListing.note` banner in the modal. File reads stream Docker’s archive
+  endpoint through an incremental tar parser, with path-safety checks and caps (2000 entries /
+  1 MiB listing strings, 4 MiB regular-file reads, 20 s timeout, 4 concurrent permits), never
+  extracting or writing container files; `FakeBackend` provides a deterministic virtual filesystem.
+  The JetBrains-New-UI-style overlay has Up/Refresh/×, breadcrumbs, a dense entry list with
+  truncation/note/error/empty states, text/binary preview capped at 64 KiB, Copy and native-dialog
   Download… with sanitized filenames, keyboard navigation, full background pointer and shortcut
-  capture, and closes on disconnect/container removal. Focused tests pass (`dockyard-core` 68,
-  `dockyard-docker` 60, `dockyard-ui` 121); a read-only check against `ssh://rocky` verified listing
-  `/` and `/app` and reading `/etc/hostname` on `nginx-proxy-manager-app-1` in about 1 s, and the
-  modal/save dialog has not had a native-window visual pass yet. Stopped large containers and
-  shell-less running images still fall back to the recursive archive and can hit the 20 s timeout
-  on very large directories.
-- **Suggested next steps, pending user direction**: (1) manual native-window visual check on
-  `ssh://rocky` and `--fake` for Search Everywhere, Live diff, tree context menus, single remote
-  tab row, concurrent fetches, zerolog/Pino/Postgres log colours, quieted old exits,
-  jump-to-definition, Compose hover tooltips, the diagnostics, and the Files modal/save dialog;
-  or (2) extend read-only Files browser checks to stopped/shell-less containers and explore a
-  metadata-only fallback for very large stopped directories.
+  capture, and closes on disconnect/container removal.
+- **Native-window visual verification pass (1) passed** on `--fake` and `ssh://rocky` across Search
+  Everywhere, Live diff, Services tree context menus, single-row remote YAML tab bar, concurrent
+  fetches, zerolog/Pino/Postgres log colours, quieted old exits, jump-to-definition, Compose hover
+  tooltips & Image Versions/Tags modal, Phase 3 diagnostics, Compose output console, and the Files
+  modal/save dialog.
+- **Suggested next steps, pending user direction**: begin Phase 4 hardening (large clusters/slow
+  connections, Windows named pipes & Podman verification, startup performance budget, packaging/
+  signing) or begin Kubernetes (Workstream E) when ready.
 - **Polish after a real-host review (2026-12-12 & 2026-12-15)**: log levels are detected from text, old
   exits no longer fill the inspector, and remote YAML uses one tab row. On 2026-12-15 Rocky was
   reachable and verified read-only (`integration`, `compose_files`, sample log prefixes and old
@@ -116,17 +118,15 @@ work. The workflow file exists but there is no remote or active CI.
 - **Current limits** — no saving in `--fake`/demo mode, image build or push, or Kubernetes
   backend. The container file browser is read-only and bounded (no writes, extraction or search;
   directories return immediate children only). Running containers list via a fixed `/bin/sh` exec;
-  stopped/shell-less containers fall back to Docker’s recursive archive, which can time out on
-  very large directories. Both local `--compose` files and SSH Compose stacks support
+  stopped, paused/restarting, and shell-less containers use bounded archive streaming (6 s / 16 MiB)
+  with a partial metadata-only fallback (`HEAD /archive` + inspect/changes + FHS probes) for very
+  large directories (which only discovers known/changed/FHS top-level entries rather than arbitrary
+  unindexed paths). Both local `--compose` files and SSH Compose stacks support
   conflict-checked Save and confirmed Up / Recreate / Down (with local `--compose` able to target
   a remote Engine). Exec opens a real shell immediately on a live container.
-- At this milestone the local build, formatting, strict Clippy and 271 workspace tests passed
-  (1 opt-in language server test ignored). All 5 Docker stand-in integration tests (`replay`,
-  `lifecycle`, `exec`), the Dockhand archive/exec stand-in test, and `sh crates/docker/tests/ssh-replay.sh`
-  passed. The read-only Rocky `integration` and `compose_files` suites passed earlier at `91ace26`.
-  Lifecycle writes, remote Compose saves/applies, and interactive exec were exercised only in
-  simulation and local stand-ins, and Search Everywhere, Live diff, remote Compose editing, and
-  context menus have not had a native-window visual pass yet.
+- The native-window visual pass has been completed; lifecycle writes, remote Compose saves/applies,
+  and interactive exec remain exercised in simulation and local stand-ins, while opt-in live tests
+  cover read-only `integration`, `compose_files`, and `container_files` suites.
 
 ## Phase 0: contracts + framework spike (1–2 weeks)
 - [x] Cargo workspace with empty crates (see ARCHITECTURE.md § Workspace layout)
@@ -136,7 +136,7 @@ work. The workflow file exists but there is no remote or active CI.
 - [x] Framework spike: GPUI vs iced on tree (2k nodes), logs (200k lines), editor (5k-line YAML).
       Plan, layout, metrics and targets: `docs/SPIKE.md`
 - [x] Record decision + numbers (iced) in ARCHITECTURE.md § Decision log
-- [ ] CI: build, test, clippy, fmt on Linux/macOS/Windows (workflow written, not yet run on GitHub)
+- [x] CI: build, test, clippy, fmt on Linux/macOS/Windows (GitHub Actions CI & release workflows active on `origin/main`)
 
 ## Phase 1: one thin feature end to end (~4 weeks)
 Docker, read-only, through every layer: `docker` → store → tree → inspector → logs.
@@ -200,15 +200,15 @@ The other workstreams below remain longer-term goals.
 - [x] Search Everywhere palette (Cmd/Ctrl+K) over problems, resources, editor tabs and context
       actions; Cmd/Ctrl+1/4/6/7 panel shortcuts, tree status chips and keyboard navigation,
       log level filter and line copy, copyable inspector fields and shared button styles.
-      Covered by unit tests; no native-window visual pass yet.
+      Covered by unit tests and a native-window visual pass.
 - [x] Read-only Container `Files…` browser: inspector modal with breadcrumbs/Up/Refresh, dense
       entry list, text/binary preview, Copy and native Download…, keyboard navigation and full
       background capture; additive core contract, bounded read-only exec directory listing for
-      running containers with archive streaming fallback/file reads, path-safety and size caps,
-      and deterministic FakeBackend filesystem. Covered by tar-parser/exec/HTTP stand-in and unit
-      tests plus a read-only `ssh://rocky` check of listing and file reads; no native-window
-      visual pass yet, and stopped/shell-less large directories still use recursive archive
-      fallback.
+      running containers, bounded archive streaming (6 s / 16 MiB) with read-only metadata-only
+      fallback (`HEAD /archive`, inspect/changes, FHS probes) for large stopped/shell-less
+      directories, incremental tar file reads, path-safety and size caps, and deterministic
+      FakeBackend filesystem. Covered by unit tests, HTTP stand-in tests, opt-in `container_files`
+      integration test, and native-window visual pass.
 
 ## Phase 3: features that cross workstreams
 Inline status, diagnostics with quick fixes, live-vs-file diff, jump to definition. Each is a
@@ -216,33 +216,33 @@ joint ticket with one named owner.
 
 - [x] Live-vs-file Compose diff (`dockyard-diagnostics::drift`, `dockyard-editor::DiffEntry`,
       `dockyard-compose` inlay/diagnostic providers, editor `Live diff` view with `Use deployed`
-      revert, inspector unapplied-changes card, and Search Everywhere toggle). Covered by unit tests;
-      no native-window visual pass yet.
+      `Use deployed value` revert, inspector unapplied-changes card, and Search Everywhere toggle).
+      Covered by unit tests and a native-window visual pass.
 - [x] Services tree right-click context menus (`crates/ui/src/menu.rs` + `tree.rs` + `shell.rs`)
       mirroring inspector and Compose actions with confirmation routing and keyboard navigation.
-      Covered by unit tests; no native-window visual pass yet.
+      Covered by unit tests and a native-window visual pass.
 - [x] Single-row SSH tab bar fix (`Live diff · N` and `▲ N` inline only when non-zero) plus
       editable remote SSH Compose stacks (`Command::WriteCompose` and `Command::RemoteCompose`
       over SSH and Dockhand archive/exec) with auto-pin on edit, conflict-checked Save, and
-      confirmed Up / Recreate / Down. Covered by unit and stand-in tests; no native-window pass yet.
+      confirmed Up / Recreate / Down. Covered by unit/stand-in tests and a native-window visual pass.
 - [x] JetBrains-style Compose hover tooltips & `F1` / `Ctrl+Q` Quick Documentation
       (`crates/editor/src/hover.rs`, `crates/compose/{spec,registry,hover}.rs`,
       `crates/ui/src/editor/hover.rs`) combining live Store state, Compose Spec docs, cross-file
-      links, overlapping diagnostics with quick fixes, and cached OCI/Docker Hub tag lookup. Covered
-      by unit tests; no native-window visual pass yet.
+      links, overlapping diagnostics with quick fixes, and cached OCI/Docker Hub tag lookup.
+      Covered by unit tests and a native-window visual pass.
 - [x] Phase 3 Compose & container diagnostics rules (`crates/diagnostics/src/{compose,container}.rs`,
       `crates/compose/src/{model,lib}.rs`, `crates/ui/src/diagnostics.rs`) covering intra-file and
       live host-port collisions, unpinned `:latest` / implicit-latest tags, `FindingKind::StaleImage`
       local tag drift, and missing health checks (broken `depends_on` `service_healthy` with
-      `service_started` quick fix, plus always-on published services). Covered by unit tests; no
-      native-window visual pass yet.
+      `service_started` quick fix, plus always-on published services). Covered by unit tests and
+      a native-window visual pass.
 - [x] Multi-stack Compose hover fixes (`crates/ui/src/{editor,remote,shell}.rs`,
       `crates/ui/src/editor/overlay.rs`, `crates/compose/src/hover.rs`,
       `crates/editor/src/syntax.rs`) and modal Image Versions & Tags Overview panel
       (`crates/ui/src/editor/tags.rs`, `crates/compose/src/registry.rs`, `crates/editor/src/hover.rs`)
       with search/category/variant filters, major-track grouping, local Docker tag merge,
-      `Refresh`, `Copy`, and one-click `Use` tag updates with undo. Covered by unit tests; no
-      native-window visual pass yet.
+      `Refresh`, `Copy`, and one-click `Use` tag updates with undo. Covered by unit tests and a
+      native-window visual pass.
 
 ## Phase 4: hardening
 Large clusters, slow connections, credential plugins, Windows pipes, Podman, accessibility,
@@ -289,6 +289,15 @@ project names separated by commas. To repeat the earlier Rocky check, verify the
 ```sh
 DOCKER_HOST=ssh://rocky DOCKYARD_TEST_COMPOSE_PROJECTS=immich,infisical,nginx-proxy-manager \
   cargo test -p dockyard-docker --features integration --locked --test compose_files
+```
+
+The Container Files integration test returns early unless `DOCKYARD_TEST_CONTAINER_FILES=1` or
+`DOCKYARD_TEST_FILE_CONTAINERS=<comma-separated names>` is set, and runs read-only directory
+listings and `/etc/hostname` reads across running and stopped containers.
+
+```sh
+DOCKER_HOST=ssh://rocky DOCKYARD_TEST_CONTAINER_FILES=1 \
+  cargo test -p dockyard-docker --features integration --locked --test container_files
 ```
 
 UI verification currently uses Rust tests and manual native-window checks. In `--fake`, select

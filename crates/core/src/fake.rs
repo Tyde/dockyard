@@ -736,6 +736,7 @@ fn fake_container_listing(
         path,
         entries,
         truncated: false,
+        note: None,
     }))
 }
 

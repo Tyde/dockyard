@@ -2,15 +2,20 @@
 //!
 //! Archives are parsed incrementally over the response stream so file bodies are never
 //! buffered unless they are the requested file (and then at most [`MAX_FILE_BYTES`]).
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::pin::Pin;
 use std::time::Duration;
 
 use bollard::{
     Docker,
+    container::PathStatResponse,
     errors::Error as BollardError,
     exec::{CreateExecOptions, StartExecOptions, StartExecResults},
-    query_parameters::DownloadFromContainerOptionsBuilder,
+    models::{ChangeType, ContainerInspectResponse, FilesystemChange},
+    query_parameters::{
+        ContainerArchiveInfoOptionsBuilder, DownloadFromContainerOptionsBuilder,
+        InspectContainerOptions,
+    },
 };
 use dockyard_core::{
     BackendError, ContainerEntry, ContainerEntryKind, ContainerFile, ContainerFilesResponse,
@@ -28,6 +33,27 @@ const MAX_LINK_BYTES: usize = 4096;
 const MAX_METADATA_BYTES: u64 = 64 * 1024;
 const MAX_LISTING_STRING_BYTES: usize = 1024 * 1024;
 const MAX_EXEC_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+const ARCHIVE_LIST_SOFT_TIMEOUT: Duration = Duration::from_secs(6);
+const ARCHIVE_LIST_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_METADATA_PROBES: usize = 64;
+const METADATA_PROBE_CONCURRENCY: usize = 6;
+const METADATA_FALLBACK_NOTE: &str = "Partial metadata-only listing (archive exceeded limit) — open a smaller subdirectory for full contents";
+
+// Go io/fs.FileMode type bits serialized by Docker's X-Docker-Container-Path-Stat header.
+const GO_MODE_DIR: u32 = 1 << 31;
+const GO_MODE_SYMLINK: u32 = 1 << 27;
+const GO_MODE_DEVICE: u32 = 1 << 26;
+const GO_MODE_NAMED_PIPE: u32 = 1 << 25;
+const GO_MODE_SOCKET: u32 = 1 << 24;
+const GO_MODE_CHAR_DEVICE: u32 = 1 << 21;
+const GO_MODE_IRREGULAR: u32 = 1 << 19;
+const GO_MODE_TYPE: u32 = GO_MODE_DIR
+    | GO_MODE_SYMLINK
+    | GO_MODE_DEVICE
+    | GO_MODE_NAMED_PIPE
+    | GO_MODE_SOCKET
+    | GO_MODE_CHAR_DEVICE
+    | GO_MODE_IRREGULAR;
 
 /// Fixed read-only script used for running containers. The requested path is passed as
 /// positional argument `$1` and never interpolated into this script.
@@ -92,7 +118,12 @@ impl Request {
             .detail
             .get("running")
             .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
+            .unwrap_or(false)
+            && snapshot
+                .detail
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|status| status == "running");
         let path = normalize_path(path).map_err(BackendError::Failed)?;
         Ok(Self {
             container: target.key.clone(),
@@ -158,12 +189,26 @@ async fn list_container_directory(
             match exec_list_directory(docker, container, &path).await? {
                 ExecListOutcome::Listing(listing) => Ok(ContainerFilesResponse::Listing(listing)),
                 ExecListOutcome::Fallback => Ok(ContainerFilesResponse::Listing(
-                    archive_listing(docker, container, &path).await?,
+                    archive_listing_with_fallback(
+                        docker,
+                        container,
+                        &path,
+                        Some(ARCHIVE_LIST_MAX_BYTES),
+                        Some(ARCHIVE_LIST_SOFT_TIMEOUT),
+                    )
+                    .await?,
                 )),
             }
         } else {
             Ok(ContainerFilesResponse::Listing(
-                archive_listing(docker, container, &path).await?,
+                archive_listing_with_fallback(
+                    docker,
+                    container,
+                    &path,
+                    Some(ARCHIVE_LIST_MAX_BYTES),
+                    Some(ARCHIVE_LIST_SOFT_TIMEOUT),
+                )
+                .await?,
             ))
         }
     };
@@ -175,10 +220,12 @@ async fn list_container_directory(
     }
 }
 
-async fn archive_listing(
+async fn archive_listing_with_fallback(
     docker: &Docker,
     container: &str,
     path: &str,
+    max_bytes: Option<u64>,
+    soft_timeout: Option<Duration>,
 ) -> Result<ContainerListing, BackendError> {
     let options = DownloadFromContainerOptionsBuilder::default()
         .path(path)
@@ -186,9 +233,258 @@ async fn archive_listing(
     let stream = docker
         .download_from_container(container, Some(options))
         .map_err(|error| transport_message(&error, path));
-    list_archive(stream, path)
+    match list_archive_bounded(stream, path, max_bytes, soft_timeout)
         .await
-        .map_err(BackendError::Failed)
+        .map_err(BackendError::Failed)?
+    {
+        ArchiveListOutcome::Complete(listing) => Ok(listing),
+        ArchiveListOutcome::Partial {
+            listing,
+            confirmed_dir,
+        } => metadata_fallback_listing(docker, container, path, listing, confirmed_dir).await,
+    }
+}
+
+fn stat_entry_kind(mode: u32) -> ContainerEntryKind {
+    if mode & GO_MODE_DIR != 0 {
+        ContainerEntryKind::Directory
+    } else if mode & GO_MODE_SYMLINK != 0 {
+        ContainerEntryKind::Symlink
+    } else if mode & GO_MODE_TYPE == 0 {
+        ContainerEntryKind::File
+    } else {
+        ContainerEntryKind::Other
+    }
+}
+
+fn immediate_child_under<'a>(dir: &str, target: &'a str) -> Option<&'a str> {
+    if target == dir {
+        return None;
+    }
+    let rest = if dir == "/" {
+        target.strip_prefix('/')?
+    } else {
+        target.strip_prefix(dir)?.strip_prefix('/')?
+    };
+    let child = rest.split('/').next()?;
+    if valid_child_name(child) {
+        Some(child)
+    } else {
+        None
+    }
+}
+
+fn add_candidate_path(out: &mut BTreeSet<String>, dir: &str, raw_path: &str) {
+    let Ok(normalized) = normalize_path(raw_path) else {
+        return;
+    };
+    if let Some(child) = immediate_child_under(dir, &normalized) {
+        out.insert(child.to_owned());
+    }
+}
+
+fn extract_inspect_candidates(inspect: &ContainerInspectResponse, dir: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if let Some(mounts) = inspect.mounts.as_deref() {
+        for mount in mounts {
+            if let Some(destination) = mount.destination.as_deref() {
+                add_candidate_path(&mut out, dir, destination);
+            }
+        }
+    }
+    if let Some(config) = inspect.config.as_ref() {
+        if let Some(working_dir) = config.working_dir.as_deref() {
+            add_candidate_path(&mut out, dir, working_dir);
+        }
+        if let Some(volumes) = config.volumes.as_deref() {
+            for volume in volumes {
+                add_candidate_path(&mut out, dir, volume);
+            }
+        }
+        for args in [config.entrypoint.as_deref(), config.cmd.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            for arg in args {
+                if arg.starts_with('/') {
+                    add_candidate_path(&mut out, dir, arg);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_deleted_or_under_deleted(path: &str, deleted: &HashSet<String>) -> bool {
+    if deleted.is_empty() {
+        return false;
+    }
+    if deleted.contains(path) {
+        return true;
+    }
+    let mut current = path;
+    while let Some((parent, _)) = current.rsplit_once('/') {
+        if parent.is_empty() {
+            break;
+        }
+        if deleted.contains(parent) {
+            return true;
+        }
+        current = parent;
+    }
+    false
+}
+
+fn extract_change_candidates(changes: &[FilesystemChange], dir: &str) -> BTreeSet<String> {
+    let deleted: HashSet<String> = changes
+        .iter()
+        .filter(|change| change.kind == ChangeType::_2)
+        .filter_map(|change| normalize_path(&change.path).ok())
+        .collect();
+    let mut out = BTreeSet::new();
+    for change in changes {
+        if change.kind == ChangeType::_2 {
+            continue;
+        }
+        let Ok(normalized) = normalize_path(&change.path) else {
+            continue;
+        };
+        if is_deleted_or_under_deleted(&normalized, &deleted) {
+            continue;
+        }
+        if let Some(child) = immediate_child_under(dir, &normalized) {
+            out.insert(child.to_owned());
+        }
+    }
+    out
+}
+
+fn standard_fhs_candidates(dir: &str) -> &'static [&'static str] {
+    match dir {
+        "/" => &[
+            "app", "bin", "boot", "config", "data", "dev", "etc", "home", "lib", "lib64", "media",
+            "mnt", "opt", "proc", "root", "run", "sbin", "srv", "sys", "tmp", "usr", "var",
+        ],
+        "/usr" => &[
+            "bin", "include", "lib", "lib64", "libexec", "local", "sbin", "share", "src",
+        ],
+        "/var" => &[
+            "cache", "lib", "local", "lock", "log", "opt", "run", "spool", "tmp", "www",
+        ],
+        _ => &[],
+    }
+}
+
+fn collect_probe_candidates(
+    partial: &ContainerListing,
+    inspect: Option<&ContainerInspectResponse>,
+    changes: Option<&[FilesystemChange]>,
+    dir: &str,
+) -> Vec<String> {
+    let mut seen: HashSet<String> = partial
+        .entries
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect();
+    let mut candidates = Vec::new();
+    let push_name = |name: &str, seen: &mut HashSet<String>, out: &mut Vec<String>| {
+        if out.len() >= MAX_METADATA_PROBES {
+            return;
+        }
+        if valid_child_name(name) && seen.insert(name.to_owned()) {
+            out.push(name.to_owned());
+        }
+    };
+
+    if let Some(inspect) = inspect {
+        for name in extract_inspect_candidates(inspect, dir) {
+            push_name(&name, &mut seen, &mut candidates);
+        }
+    }
+    if let Some(changes) = changes {
+        for name in extract_change_candidates(changes, dir) {
+            push_name(&name, &mut seen, &mut candidates);
+        }
+    }
+    for &name in standard_fhs_candidates(dir) {
+        push_name(name, &mut seen, &mut candidates);
+    }
+    candidates
+}
+
+async fn stat_container_path(
+    docker: &Docker,
+    container: &str,
+    path: &str,
+) -> Result<PathStatResponse, BollardError> {
+    let options = ContainerArchiveInfoOptionsBuilder::default()
+        .path(path)
+        .build();
+    docker
+        .get_container_archive_info(container, Some(options))
+        .await
+}
+
+async fn metadata_fallback_listing(
+    docker: &Docker,
+    container: &str,
+    path: &str,
+    partial: ContainerListing,
+    confirmed_dir: bool,
+) -> Result<ContainerListing, BackendError> {
+    if !confirmed_dir {
+        let stat = stat_container_path(docker, container, path)
+            .await
+            .map_err(|error| BackendError::Failed(transport_message(&error, path)))?;
+        if stat_entry_kind(stat.file_mode) != ContainerEntryKind::Directory {
+            return Err(BackendError::Failed(format!(
+                "Path is not a directory: {path}"
+            )));
+        }
+    }
+
+    let (inspect_res, changes_res) = tokio::join!(
+        docker.inspect_container(container, None::<InspectContainerOptions>),
+        docker.container_changes(container)
+    );
+    let inspect = inspect_res.ok();
+    let changes = changes_res.ok().flatten();
+    let candidates = collect_probe_candidates(&partial, inspect.as_ref(), changes.as_deref(), path);
+
+    let probed: Vec<(String, Option<PathStatResponse>)> = futures_util::stream::iter(candidates)
+        .map(|name| async move {
+            let child_path = join_child(path, &name);
+            let stat = stat_container_path(docker, container, &child_path)
+                .await
+                .ok();
+            (name, stat)
+        })
+        .buffer_unordered(METADATA_PROBE_CONCURRENCY)
+        .collect()
+        .await;
+
+    let mut collector = ChildCollector::new();
+    for entry in partial.entries {
+        collector.add(
+            path,
+            &entry.name,
+            entry.kind,
+            entry.size,
+            entry.link_target.as_deref().unwrap_or(""),
+        );
+    }
+    for (name, stat) in probed {
+        let Some(stat) = stat else {
+            continue;
+        };
+        let kind = stat_entry_kind(stat.file_mode);
+        let size = u64::try_from(stat.size).unwrap_or(0);
+        collector.add(path, &name, kind, size, &stat.link_target);
+    }
+    let mut listing = collector.finish(path);
+    listing.truncated = true;
+    listing.note = Some(METADATA_FALLBACK_NOTE.to_owned());
+    Ok(listing)
 }
 
 enum ExecListOutcome {
@@ -407,10 +703,26 @@ fn transport_message(error: &BollardError, path: &str) -> String {
     }
 }
 
+enum ArchiveStreamError {
+    BudgetExceeded,
+    Failed(String),
+}
+
+impl ArchiveStreamError {
+    fn into_string(self) -> String {
+        match self {
+            Self::BudgetExceeded => "Container archive exceeded limit".into(),
+            Self::Failed(message) => message,
+        }
+    }
+}
+
 struct ArchiveStream<S, B> {
     stream: Pin<Box<S>>,
     current: Option<B>,
     pos: usize,
+    bytes_read: u64,
+    max_bytes: Option<u64>,
 }
 
 impl<S, B> ArchiveStream<S, B>
@@ -419,28 +731,48 @@ where
     B: AsRef<[u8]>,
 {
     fn new(stream: S) -> Self {
+        Self::with_limit(stream, None)
+    }
+
+    fn with_limit(stream: S, max_bytes: Option<u64>) -> Self {
         Self {
             stream: Box::pin(stream),
             current: None,
             pos: 0,
+            bytes_read: 0,
+            max_bytes,
         }
     }
 
-    async fn next_chunk(&mut self) -> Result<Option<B>, String> {
+    fn check_budget(&self) -> Result<(), ArchiveStreamError> {
+        if self.max_bytes.is_some_and(|limit| self.bytes_read > limit) {
+            Err(ArchiveStreamError::BudgetExceeded)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn record_bytes(&mut self, count: u64) -> Result<(), ArchiveStreamError> {
+        self.bytes_read = self.bytes_read.saturating_add(count);
+        self.check_budget()
+    }
+
+    async fn next_chunk(&mut self) -> Result<Option<B>, ArchiveStreamError> {
         match self.stream.as_mut().next().await {
             Some(Ok(chunk)) => Ok(Some(chunk)),
-            Some(Err(error)) => Err(error),
+            Some(Err(error)) => Err(ArchiveStreamError::Failed(error)),
             None => Ok(None),
         }
     }
 
-    async fn ensure_current(&mut self) -> Result<bool, String> {
+    async fn ensure_current(&mut self) -> Result<bool, ArchiveStreamError> {
         loop {
             if let Some(chunk) = self.current.as_ref()
                 && self.pos < chunk.as_ref().len()
             {
                 return Ok(true);
             }
+            self.check_budget()?;
             self.current = None;
             self.pos = 0;
             match self.next_chunk().await? {
@@ -458,26 +790,28 @@ where
 
     /// Reads exactly `n` bytes. Returns `Ok(None)` when the stream ends at a clean boundary
     /// before any byte of the request is available.
-    async fn read_exact(&mut self, mut n: usize) -> Result<Option<Vec<u8>>, String> {
+    async fn read_exact(&mut self, mut n: usize) -> Result<Option<Vec<u8>>, ArchiveStreamError> {
         let mut out = Vec::with_capacity(n.min(64 * 1024));
         while n > 0 {
             if !self.ensure_current().await? {
                 if out.is_empty() {
                     return Ok(None);
                 }
-                return Err("Container archive ended unexpectedly".into());
+                return Err(ArchiveStreamError::Failed(
+                    "Container archive ended unexpectedly".into(),
+                ));
             }
             let (take, chunk_len) = {
-                let chunk = self
-                    .current
-                    .as_ref()
-                    .ok_or_else(|| "Container archive reader lost its chunk".to_owned())?;
+                let chunk = self.current.as_ref().ok_or_else(|| {
+                    ArchiveStreamError::Failed("Container archive reader lost its chunk".into())
+                })?;
                 let bytes = chunk.as_ref();
                 let available = bytes.len() - self.pos;
                 let take = available.min(n);
                 out.extend_from_slice(&bytes[self.pos..self.pos + take]);
                 (take, bytes.len())
             };
+            self.record_bytes(take as u64)?;
             self.pos += take;
             n -= take;
             if self.pos >= chunk_len {
@@ -488,28 +822,32 @@ where
         Ok(Some(out))
     }
 
-    async fn read_required(&mut self, n: usize) -> Result<Vec<u8>, String> {
+    async fn read_required(&mut self, n: usize) -> Result<Vec<u8>, ArchiveStreamError> {
         match self.read_exact(n).await? {
             Some(bytes) => Ok(bytes),
-            None => Err("Container archive ended unexpectedly".into()),
+            None => Err(ArchiveStreamError::Failed(
+                "Container archive ended unexpectedly".into(),
+            )),
         }
     }
 
-    async fn skip(&mut self, mut n: u64) -> Result<(), String> {
+    async fn skip(&mut self, mut n: u64) -> Result<(), ArchiveStreamError> {
         while n > 0 {
             if !self.ensure_current().await? {
-                return Err("Container archive ended unexpectedly".into());
+                return Err(ArchiveStreamError::Failed(
+                    "Container archive ended unexpectedly".into(),
+                ));
             }
             let (take, chunk_len) = {
-                let chunk = self
-                    .current
-                    .as_ref()
-                    .ok_or_else(|| "Container archive reader lost its chunk".to_owned())?;
+                let chunk = self.current.as_ref().ok_or_else(|| {
+                    ArchiveStreamError::Failed("Container archive reader lost its chunk".into())
+                })?;
                 let bytes = chunk.as_ref();
                 let available = (bytes.len() - self.pos) as u64;
                 let take = available.min(n);
                 (take, bytes.len() as u64)
             };
+            self.record_bytes(take)?;
             self.pos += take as usize;
             n -= take;
             if self.pos as u64 >= chunk_len {
@@ -520,7 +858,7 @@ where
         Ok(())
     }
 
-    async fn skip_padding(&mut self, size: u64) -> Result<(), String> {
+    async fn skip_padding(&mut self, size: u64) -> Result<(), ArchiveStreamError> {
         let pad = (BLOCK as u64 - (size % BLOCK as u64)) % BLOCK as u64;
         self.skip(pad).await
     }
@@ -544,7 +882,7 @@ struct PendingOverrides {
 async fn next_entry<S, B>(
     reader: &mut ArchiveStream<S, B>,
     overrides: &mut PendingOverrides,
-) -> Result<Option<EntryHeader>, String>
+) -> Result<Option<EntryHeader>, ArchiveStreamError>
 where
     S: Stream<Item = Result<B, String>>,
     B: AsRef<[u8]>,
@@ -553,13 +891,13 @@ where
         let Some(block) = reader.read_exact(BLOCK).await? else {
             return Ok(None);
         };
-        let block: [u8; BLOCK] = block
-            .try_into()
-            .map_err(|_| "Container archive has a truncated header".to_owned())?;
+        let block: [u8; BLOCK] = block.try_into().map_err(|_| {
+            ArchiveStreamError::Failed("Container archive has a truncated header".into())
+        })?;
         if block.iter().all(|&byte| byte == 0) {
             return Ok(None);
         }
-        let header = parse_header(&block)?;
+        let header = parse_header(&block).map_err(ArchiveStreamError::Failed)?;
         match header.typeflag {
             b'x' => {
                 if header.size > MAX_METADATA_BYTES {
@@ -568,7 +906,7 @@ where
                     overrides.skip = true;
                 } else {
                     let payload = read_metadata(reader, header.size).await?;
-                    parse_pax_records(&payload, overrides)?;
+                    parse_pax_records(&payload, overrides).map_err(ArchiveStreamError::Failed)?;
                     reader.skip_padding(header.size).await?;
                 }
             }
@@ -635,13 +973,18 @@ where
     }
 }
 
-async fn read_metadata<S, B>(reader: &mut ArchiveStream<S, B>, size: u64) -> Result<Vec<u8>, String>
+async fn read_metadata<S, B>(
+    reader: &mut ArchiveStream<S, B>,
+    size: u64,
+) -> Result<Vec<u8>, ArchiveStreamError>
 where
     S: Stream<Item = Result<B, String>>,
     B: AsRef<[u8]>,
 {
     if size > MAX_METADATA_BYTES {
-        return Err("Container archive metadata is too large".into());
+        return Err(ArchiveStreamError::Failed(
+            "Container archive metadata is too large".into(),
+        ));
     }
     reader.read_required(size as usize).await
 }
@@ -914,6 +1257,7 @@ impl ChildCollector {
             path: requested.to_owned(),
             entries: self.entries,
             truncated: self.truncated,
+            note: None,
         }
     }
 }
@@ -932,120 +1276,231 @@ fn is_requested_file(entry: &[String], requested: &[String]) -> bool {
         && requested[requested.len() - entry.len()..] == *entry
 }
 
+enum ArchiveListOutcome {
+    Complete(ContainerListing),
+    Partial {
+        listing: ContainerListing,
+        confirmed_dir: bool,
+    },
+}
+
+struct ArchiveListState<'a> {
+    requested: &'a str,
+    is_root: bool,
+    root: Vec<String>,
+    basename: Option<String>,
+    has_base_variant: bool,
+    relative: ChildCollector,
+    full: ChildCollector,
+    base: Option<ChildCollector>,
+    saw_relative_marker: bool,
+    saw_unprefixed: bool,
+    saw_full: bool,
+    saw_base: bool,
+    full_root_not_dir: bool,
+    base_root_not_dir: bool,
+}
+
+impl<'a> ArchiveListState<'a> {
+    fn new(requested: &'a str) -> Self {
+        let is_root = requested == "/";
+        let root = requested_segments(requested);
+        let basename = root.last().cloned();
+        let has_base_variant = !is_root && root.len() > 1;
+        Self {
+            requested,
+            is_root,
+            root,
+            basename,
+            has_base_variant,
+            relative: ChildCollector::new(),
+            full: ChildCollector::new(),
+            base: has_base_variant.then(ChildCollector::new),
+            saw_relative_marker: false,
+            saw_unprefixed: false,
+            saw_full: false,
+            saw_base: false,
+            full_root_not_dir: false,
+            base_root_not_dir: false,
+        }
+    }
+
+    fn process_header(&mut self, header: &EntryHeader) {
+        let kind = entry_kind(header.typeflag);
+        if header.name == "." || header.name.starts_with("./") {
+            self.saw_relative_marker = true;
+        }
+        let Some(segments) = archive_segments(&header.name) else {
+            return;
+        };
+        if self.is_root {
+            if segments.len() == 1 {
+                self.relative.add(
+                    self.requested,
+                    &segments[0],
+                    kind,
+                    header.size,
+                    &header.link_name,
+                );
+            }
+            return;
+        }
+        if segments.is_empty() {
+            return;
+        }
+        let starts_full = segments.len() >= self.root.len()
+            && segments
+                .iter()
+                .zip(&self.root)
+                .all(|(segment, root_segment)| segment == root_segment);
+        let starts_base = self.has_base_variant
+            && self
+                .basename
+                .as_deref()
+                .is_some_and(|base| segments.first().is_some_and(|segment| segment == base));
+        if !starts_full && !starts_base {
+            self.saw_unprefixed = true;
+        }
+        if segments.len() == 1 {
+            self.relative.add(
+                self.requested,
+                &segments[0],
+                kind,
+                header.size,
+                &header.link_name,
+            );
+        }
+        if starts_full {
+            self.saw_full = true;
+            if segments.len() == self.root.len() {
+                if kind != ContainerEntryKind::Directory {
+                    self.full_root_not_dir = true;
+                }
+            } else if segments.len() == self.root.len() + 1 {
+                self.full.add(
+                    self.requested,
+                    &segments[self.root.len()],
+                    kind,
+                    header.size,
+                    &header.link_name,
+                );
+            }
+        } else if starts_base {
+            self.saw_base = true;
+            if segments.len() == 1 {
+                if kind != ContainerEntryKind::Directory {
+                    self.base_root_not_dir = true;
+                }
+            } else if segments.len() == 2
+                && let Some(collector) = self.base.as_mut()
+            {
+                collector.add(
+                    self.requested,
+                    &segments[1],
+                    kind,
+                    header.size,
+                    &header.link_name,
+                );
+            }
+        }
+    }
+
+    fn finish(self) -> Result<(ContainerListing, bool), String> {
+        let (listing, root_not_dir) =
+            if self.is_root || self.saw_relative_marker || self.saw_unprefixed {
+                (self.relative.finish(self.requested), false)
+            } else if self.saw_full {
+                (self.full.finish(self.requested), self.full_root_not_dir)
+            } else if self.has_base_variant && self.saw_base {
+                (
+                    self.base
+                        .unwrap_or_else(ChildCollector::new)
+                        .finish(self.requested),
+                    self.base_root_not_dir,
+                )
+            } else {
+                (self.relative.finish(self.requested), false)
+            };
+        if root_not_dir {
+            return Err(format!("Path is not a directory: {}", self.requested));
+        }
+        let confirmed_dir = self.is_root
+            || (self.saw_full && !self.full_root_not_dir)
+            || (self.has_base_variant && self.saw_base && !self.base_root_not_dir)
+            || !listing.entries.is_empty();
+        Ok((listing, confirmed_dir))
+    }
+}
+
+async fn parse_archive_entries<S, B>(
+    reader: &mut ArchiveStream<S, B>,
+    state: &mut ArchiveListState<'_>,
+) -> Result<(), ArchiveStreamError>
+where
+    S: Stream<Item = Result<B, String>>,
+    B: AsRef<[u8]>,
+{
+    let mut overrides = PendingOverrides::default();
+    while let Some(header) = next_entry(reader, &mut overrides).await? {
+        state.process_header(&header);
+        if state.is_root && state.relative.truncated {
+            break;
+        }
+        reader.skip(header.size).await?;
+        reader.skip_padding(header.size).await?;
+    }
+    Ok(())
+}
+
+async fn list_archive_bounded<S, B>(
+    stream: S,
+    requested: &str,
+    max_bytes: Option<u64>,
+    soft_timeout: Option<Duration>,
+) -> Result<ArchiveListOutcome, String>
+where
+    S: Stream<Item = Result<B, String>>,
+    B: AsRef<[u8]>,
+{
+    let mut reader = ArchiveStream::with_limit(stream, max_bytes);
+    let mut state = ArchiveListState::new(requested);
+    let outcome = match soft_timeout {
+        Some(limit) => {
+            match tokio::time::timeout(limit, parse_archive_entries(&mut reader, &mut state)).await
+            {
+                Ok(result) => result,
+                Err(_) => Err(ArchiveStreamError::BudgetExceeded),
+            }
+        }
+        None => parse_archive_entries(&mut reader, &mut state).await,
+    };
+    match outcome {
+        Ok(()) => {
+            let (listing, _) = state.finish()?;
+            Ok(ArchiveListOutcome::Complete(listing))
+        }
+        Err(ArchiveStreamError::Failed(message)) => Err(message),
+        Err(ArchiveStreamError::BudgetExceeded) => {
+            let (mut listing, confirmed_dir) = state.finish()?;
+            listing.truncated = true;
+            Ok(ArchiveListOutcome::Partial {
+                listing,
+                confirmed_dir,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
 async fn list_archive<S, B>(stream: S, requested: &str) -> Result<ContainerListing, String>
 where
     S: Stream<Item = Result<B, String>>,
     B: AsRef<[u8]>,
 {
-    let is_root = requested == "/";
-    let root = requested_segments(requested);
-    let basename = root.last().map(String::as_str);
-    let has_base_variant = !is_root && root.len() > 1;
-    let mut relative = ChildCollector::new();
-    let mut full = ChildCollector::new();
-    let mut base = has_base_variant.then(ChildCollector::new);
-    let mut saw_relative_marker = false;
-    let mut saw_unprefixed = false;
-    let mut saw_full = false;
-    let mut saw_base = false;
-    let mut full_root_not_dir = false;
-    let mut base_root_not_dir = false;
-    let mut reader = ArchiveStream::new(stream);
-    let mut overrides = PendingOverrides::default();
-
-    while let Some(header) = next_entry(&mut reader, &mut overrides).await? {
-        let kind = entry_kind(header.typeflag);
-        if header.name == "." || header.name.starts_with("./") {
-            saw_relative_marker = true;
-        }
-        if let Some(segments) = archive_segments(&header.name) {
-            if is_root {
-                if segments.len() == 1 {
-                    relative.add(
-                        requested,
-                        &segments[0],
-                        kind,
-                        header.size,
-                        &header.link_name,
-                    );
-                }
-            } else if !segments.is_empty() {
-                let starts_full = segments.len() >= root.len()
-                    && segments
-                        .iter()
-                        .zip(&root)
-                        .all(|(segment, root_segment)| segment == root_segment);
-                let starts_base = has_base_variant
-                    && basename.is_some_and(|base| {
-                        segments.first().is_some_and(|segment| segment == base)
-                    });
-                if !starts_full && !starts_base {
-                    saw_unprefixed = true;
-                }
-                if segments.len() == 1 {
-                    relative.add(
-                        requested,
-                        &segments[0],
-                        kind,
-                        header.size,
-                        &header.link_name,
-                    );
-                }
-                if starts_full {
-                    saw_full = true;
-                    if segments.len() == root.len() {
-                        if kind != ContainerEntryKind::Directory {
-                            full_root_not_dir = true;
-                        }
-                    } else if segments.len() == root.len() + 1 {
-                        full.add(
-                            requested,
-                            &segments[root.len()],
-                            kind,
-                            header.size,
-                            &header.link_name,
-                        );
-                    }
-                } else if starts_base {
-                    saw_base = true;
-                    if segments.len() == 1 {
-                        if kind != ContainerEntryKind::Directory {
-                            base_root_not_dir = true;
-                        }
-                    } else if segments.len() == 2
-                        && let Some(collector) = base.as_mut()
-                    {
-                        collector.add(
-                            requested,
-                            &segments[1],
-                            kind,
-                            header.size,
-                            &header.link_name,
-                        );
-                    }
-                }
-            }
-        }
-        reader.skip(header.size).await?;
-        reader.skip_padding(header.size).await?;
+    match list_archive_bounded(stream, requested, None, None).await? {
+        ArchiveListOutcome::Complete(listing) => Ok(listing),
+        ArchiveListOutcome::Partial { listing, .. } => Ok(listing),
     }
-
-    let (listing, root_not_dir) = if is_root || saw_relative_marker || saw_unprefixed {
-        (relative.finish(requested), false)
-    } else if saw_full {
-        (full.finish(requested), full_root_not_dir)
-    } else if has_base_variant && saw_base {
-        (
-            base.unwrap_or_else(ChildCollector::new).finish(requested),
-            base_root_not_dir,
-        )
-    } else {
-        (relative.finish(requested), false)
-    };
-    if root_not_dir {
-        return Err(format!("Path is not a directory: {requested}"));
-    }
-    Ok(listing)
 }
 
 async fn read_archive<S, B>(stream: S, requested: &str) -> Result<ContainerFile, String>
@@ -1060,12 +1515,21 @@ where
     let mut reader = ArchiveStream::new(stream);
     let mut overrides = PendingOverrides::default();
 
-    while let Some(header) = next_entry(&mut reader, &mut overrides).await? {
+    while let Some(header) = next_entry(&mut reader, &mut overrides)
+        .await
+        .map_err(ArchiveStreamError::into_string)?
+    {
         let matches = archive_segments(&header.name)
             .is_some_and(|segments| is_requested_file(&segments, &root));
         if !matches {
-            reader.skip(header.size).await?;
-            reader.skip_padding(header.size).await?;
+            reader
+                .skip(header.size)
+                .await
+                .map_err(ArchiveStreamError::into_string)?;
+            reader
+                .skip_padding(header.size)
+                .await
+                .map_err(ArchiveStreamError::into_string)?;
             continue;
         }
         match entry_kind(header.typeflag) {
@@ -1077,7 +1541,10 @@ where
                 } else {
                     size as usize
                 };
-                let bytes = reader.read_required(take).await?;
+                let bytes = reader
+                    .read_required(take)
+                    .await
+                    .map_err(ArchiveStreamError::into_string)?;
                 return Ok(ContainerFile {
                     path: requested.to_owned(),
                     size,
@@ -2353,6 +2820,616 @@ mod tests {
                 .map(|entry| entry.name.as_str())
                 .collect::<Vec<_>>(),
             vec!["fallback.txt"]
+        );
+
+        server.abort();
+    }
+
+    fn encode_base64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = chunk.get(1).copied().unwrap_or(0);
+            let b2 = chunk.get(2).copied().unwrap_or(0);
+            let triple = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((triple >> 6) & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(triple & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    fn path_stat_header(name: &str, size: i64, mode: u32, link_target: &str) -> String {
+        let json = serde_json::json!({
+            "name": name,
+            "size": size,
+            "mode": mode,
+            "linkTarget": link_target,
+        });
+        encode_base64(json.to_string().as_bytes())
+    }
+
+    fn decode_archive_query_path(raw_target: &str) -> String {
+        url::Url::parse(&format!("http://localhost{raw_target}"))
+            .ok()
+            .and_then(|parsed| {
+                parsed
+                    .query_pairs()
+                    .find(|(k, _)| k == "path")
+                    .map(|(_, v)| v.into_owned())
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn stat_mode_decodes_go_file_modes() {
+        assert_eq!(
+            stat_entry_kind(GO_MODE_DIR | 0o755),
+            ContainerEntryKind::Directory
+        );
+        assert_eq!(
+            stat_entry_kind(GO_MODE_SYMLINK | 0o777),
+            ContainerEntryKind::Symlink
+        );
+        assert_eq!(stat_entry_kind(0o644), ContainerEntryKind::File);
+        assert_eq!(stat_entry_kind(0o4755), ContainerEntryKind::File);
+        for other_bit in [
+            GO_MODE_DEVICE,
+            GO_MODE_NAMED_PIPE,
+            GO_MODE_SOCKET,
+            GO_MODE_CHAR_DEVICE,
+            GO_MODE_IRREGULAR,
+        ] {
+            assert_eq!(stat_entry_kind(other_bit), ContainerEntryKind::Other);
+        }
+    }
+
+    #[test]
+    fn request_skips_exec_for_paused_and_restarting_containers() {
+        let backend = dockyard_core::BackendId("docker:local".into());
+        let id = ResourceId::new(&backend, ResourceKind::Container, "c1");
+        let make_inventory = |detail: serde_json::Value| {
+            HashMap::from([(
+                id.clone(),
+                ResourceSnapshot {
+                    id: id.clone(),
+                    parent: None,
+                    name: "c1".into(),
+                    health: dockyard_core::Health::Running,
+                    labels: Default::default(),
+                    detail,
+                },
+            )])
+        };
+
+        let running_no_status = make_inventory(serde_json::json!({"running": true}));
+        assert!(
+            Request::new(&id, "/", Operation::List, &running_no_status)
+                .unwrap()
+                .running
+        );
+
+        let running = make_inventory(serde_json::json!({"running": true, "status": "running"}));
+        assert!(
+            Request::new(&id, "/", Operation::List, &running)
+                .unwrap()
+                .running
+        );
+
+        for status in ["paused", "restarting", "exited"] {
+            let inv = make_inventory(serde_json::json!({"running": true, "status": status}));
+            assert!(
+                !Request::new(&id, "/", Operation::List, &inv)
+                    .unwrap()
+                    .running,
+                "expected running=false for status={status}"
+            );
+        }
+    }
+
+    #[test]
+    fn extracts_candidates_from_inspect_and_changes_excluding_deleted() {
+        let inspect: ContainerInspectResponse = serde_json::from_value(serde_json::json!({
+            "Mounts": [
+                { "Destination": "/data" },
+                { "Destination": "/var/lib/db" }
+            ],
+            "Config": {
+                "WorkingDir": "/app",
+                "Volumes": { "/cache": {} },
+                "Entrypoint": ["/usr/local/bin/entrypoint.sh"],
+                "Cmd": ["serve", "/etc/app.conf"]
+            }
+        }))
+        .unwrap();
+
+        let root_inspect = extract_inspect_candidates(&inspect, "/");
+        assert_eq!(
+            root_inspect.into_iter().collect::<Vec<_>>(),
+            vec!["app", "cache", "data", "etc", "usr", "var"]
+        );
+        let var_inspect = extract_inspect_candidates(&inspect, "/var");
+        assert_eq!(var_inspect.into_iter().collect::<Vec<_>>(), vec!["lib"]);
+
+        let changes: Vec<FilesystemChange> = serde_json::from_value(serde_json::json!([
+            { "Path": "/etc/hosts", "Kind": 0 },
+            { "Path": "/tmp/new.txt", "Kind": 1 },
+            { "Path": "/gone", "Kind": 2 },
+            { "Path": "/gone/nested.txt", "Kind": 1 },
+            { "Path": "/var/log/app.log", "Kind": 1 },
+            { "Path": "/var/deleted", "Kind": 2 }
+        ]))
+        .unwrap();
+        let root_changes = extract_change_candidates(&changes, "/");
+        assert_eq!(
+            root_changes.into_iter().collect::<Vec<_>>(),
+            vec!["etc", "tmp", "var"]
+        );
+        let var_changes = extract_change_candidates(&changes, "/var");
+        assert_eq!(var_changes.into_iter().collect::<Vec<_>>(), vec!["log"]);
+    }
+
+    #[tokio::test]
+    async fn bounded_archive_stops_at_byte_budget_and_keeps_partial_entries() {
+        let mut builder = tar::Builder::new(Vec::new());
+        append_dir(&mut builder, "app/");
+        append_file(&mut builder, "app/README.md", b"hello");
+        append_file(&mut builder, "big.bin", &vec![b'x'; 8192]);
+        let archive = finish(builder);
+
+        let outcome = list_archive_bounded(stream::iter(chunks(&archive)), "/", Some(1536), None)
+            .await
+            .unwrap();
+        let ArchiveListOutcome::Partial {
+            listing,
+            confirmed_dir,
+        } = outcome
+        else {
+            panic!("expected partial listing");
+        };
+        assert!(confirmed_dir);
+        assert!(listing.truncated);
+        assert_eq!(
+            listing
+                .entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["app"]
+        );
+    }
+
+    #[tokio::test]
+    async fn root_listing_breaks_early_when_entry_cap_reached() {
+        let mut builder = tar::Builder::new(Vec::new());
+        for index in 0..=MAX_ENTRIES {
+            append_file(&mut builder, &format!("file-{index:04}.txt"), b"");
+        }
+        let mut bytes = finish(builder);
+        // Append corrupt non-zero bytes after the cap; early break must not read them.
+        bytes.extend(vec![0x5a; 4096]);
+
+        let listing = list_bytes(&bytes, "/").await.unwrap();
+        assert_eq!(listing.entries.len(), MAX_ENTRIES);
+        assert!(listing.truncated);
+    }
+
+    #[tokio::test]
+    async fn http_standin_stopped_large_directory_uses_metadata_fallback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mut builder = tar::Builder::new(Vec::new());
+        append_dir(&mut builder, "app/");
+        append_file(&mut builder, "app/blob.bin", &vec![b'z'; 16 * 1024]);
+        let large_tar = finish(builder);
+
+        let inspect_json = serde_json::json!({
+            "Id": "c1",
+            "Mounts": [{ "Destination": "/data" }],
+            "Config": {
+                "WorkingDir": "/app",
+                "Volumes": { "/cache": {} },
+                "Entrypoint": ["/bin/sh"],
+                "Cmd": ["-c", "echo"]
+            }
+        })
+        .to_string();
+        let changes_json = serde_json::json!([
+            { "Path": "/etc/hosts", "Kind": 0 },
+            { "Path": "/tmp/new.txt", "Kind": 1 },
+            { "Path": "/gone", "Kind": 2 },
+            { "Path": "/gone/child", "Kind": 1 }
+        ])
+        .to_string();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap() == 0 {
+                    continue;
+                }
+                let mut parts = line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let target = parts.next().unwrap_or("/").to_owned();
+                let mut header = String::new();
+                while reader.read_line(&mut header).await.unwrap() > 0 && header != "\r\n" {
+                    header.clear();
+                }
+
+                if method == "GET" && target.contains("/containers/c1/archive") {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/x-tar\r\nContent-Length: {}\r\n\r\n",
+                        large_tar.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&large_tar).await;
+                } else if method == "GET" && target.ends_with("/containers/c1/json") {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        inspect_json.len()
+                    );
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                    socket.write_all(inspect_json.as_bytes()).await.unwrap();
+                } else if method == "GET" && target.ends_with("/containers/c1/changes") {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        changes_json.len()
+                    );
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                    socket.write_all(changes_json.as_bytes()).await.unwrap();
+                } else if method == "HEAD" && target.contains("/containers/c1/archive") {
+                    let query_path = decode_archive_query_path(&target);
+                    let stat = match query_path.as_str() {
+                        "/data" => Some(path_stat_header("data", 0, GO_MODE_DIR | 0o755, "")),
+                        "/cache" => Some(path_stat_header("cache", 0, GO_MODE_DIR | 0o755, "")),
+                        "/etc" => Some(path_stat_header("etc", 0, GO_MODE_DIR | 0o755, "")),
+                        "/tmp" => Some(path_stat_header("tmp", 0, GO_MODE_DIR | 0o755, "")),
+                        "/bin" => Some(path_stat_header(
+                            "bin",
+                            0,
+                            GO_MODE_SYMLINK | 0o777,
+                            "/usr/bin",
+                        )),
+                        _ => None,
+                    };
+                    if let Some(stat) = stat {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nX-Docker-Container-Path-Stat: {stat}\r\nContent-Length: 0\r\n\r\n"
+                        );
+                        socket.write_all(head.as_bytes()).await.unwrap();
+                    } else {
+                        let head = "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+                        socket.write_all(head.as_bytes()).await.unwrap();
+                    }
+                } else {
+                    panic!("unexpected request: {method} {target}");
+                }
+            }
+        });
+
+        let docker =
+            Docker::connect_with_http(&format!("http://{addr}"), 5, bollard::API_DEFAULT_VERSION)
+                .unwrap();
+        let listing = archive_listing_with_fallback(&docker, "c1", "/", Some(2048), None)
+            .await
+            .unwrap();
+        assert!(listing.truncated);
+        assert_eq!(listing.note.as_deref(), Some(METADATA_FALLBACK_NOTE));
+        let summary: Vec<_> = listing
+            .entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.name.as_str(),
+                    entry.kind,
+                    entry.link_target.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("app", ContainerEntryKind::Directory, None),
+                ("cache", ContainerEntryKind::Directory, None),
+                ("data", ContainerEntryKind::Directory, None),
+                ("etc", ContainerEntryKind::Directory, None),
+                ("tmp", ContainerEntryKind::Directory, None),
+                ("bin", ContainerEntryKind::Symlink, Some("/usr/bin")),
+            ]
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_standin_stopped_soft_timeout_triggers_metadata_fallback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let inspect_json = serde_json::json!({
+            "Id": "c1",
+            "Mounts": [{ "Destination": "/var/data" }],
+            "Config": {}
+        })
+        .to_string();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap() == 0 {
+                    continue;
+                }
+                let mut parts = line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let target = parts.next().unwrap_or("/").to_owned();
+                let mut header = String::new();
+                while reader.read_line(&mut header).await.unwrap() > 0 && header != "\r\n" {
+                    header.clear();
+                }
+
+                if method == "GET" && target.contains("/containers/c1/archive") {
+                    // Send headers and stall body past soft_timeout.
+                    let head = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/x-tar\r\n\r\n";
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                } else if method == "GET" && target.ends_with("/containers/c1/json") {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        inspect_json.len()
+                    );
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                    socket.write_all(inspect_json.as_bytes()).await.unwrap();
+                } else if method == "GET" && target.ends_with("/containers/c1/changes") {
+                    let head = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 4\r\n\r\nnull";
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                } else if method == "HEAD" && target.contains("/containers/c1/archive") {
+                    let query_path = decode_archive_query_path(&target);
+                    let stat = match query_path.as_str() {
+                        "/var" => Some(path_stat_header("var", 0, GO_MODE_DIR | 0o755, "")),
+                        "/var/data" => Some(path_stat_header("data", 0, GO_MODE_DIR | 0o755, "")),
+                        "/var/log" => Some(path_stat_header("log", 0, GO_MODE_DIR | 0o755, "")),
+                        "/etc/hosts" => Some(path_stat_header("hosts", 12, 0o644, "")),
+                        _ => None,
+                    };
+                    if let Some(stat) = stat {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nX-Docker-Container-Path-Stat: {stat}\r\nContent-Length: 0\r\n\r\n"
+                        );
+                        socket.write_all(head.as_bytes()).await.unwrap();
+                    } else {
+                        let head = "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+                        socket.write_all(head.as_bytes()).await.unwrap();
+                    }
+                } else {
+                    panic!("unexpected request: {method} {target}");
+                }
+            }
+        });
+
+        let docker =
+            Docker::connect_with_http(&format!("http://{addr}"), 5, bollard::API_DEFAULT_VERSION)
+                .unwrap();
+
+        let listing = archive_listing_with_fallback(
+            &docker,
+            "c1",
+            "/var",
+            Some(ARCHIVE_LIST_MAX_BYTES),
+            Some(Duration::from_millis(50)),
+        )
+        .await
+        .unwrap();
+        assert!(listing.truncated);
+        assert_eq!(listing.note.as_deref(), Some(METADATA_FALLBACK_NOTE));
+        assert_eq!(
+            listing
+                .entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["data", "log"]
+        );
+
+        let not_dir = archive_listing_with_fallback(
+            &docker,
+            "c1",
+            "/etc/hosts",
+            Some(ARCHIVE_LIST_MAX_BYTES),
+            Some(Duration::from_millis(50)),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(not_dir, BackendError::Failed(message) if message.contains("not a directory"))
+        );
+
+        let missing = archive_listing_with_fallback(
+            &docker,
+            "c1",
+            "/does-not-exist",
+            Some(ARCHIVE_LIST_MAX_BYTES),
+            Some(Duration::from_millis(50)),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(missing, BackendError::Failed(message) if message.contains("not found")));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_standin_shellless_running_container_falls_back_to_archive_and_metadata() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mut small_builder = tar::Builder::new(Vec::new());
+        append_dir(&mut small_builder, "small/");
+        append_file(&mut small_builder, "small/cfg.json", b"{}");
+        let small_tar = finish(small_builder);
+
+        let mut large_builder = tar::Builder::new(Vec::new());
+        append_dir(&mut large_builder, "etc/");
+        append_file(&mut large_builder, "etc/large.bin", &vec![b'y'; 20 * 1024]);
+        let large_tar = finish(large_builder);
+
+        let inspect_json = serde_json::json!({
+            "Id": "c1",
+            "Mounts": [{ "Destination": "/data" }],
+            "Config": { "WorkingDir": "/app" }
+        })
+        .to_string();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap() == 0 {
+                    continue;
+                }
+                let mut parts = line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let target = parts.next().unwrap_or("/").to_owned();
+                let mut content_len = 0usize;
+                let mut header = String::new();
+                while reader.read_line(&mut header).await.unwrap() > 0 && header != "\r\n" {
+                    if let Some((key, value)) = header.split_once(':')
+                        && key.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = value.trim().parse().unwrap_or(0);
+                    }
+                    header.clear();
+                }
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    reader.read_exact(&mut body).await.unwrap();
+                }
+
+                if method == "POST" && target.ends_with("/containers/c1/exec") {
+                    let response = r#"{"Id":"exec-1"}"#;
+                    let head = format!(
+                        "HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        response.len()
+                    );
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                } else if method == "POST" && target.ends_with("/exec/exec-1/start") {
+                    // Simulate missing /bin/sh in distroless/scratch container.
+                    let head = "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                } else if method == "GET" && target.contains("/containers/c1/archive") {
+                    let query_path = decode_archive_query_path(&target);
+                    let body = if query_path == "/small" {
+                        &small_tar
+                    } else {
+                        &large_tar
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/x-tar\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(body).await;
+                } else if method == "GET" && target.ends_with("/containers/c1/json") {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        inspect_json.len()
+                    );
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                    socket.write_all(inspect_json.as_bytes()).await.unwrap();
+                } else if method == "GET" && target.ends_with("/containers/c1/changes") {
+                    let head = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 4\r\n\r\nnull";
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                } else if method == "HEAD" && target.contains("/containers/c1/archive") {
+                    let query_path = decode_archive_query_path(&target);
+                    let stat = match query_path.as_str() {
+                        "/app" => Some(path_stat_header("app", 0, GO_MODE_DIR | 0o755, "")),
+                        "/data" => Some(path_stat_header("data", 0, GO_MODE_DIR | 0o755, "")),
+                        _ => None,
+                    };
+                    if let Some(stat) = stat {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nX-Docker-Container-Path-Stat: {stat}\r\nContent-Length: 0\r\n\r\n"
+                        );
+                        socket.write_all(head.as_bytes()).await.unwrap();
+                    } else {
+                        let head = "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+                        socket.write_all(head.as_bytes()).await.unwrap();
+                    }
+                } else {
+                    panic!("unexpected request: {method} {target}");
+                }
+            }
+        });
+
+        let docker =
+            Docker::connect_with_http(&format!("http://{addr}"), 5, bollard::API_DEFAULT_VERSION)
+                .unwrap();
+        let backend = dockyard_core::BackendId("docker:local".into());
+        let container = ResourceId::new(&backend, ResourceKind::Container, "c1");
+        let snapshot = ResourceSnapshot {
+            id: container.clone(),
+            parent: None,
+            name: "c1".into(),
+            health: dockyard_core::Health::Running,
+            labels: Default::default(),
+            detail: serde_json::json!({"running": true, "status": "running"}),
+        };
+        let inventory = HashMap::from([(container.clone(), snapshot)]);
+
+        // Small subdirectory still returns complete listing via archive fallback.
+        let small = Request::new(&container, "/small", Operation::List, &inventory)
+            .unwrap()
+            .execute(docker.clone())
+            .await
+            .unwrap();
+        let ContainerFilesResponse::Listing(small) = small else {
+            panic!("expected listing");
+        };
+        assert!(!small.truncated);
+        assert_eq!(small.note, None);
+        assert_eq!(
+            small
+                .entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cfg.json"]
+        );
+
+        // Exec failure + bounded archive listing triggers metadata fallback when limit is hit.
+        assert!(matches!(
+            exec_list_directory(&docker, "c1", "/").await.unwrap(),
+            ExecListOutcome::Fallback
+        ));
+        let large = archive_listing_with_fallback(&docker, "c1", "/", Some(2048), None)
+            .await
+            .unwrap();
+        assert!(large.truncated);
+        assert_eq!(large.note.as_deref(), Some(METADATA_FALLBACK_NOTE));
+        assert_eq!(
+            large
+                .entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["app", "data", "etc"]
         );
 
         server.abort();

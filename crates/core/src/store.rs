@@ -1350,6 +1350,7 @@ mod container_files_tests {
                 link_target: None,
             }],
             truncated: false,
+            note: None,
         })
     }
 
