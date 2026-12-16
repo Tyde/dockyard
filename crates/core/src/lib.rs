@@ -21,8 +21,9 @@ pub use command::{
     RemoteComposeAction,
 };
 pub use event::{
-    BackendError, BackendEvent, ComposeFile, ConnState, EventSink, LifecycleEvent, LifecycleKind,
-    LogLevel, LogLine, LogStream, ResourceSnapshot, SinkClosed, StatsSample,
+    BackendError, BackendEvent, ComposeFile, ConnState, ContainerEntry, ContainerEntryKind,
+    ContainerFile, ContainerFilesResponse, ContainerListing, EventSink, LifecycleEvent,
+    LifecycleKind, LogLevel, LogLine, LogStream, ResourceSnapshot, SinkClosed, StatsSample,
 };
 pub use fake::{FakeBackend, FakeError, FakeOptions};
 pub use health::{Health, HealthClass};

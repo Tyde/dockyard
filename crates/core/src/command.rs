@@ -84,6 +84,8 @@ pub enum Command {
     ExecClose(ExecSessionId),
     FollowLogs(ResourceId, LogOpts),
     UnfollowLogs(ResourceId),
+    ListContainerDir(ResourceId, String),
+    ReadContainerFile(ResourceId, String),
     ReadCompose(ResourceId),
     WriteCompose(ComposeWrite),
     RemoteCompose(ResourceId, RemoteComposeAction),
@@ -108,6 +110,8 @@ impl Command {
             | Command::Exec(id, _)
             | Command::FollowLogs(id, _)
             | Command::UnfollowLogs(id)
+            | Command::ListContainerDir(id, _)
+            | Command::ReadContainerFile(id, _)
             | Command::Scale(id, _)
             | Command::RolloutRestart(id)
             | Command::RolloutUndo(id) => Some(id),
@@ -199,5 +203,22 @@ mod tests {
         assert_eq!(remote_cmd.target(), Some(&project));
         let json = serde_json::to_string(&remote_cmd).unwrap();
         assert_eq!(serde_json::from_str::<Command>(&json).unwrap(), remote_cmd);
+    }
+
+    #[test]
+    fn container_files_commands_target_and_roundtrip() {
+        let container = ResourceId::new(
+            &BackendId("docker:local".into()),
+            ResourceKind::Container,
+            "c1",
+        );
+        for cmd in [
+            Command::ListContainerDir(container.clone(), "/app".into()),
+            Command::ReadContainerFile(container.clone(), "/app/README.md".into()),
+        ] {
+            assert_eq!(cmd.target(), Some(&container));
+            let json = serde_json::to_string(&cmd).unwrap();
+            assert_eq!(serde_json::from_str::<Command>(&json).unwrap(), cmd);
+        }
     }
 }

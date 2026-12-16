@@ -135,6 +135,62 @@ pub struct LifecycleEvent {
     pub detail: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerEntryKind {
+    File,
+    Directory,
+    Symlink,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerEntry {
+    pub name: String,
+    pub path: String,
+    pub kind: ContainerEntryKind,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub link_target: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerListing {
+    pub path: String,
+    pub entries: Vec<ContainerEntry>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// A single file read from a container. Never print its bytes in debug output.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerFile {
+    pub path: String,
+    pub size: u64,
+    pub bytes: Vec<u8>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+impl std::fmt::Debug for ContainerFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContainerFile")
+            .field("path", &self.path)
+            .field("size", &self.size)
+            .field("bytes", &self.bytes.len())
+            .field("truncated", &self.truncated)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum ContainerFilesResponse {
+    Listing(ContainerListing),
+    File(ContainerFile),
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum BackendEvent {
@@ -145,6 +201,7 @@ pub enum BackendEvent {
     Lifecycle(ResourceId, LifecycleEvent),
     Connection(BackendId, ConnState),
     ComposeFiles(CommandId, Vec<ComposeFile>),
+    ContainerFiles(CommandId, ContainerFilesResponse),
     /// Ordered raw stdout/stderr bytes from a running command. Send via EventSink::send.
     CommandOutput(CommandId, Vec<u8>),
     CommandDone(CommandId, Result<(), BackendError>),
@@ -373,5 +430,79 @@ mod tests {
         assert_eq!(ev.kind, LifecycleKind::Oom);
         assert_eq!(ev.exit_code, None);
         assert_eq!(ev.detail, None);
+    }
+
+    #[test]
+    fn container_files_roundtrip_and_defaults() {
+        let listing = ContainerFilesResponse::Listing(ContainerListing {
+            path: "/app".into(),
+            entries: vec![
+                ContainerEntry {
+                    name: "src".into(),
+                    path: "/app/src".into(),
+                    kind: ContainerEntryKind::Directory,
+                    size: 0,
+                    link_target: None,
+                },
+                ContainerEntry {
+                    name: "current".into(),
+                    path: "/app/current".into(),
+                    kind: ContainerEntryKind::Symlink,
+                    size: 0,
+                    link_target: Some("/app".into()),
+                },
+                ContainerEntry {
+                    name: "README.md".into(),
+                    path: "/app/README.md".into(),
+                    kind: ContainerEntryKind::File,
+                    size: 42,
+                    link_target: None,
+                },
+            ],
+            truncated: true,
+        });
+        let file = ContainerFilesResponse::File(ContainerFile {
+            path: "/app/README.md".into(),
+            size: 42,
+            bytes: b"hello".to_vec(),
+            truncated: false,
+        });
+        for response in [listing, file] {
+            let json = serde_json::to_string(&response).unwrap();
+            let back: ContainerFilesResponse = serde_json::from_str(&json).unwrap();
+            assert_eq!(response, back, "json: {json}");
+        }
+        assert_eq!(
+            serde_json::to_value(ContainerEntryKind::Directory).unwrap(),
+            serde_json::json!("directory")
+        );
+
+        let entry: ContainerEntry =
+            serde_json::from_str(r#"{"name":"x","path":"/x","kind":"other"}"#).unwrap();
+        assert_eq!(entry.size, 0);
+        assert_eq!(entry.link_target, None);
+        let listing: ContainerListing =
+            serde_json::from_str(r#"{"path":"/","entries":[]}"#).unwrap();
+        assert!(!listing.truncated);
+        let file: ContainerFile =
+            serde_json::from_str(r#"{"path":"/x","size":3,"bytes":[1,2,3]}"#).unwrap();
+        assert!(!file.truncated);
+    }
+
+    #[test]
+    fn container_file_debug_redacts_bytes() {
+        let secret = b"TOP-SECRET-CONTENT".to_vec();
+        let file = ContainerFile {
+            path: "/app/secret.txt".into(),
+            size: secret.len() as u64,
+            bytes: secret,
+            truncated: false,
+        };
+        let dbg = format!("{file:?}");
+        assert!(!dbg.contains("TOP-SECRET"));
+        assert!(dbg.contains(&format!("bytes: {}", "TOP-SECRET-CONTENT".len())));
+        let response = ContainerFilesResponse::File(file);
+        let dbg = format!("{response:?}");
+        assert!(!dbg.contains("TOP-SECRET"));
     }
 }

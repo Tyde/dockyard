@@ -12,8 +12,8 @@ use parking_lot::RwLock;
 use tokio::sync::{broadcast, mpsc};
 
 use crate::event::{
-    BackendError, BackendEvent, ComposeFile, ConnState, LifecycleEvent, LogLine, ResourceSnapshot,
-    StatsSample,
+    BackendError, BackendEvent, ComposeFile, ConnState, ContainerFilesResponse, LifecycleEvent,
+    LogLine, ResourceSnapshot, StatsSample,
 };
 use crate::health::HealthClass;
 use crate::ids::{BackendId, CommandId, ExecSessionId, ResourceId, ResourceKind};
@@ -80,6 +80,8 @@ const COMMAND_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 #[derive(Default)]
 struct Inner {
     compose: HashMap<CommandId, Vec<ComposeFile>>,
+    container_files: HashMap<CommandId, ContainerFilesResponse>,
+    watched_container_files: HashSet<CommandId>,
     command_output: HashMap<CommandId, Vec<u8>>,
     exec: HashMap<ExecSessionId, ExecBatch>,
     resources: HashMap<ResourceId, ResourceSnapshot>,
@@ -348,6 +350,12 @@ impl Store {
                         *slot = files;
                     }
                 }
+                BackendEvent::ContainerFiles(id, data) => {
+                    // The following CommandDone wakes the view. Ignore unwatched reads.
+                    if g.watched_container_files.contains(&id) {
+                        g.container_files.insert(id, data);
+                    }
+                }
                 BackendEvent::CommandOutput(id, bytes) => {
                     if let Some(buf) = g.command_output.get_mut(&id)
                         && !bytes.is_empty()
@@ -529,6 +537,27 @@ impl Store {
     /// Discard a watched Compose inbox without consuming its files.
     pub fn forget_compose(&self, id: CommandId) {
         self.inner.write().compose.remove(&id);
+    }
+
+    /// Register a per-command inbox before dispatching a container file request.
+    pub fn watch_container_files(&self, id: CommandId) {
+        let mut inner = self.inner.write();
+        inner.container_files.remove(&id);
+        inner.watched_container_files.insert(id);
+    }
+
+    /// Consume and return the container files response buffered for `id`, if any.
+    pub fn take_container_files(&self, id: CommandId) -> Option<ContainerFilesResponse> {
+        let mut inner = self.inner.write();
+        inner.watched_container_files.remove(&id);
+        inner.container_files.remove(&id)
+    }
+
+    /// Discard a watched container files inbox without consuming its response.
+    pub fn forget_container_files(&self, id: CommandId) {
+        let mut inner = self.inner.write();
+        inner.watched_container_files.remove(&id);
+        inner.container_files.remove(&id);
     }
 
     /// Register a per-command output buffer before dispatching a command so live output is retained.
@@ -1302,6 +1331,65 @@ mod compose_tests {
         store.forget_command_output(id);
         store.apply(BackendEvent::CommandOutput(id, b"late".to_vec()));
         assert!(store.take_command_output(id).is_none());
+    }
+}
+
+#[cfg(test)]
+mod container_files_tests {
+    use super::*;
+    use crate::event::{ContainerEntry, ContainerEntryKind, ContainerListing};
+
+    fn listing(path: &str) -> ContainerFilesResponse {
+        ContainerFilesResponse::Listing(ContainerListing {
+            path: path.into(),
+            entries: vec![ContainerEntry {
+                name: "readme.md".into(),
+                path: format!("{path}/readme.md"),
+                kind: ContainerEntryKind::File,
+                size: 3,
+                link_target: None,
+            }],
+            truncated: false,
+        })
+    }
+
+    #[test]
+    fn watched_container_files_inbox_is_consumed_and_unwatched_is_ignored() {
+        let store = Store::new(StoreConfig::default());
+        let unwatched = CommandId(9);
+        store.apply(BackendEvent::ContainerFiles(unwatched, listing("/")));
+        assert_eq!(store.take_container_files(unwatched), None);
+
+        let id = CommandId(10);
+        store.watch_container_files(id);
+        let mut rx = store.subscribe();
+        store.apply(BackendEvent::ContainerFiles(id, listing("/app")));
+        assert!(rx.try_recv().is_err());
+        store.apply(BackendEvent::CommandDone(id, Ok(())));
+        assert_eq!(rx.try_recv().unwrap(), StoreChange::CommandDone(id));
+        assert!(rx.try_recv().is_err());
+
+        assert_eq!(store.take_container_files(id), Some(listing("/app")));
+        assert_eq!(store.take_container_files(id), None);
+        // A consumed inbox no longer accepts late responses.
+        store.apply(BackendEvent::ContainerFiles(id, listing("/late")));
+        assert_eq!(store.take_container_files(id), None);
+    }
+
+    #[test]
+    fn forget_container_files_discards_pending_response_and_allows_reuse() {
+        let store = Store::new(StoreConfig::default());
+        let id = CommandId(11);
+        store.watch_container_files(id);
+        store.forget_container_files(id);
+        store.apply(BackendEvent::ContainerFiles(id, listing("/ignored")));
+        assert_eq!(store.take_container_files(id), None);
+
+        // Watching the same id again replaces any previous buffered response.
+        store.watch_container_files(id);
+        store.apply(BackendEvent::ContainerFiles(id, listing("/old")));
+        store.watch_container_files(id);
+        assert_eq!(store.take_container_files(id), None);
     }
 }
 
