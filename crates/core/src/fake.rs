@@ -18,6 +18,7 @@ use crate::event::{
 };
 use crate::health::Health;
 use crate::ids::{BackendId, CommandId, ExecSessionId, ResourceId, ResourceKind};
+use crate::security::{ContainerPackageInventory, InstalledPackage};
 use crate::stack::{
     is_allowed_compose_filename, is_allowed_sibling_filename, validate_stack_project_name,
 };
@@ -349,6 +350,23 @@ impl FakeBackend {
                     fake_container_file(name, path)?
                 };
                 return Ok(vec![BackendEvent::ContainerFiles(cmd_id, response)]);
+            }
+            Command::InspectContainerPackages(target) => {
+                if target.kind != ResourceKind::Container {
+                    return Err(BackendError::Unsupported(
+                        "Container packages are only available for containers".into(),
+                    ));
+                }
+                if target.backend != self.id || !state.contains_key(target) {
+                    return Err(BackendError::NotFound(target.clone()));
+                }
+                let image = state[target]
+                    .detail
+                    .get("image")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let inv = fake_container_packages(image);
+                return Ok(vec![BackendEvent::ContainerPackages(cmd_id, inv)]);
             }
             _ => {}
         }
@@ -1248,6 +1266,51 @@ fn fake_container_file(
         None => Err(BackendError::Failed(format!(
             "Path not found in container: {path}"
         ))),
+    }
+}
+
+fn fake_container_packages(image: &str) -> ContainerPackageInventory {
+    if image.contains("alpine") {
+        ContainerPackageInventory {
+            os_name: Some("alpine".into()),
+            os_version: Some("3.20".into()),
+            packages: vec![
+                InstalledPackage {
+                    ecosystem: "Alpine:v3.20".into(),
+                    name: "openssl".into(),
+                    version: "3.3.0-r0".into(),
+                },
+                InstalledPackage {
+                    ecosystem: "Alpine:v3.20".into(),
+                    name: "zlib".into(),
+                    version: "1.3.1-r0".into(),
+                },
+                InstalledPackage {
+                    ecosystem: "Alpine:v3.20".into(),
+                    name: "busybox".into(),
+                    version: "1.36.1-r26".into(),
+                },
+            ],
+            note: None,
+        }
+    } else {
+        ContainerPackageInventory {
+            os_name: Some("debian".into()),
+            os_version: Some("12".into()),
+            packages: vec![
+                InstalledPackage {
+                    ecosystem: "Debian:12".into(),
+                    name: "openssl".into(),
+                    version: "3.0.11-1~deb12u2".into(),
+                },
+                InstalledPackage {
+                    ecosystem: "Debian:12".into(),
+                    name: "glibc".into(),
+                    version: "2.36-9+deb12u7".into(),
+                },
+            ],
+            note: None,
+        }
     }
 }
 
@@ -2558,5 +2621,26 @@ mod tests {
         let dv_out =
             String::from_utf8(h.store.take_command_output(CommandId(113)).unwrap()).unwrap();
         assert!(dv_out.contains("Volume dev-stack_data  Removed"));
+    }
+
+    #[tokio::test]
+    async fn inspect_container_packages_returns_os_and_packages() {
+        let h = harness(FakeOptions::default()).await;
+        let postgres = ResourceId::new(&docker(), ResourceKind::Container, "2536aed3907d");
+        h.store.watch_container_packages(CommandId(1));
+        h.send(&docker(), 1, Command::InspectContainerPackages(postgres))
+            .await;
+        assert_eq!(h.store.command_result(CommandId(1)), Some(Ok(())));
+        let inv = h.store.take_container_packages(CommandId(1)).unwrap();
+        assert_eq!(inv.os_name.as_deref(), Some("alpine"));
+        assert!(!inv.packages.is_empty());
+
+        let missing = ResourceId::new(&docker(), ResourceKind::Container, "does-not-exist");
+        h.send(&docker(), 2, Command::InspectContainerPackages(missing))
+            .await;
+        assert!(matches!(
+            h.store.command_result(CommandId(2)),
+            Some(Err(BackendError::NotFound(_)))
+        ));
     }
 }

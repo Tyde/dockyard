@@ -29,6 +29,7 @@ dockyard-k8s = { path = "crates/k8s" }
 dockyard-editor = { path = "crates/editor" }
 dockyard-terminal = { path = "crates/terminal" }
 dockyard-diagnostics = { path = "crates/diagnostics" }
+dockyard-security = { path = "crates/security" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

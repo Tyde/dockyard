@@ -14,6 +14,7 @@ pub mod event;
 pub mod fake;
 pub mod health;
 pub mod ids;
+pub mod security;
 pub mod stack;
 pub mod store;
 
@@ -37,6 +38,10 @@ pub use event::{
 pub use fake::{FakeBackend, FakeError, FakeOptions};
 pub use health::{Health, HealthClass};
 pub use ids::{BackendId, CommandId, ExecSessionId, ResourceId, ResourceKind};
+pub use security::{
+    ContainerPackageInventory, ContainerScanReport, ImageUpdateSuggestion, InstalledPackage,
+    ScanSource, ScannerStatus, VulnCounts, VulnSeverity, Vulnerability,
+};
 pub use stack::{
     OVERRIDE_COMPOSE_FILENAMES, PRIMARY_COMPOSE_FILENAMES, RecentStack, RecentStacks,
     StackTemplate, default_recent_stacks_path, detect_compose_file_in_dir,

@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 
 use crate::health::Health;
 use crate::ids::{BackendId, CommandId, ExecSessionId, ResourceId};
+use crate::security::ContainerPackageInventory;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResourceSnapshot {
@@ -204,6 +205,7 @@ pub enum BackendEvent {
     Connection(BackendId, ConnState),
     ComposeFiles(CommandId, Vec<ComposeFile>),
     ContainerFiles(CommandId, ContainerFilesResponse),
+    ContainerPackages(CommandId, ContainerPackageInventory),
     /// Ordered raw stdout/stderr bytes from a running command. Send via EventSink::send.
     CommandOutput(CommandId, Vec<u8>),
     CommandDone(CommandId, Result<(), BackendError>),
@@ -517,5 +519,24 @@ mod tests {
         let response = ContainerFilesResponse::File(file);
         let dbg = format!("{response:?}");
         assert!(!dbg.contains("TOP-SECRET"));
+    }
+
+    #[test]
+    fn container_packages_event_roundtrips() {
+        let ev = BackendEvent::ContainerPackages(
+            CommandId(7),
+            ContainerPackageInventory {
+                os_name: Some("alpine".into()),
+                os_version: Some("3.20".into()),
+                packages: vec![crate::security::InstalledPackage {
+                    ecosystem: "Alpine:v3.20".into(),
+                    name: "openssl".into(),
+                    version: "3.3.0-r0".into(),
+                }],
+                note: None,
+            },
+        );
+        let json = serde_json::to_string(&ev).unwrap();
+        assert_eq!(serde_json::from_str::<BackendEvent>(&json).unwrap(), ev);
     }
 }

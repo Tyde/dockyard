@@ -659,6 +659,180 @@ impl Editor {
         self.tags_panel.is_some()
     }
 
+    pub(crate) fn can_apply_service_image(&self, service: &str, project: Option<&str>) -> bool {
+        self.find_service_image_edit(service, project).is_some()
+    }
+
+    pub(crate) fn apply_service_image_tag(
+        &mut self,
+        service: &str,
+        project: Option<&str>,
+        new_tag: &str,
+        store: &Store,
+        backend: &BackendId,
+    ) -> Option<(String, Task<Message>)> {
+        let edit = self.find_service_image_edit(service, project)?;
+        self.yaml.dismiss();
+        self.hover.dismiss();
+        self.tags_panel = None;
+        let (target_tab, range, replacement, updated_ref) = match edit {
+            ServiceImageEdit::Scalar { tab_idx, query } => {
+                let replacement = query.replacement_for_tag(new_tag);
+                let updated_ref = query.unquoted_ref_for_tag(new_tag);
+                (tab_idx, query.value_range, replacement, updated_ref)
+            }
+            ServiceImageEdit::EnvVar {
+                env_tab_idx,
+                query,
+                line,
+                var_name,
+            } => {
+                let new_val = query.env_value_for_tag(new_tag);
+                let (range, replacement) = replace_dotenv_var_value(
+                    &self.tabs[env_tab_idx].source,
+                    line,
+                    &var_name,
+                    &new_val,
+                )?;
+                let updated_ref = query.unquoted_ref_for_tag(new_tag);
+                (env_tab_idx, range, replacement, updated_ref)
+            }
+        };
+
+        self.active = target_tab;
+        let tab = &mut self.tabs[target_tab];
+        tab.show_diff = false;
+        tab.show_resolved = false;
+        tab.replace(range, &replacement);
+        if target_tab == 0 && tab.syntax.language() == Language::Yaml {
+            self.yaml.change(&tab.source);
+        }
+        self.refresh(store, backend);
+        let task = Task::batch([self.tabs[target_tab].reveal(), operation::focus(INPUT_ID)]);
+        let msg = format!("Updated {service} to {updated_ref} — Save & Recreate to apply.");
+        Some((msg, task))
+    }
+
+    pub(crate) fn open_standalone_image_tags(
+        &mut self,
+        image_ref: String,
+        store: &Store,
+        backend: &BackendId,
+    ) -> Task<Message> {
+        self.hover.dismiss();
+        let query = dockyard_editor::ImageQuery {
+            image_ref: image_ref.clone(),
+            value_range: 0..0,
+            quote: None,
+            editable: false,
+            env_target: None,
+        };
+        let local_tags = tags::collect_local_tags(store, backend, &image_ref);
+        let (info, fetch_task) = match self.hover.cached_image(&image_ref) {
+            Some(cached) => (cached, Task::none()),
+            None => (
+                dockyard_editor::ImageUpdateInfo::loading(&image_ref, ""),
+                self.hover.fetch_image(image_ref, &self.providers),
+            ),
+        };
+        self.tags_panel = Some(tags::TagsPanel::new(
+            self.active,
+            query,
+            String::new(),
+            info,
+            local_tags,
+        ));
+        Task::batch([fetch_task, operation::focus(tags::FILTER_ID)])
+    }
+
+    fn find_service_image_edit(
+        &self,
+        service: &str,
+        project: Option<&str>,
+    ) -> Option<ServiceImageEdit> {
+        if self.read_only {
+            return None;
+        }
+        let matches_project = |tab: &Tab| {
+            let Some(proj) = project else {
+                return true;
+            };
+            let proj_gutters: Vec<&str> = tab
+                .decorations
+                .gutters
+                .iter()
+                .filter(|g| g.target.kind == ResourceKind::ComposeProject)
+                .map(|g| g.target.key.as_str())
+                .collect();
+            if proj_gutters.is_empty() {
+                true
+            } else {
+                proj_gutters.contains(&proj)
+            }
+        };
+        let find_in_tab = |tab_idx: usize| -> Option<ServiceImageEdit> {
+            let tab = &self.tabs[tab_idx];
+            if tab.syntax.language() != Language::Yaml || !matches_project(tab) {
+                return None;
+            }
+            let mapping = tab.mappings.iter().find(|m| {
+                m.path.len() == 3
+                    && m.path[0] == "services"
+                    && m.path[1] == service
+                    && m.path[2] == "image"
+            })?;
+            let range = mapping.value.clone()?;
+            let raw = tab.source.get(range.clone())?;
+            let (unquoted, quote) = strip_yaml_quotes(raw);
+            if unquoted.contains("${") || unquoted.contains('$') {
+                let interp = dockyard_editor::interpolate(unquoted, &self.env);
+                if interp.has_unresolved || interp.refs.len() != 1 {
+                    return None;
+                }
+                let r = &interp.refs[0].range;
+                let whole_image = *r == (0..unquoted.len());
+                let tag_only = r.end == unquoted.len() && unquoted[..r.start].ends_with(':');
+                if !whole_image && !tag_only {
+                    return None;
+                }
+                let (file, line) = interp.refs[0].source.clone()?;
+                let env_tab_idx = self.find_tab(&file)?;
+                let query = dockyard_editor::ImageQuery {
+                    image_ref: interp.value,
+                    value_range: range,
+                    quote,
+                    editable: false,
+                    env_target: Some(dockyard_editor::EnvVarTarget {
+                        var_name: interp.refs[0].name.clone(),
+                        file,
+                        line,
+                        whole_image,
+                    }),
+                };
+                return Some(ServiceImageEdit::EnvVar {
+                    env_tab_idx,
+                    query,
+                    line,
+                    var_name: interp.refs[0].name.clone(),
+                });
+            }
+            let query = dockyard_editor::ImageQuery {
+                image_ref: unquoted.to_owned(),
+                value_range: range,
+                quote,
+                editable: true,
+                env_target: None,
+            };
+            Some(ServiceImageEdit::Scalar { tab_idx, query })
+        };
+
+        find_in_tab(self.active).or_else(|| {
+            (0..self.tabs.len())
+                .filter(|&i| i != self.active)
+                .find_map(find_in_tab)
+        })
+    }
+
     pub fn dismiss_hover(&mut self) {
         self.hover.dismiss();
         self.tags_panel = None;
@@ -1827,6 +2001,32 @@ fn diff_view<'a>(tab: &'a Tab, read_only: bool) -> Element<'a, Message> {
     .into()
 }
 
+fn strip_yaml_quotes(raw: &str) -> (&str, Option<char>) {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 {
+        let bytes = trimmed.as_bytes();
+        let first = bytes[0] as char;
+        let last = bytes[trimmed.len() - 1] as char;
+        if (first == '\'' || first == '"') && first == last {
+            return (&trimmed[1..trimmed.len() - 1], Some(first));
+        }
+    }
+    (trimmed, None)
+}
+
+enum ServiceImageEdit {
+    Scalar {
+        tab_idx: usize,
+        query: dockyard_editor::ImageQuery,
+    },
+    EnvVar {
+        env_tab_idx: usize,
+        query: dockyard_editor::ImageQuery,
+        line: usize,
+        var_name: String,
+    },
+}
+
 fn replace_dotenv_var_value(
     source: &str,
     preferred_line: usize,
@@ -2781,6 +2981,60 @@ mod tests {
                 .inlays
                 .iter()
                 .any(|i| i.text == "→ ghcr.io/bookorbit/bookorbit:v1.4.0")
+        );
+    }
+
+    #[test]
+    fn apply_service_image_tag_updates_yaml_and_dotenv_with_undo() {
+        use dockyard_core::{Backend, BackendEvent, FakeBackend};
+
+        let fake = FakeBackend::mockup(Default::default()).remove(0);
+        let store = Store::new(Default::default());
+        for r in &fake.data().resources {
+            store.apply(BackendEvent::Upsert(r.clone()));
+        }
+        let backend = fake.id();
+
+        let compose = "services:\n  postgres:\n    image: 'postgres:16-alpine'\n  api:\n    image: ${API_IMAGE}\n";
+        let dotenv = "API_IMAGE=shop/api:1.14.2 # comment\n";
+        let mut editor = Editor::compose_files(
+            vec![
+                ("compose.yaml".into(), compose.into()),
+                (".env".into(), dotenv.into()),
+            ],
+            vec![Arc::new(dockyard_compose::DemoServices)],
+        );
+        editor.refresh(&store, &backend);
+
+        assert!(editor.can_apply_service_image("postgres", Some("dev-stack")));
+        assert!(editor.can_apply_service_image("api", Some("dev-stack")));
+        assert!(!editor.can_apply_service_image("missing", Some("dev-stack")));
+
+        let (msg, _) = editor
+            .apply_service_image_tag(
+                "postgres",
+                Some("dev-stack"),
+                "16.8-alpine",
+                &store,
+                &backend,
+            )
+            .unwrap();
+        assert!(msg.contains("postgres:16.8-alpine"));
+        assert!(editor.tabs[0].source.contains("'postgres:16.8-alpine'"));
+
+        // Undo reverts the YAML scalar change cleanly.
+        let _ = editor.update(Message::Undo, &store, &backend);
+        assert!(editor.tabs[0].source.contains("'postgres:16-alpine'"));
+
+        // Env-backed service image updates the .env tab.
+        let (msg, _) = editor
+            .apply_service_image_tag("api", Some("dev-stack"), "1.14.5", &store, &backend)
+            .unwrap();
+        assert!(msg.contains("shop/api:1.14.5"));
+        assert!(
+            editor.tabs[1]
+                .source
+                .contains("API_IMAGE=shop/api:1.14.5 # comment")
         );
     }
 }

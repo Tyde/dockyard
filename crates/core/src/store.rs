@@ -17,6 +17,7 @@ use crate::event::{
 };
 use crate::health::HealthClass;
 use crate::ids::{BackendId, CommandId, ExecSessionId, ResourceId, ResourceKind};
+use crate::security::ContainerPackageInventory;
 
 #[derive(Debug, Clone)]
 pub struct StoreConfig {
@@ -82,6 +83,8 @@ struct Inner {
     compose: HashMap<CommandId, Vec<ComposeFile>>,
     container_files: HashMap<CommandId, ContainerFilesResponse>,
     watched_container_files: HashSet<CommandId>,
+    container_packages: HashMap<CommandId, ContainerPackageInventory>,
+    watched_container_packages: HashSet<CommandId>,
     command_output: HashMap<CommandId, Vec<u8>>,
     exec: HashMap<ExecSessionId, ExecBatch>,
     resources: HashMap<ResourceId, ResourceSnapshot>,
@@ -356,6 +359,11 @@ impl Store {
                         g.container_files.insert(id, data);
                     }
                 }
+                BackendEvent::ContainerPackages(id, inv) => {
+                    if g.watched_container_packages.contains(&id) {
+                        g.container_packages.insert(id, inv);
+                    }
+                }
                 BackendEvent::CommandOutput(id, bytes) => {
                     if let Some(buf) = g.command_output.get_mut(&id)
                         && !bytes.is_empty()
@@ -469,6 +477,8 @@ impl Store {
             g.compose.clear();
             g.container_files.clear();
             g.watched_container_files.clear();
+            g.container_packages.clear();
+            g.watched_container_packages.clear();
             g.command_output.clear();
             g.exec.clear();
             g.version += 1;
@@ -592,6 +602,27 @@ impl Store {
         let mut inner = self.inner.write();
         inner.watched_container_files.remove(&id);
         inner.container_files.remove(&id);
+    }
+
+    /// Register a per-command inbox before dispatching a container package inspection.
+    pub fn watch_container_packages(&self, id: CommandId) {
+        let mut inner = self.inner.write();
+        inner.container_packages.remove(&id);
+        inner.watched_container_packages.insert(id);
+    }
+
+    /// Consume and return the container package inventory buffered for `id`, if any.
+    pub fn take_container_packages(&self, id: CommandId) -> Option<ContainerPackageInventory> {
+        let mut inner = self.inner.write();
+        inner.watched_container_packages.remove(&id);
+        inner.container_packages.remove(&id)
+    }
+
+    /// Discard a watched container packages inbox without consuming its inventory.
+    pub fn forget_container_packages(&self, id: CommandId) {
+        let mut inner = self.inner.write();
+        inner.watched_container_packages.remove(&id);
+        inner.container_packages.remove(&id);
     }
 
     /// Register a per-command output buffer before dispatching a command so live output is retained.
@@ -1548,5 +1579,44 @@ mod lifecycle_tests {
         assert!(s.get(&cb).is_some());
         assert!(s.connection(&b).is_some());
         assert_eq!(rx.try_recv().unwrap(), StoreChange::Connection(a));
+    }
+
+    #[test]
+    fn container_packages_inbox_watches_takes_forgets_and_clears() {
+        let s = Store::new(StoreConfig::default());
+        let inv = ContainerPackageInventory {
+            os_name: Some("debian".into()),
+            os_version: Some("12".into()),
+            packages: vec![crate::security::InstalledPackage {
+                ecosystem: "Debian:12".into(),
+                name: "openssl".into(),
+                version: "3.0.11-1".into(),
+            }],
+            note: None,
+        };
+
+        // Unwatched responses are dropped.
+        s.apply(BackendEvent::ContainerPackages(CommandId(1), inv.clone()));
+        assert!(s.take_container_packages(CommandId(1)).is_none());
+
+        // Watched response is retained without emitting a StoreChange.
+        let mut rx = s.subscribe();
+        s.watch_container_packages(CommandId(2));
+        s.apply(BackendEvent::ContainerPackages(CommandId(2), inv.clone()));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(s.take_container_packages(CommandId(2)), Some(inv.clone()));
+        assert!(s.take_container_packages(CommandId(2)).is_none());
+
+        // Forget discards any buffered inventory.
+        s.watch_container_packages(CommandId(3));
+        s.apply(BackendEvent::ContainerPackages(CommandId(3), inv.clone()));
+        s.forget_container_packages(CommandId(3));
+        assert!(s.take_container_packages(CommandId(3)).is_none());
+
+        // clear_backend clears pending package inboxes.
+        s.watch_container_packages(CommandId(4));
+        s.apply(BackendEvent::ContainerPackages(CommandId(4), inv));
+        s.clear_backend(&bid());
+        assert!(s.take_container_packages(CommandId(4)).is_none());
     }
 }

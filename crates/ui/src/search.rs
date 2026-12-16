@@ -32,7 +32,9 @@ pub(crate) enum QuickAction {
     ToggleServices,
     ToggleInspector,
     ToggleLogs,
+    ToggleSecurity,
     ToggleProblems,
+    ScanVulnerabilities,
     ShowComposeOutput,
     ComposeUp,
     ComposePull,
@@ -71,6 +73,7 @@ pub(crate) struct Context {
     pub can_show_definition: bool,
     pub can_diff: bool,
     pub has_compose_output: bool,
+    pub can_scan_security: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -304,11 +307,23 @@ impl Palette {
                 QuickAction::ToggleLogs,
             ),
             (
+                "Toggle Security",
+                "Show or hide Security vulnerability panel",
+                QuickAction::ToggleSecurity,
+            ),
+            (
                 "Toggle Problems",
                 "Show or hide Problems panel",
                 QuickAction::ToggleProblems,
             ),
         ];
+        if ctx.can_scan_security {
+            actions.push((
+                "Scan active containers for vulnerabilities",
+                "Check active containers for CVEs and image updates",
+                QuickAction::ScanVulnerabilities,
+            ));
+        }
         if ctx.can_show_definition {
             actions.push((
                 "Show selected in Compose",
@@ -675,9 +690,22 @@ mod tests {
                 can_show_definition: true,
                 can_diff: true,
                 has_compose_output: false,
+                can_scan_security: true,
             },
         );
         assert!(palette.open);
+        assert!(
+            palette
+                .items
+                .iter()
+                .any(|i| matches!(i.target, Target::Action(QuickAction::ScanVulnerabilities)))
+        );
+        assert!(
+            palette
+                .items
+                .iter()
+                .any(|i| matches!(i.target, Target::Action(QuickAction::ToggleSecurity)))
+        );
         assert_eq!(palette.items[0].kind_badge, "Problem");
         assert!(palette.items.iter().any(|i| matches!(
             &i.target,

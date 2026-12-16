@@ -272,6 +272,7 @@ struct LiveState {
     backend_task: Option<JoinHandle<()>>,
     follower_task: Option<JoinHandle<()>>,
     compose_task: Option<JoinHandle<()>>,
+    security: Option<Arc<crate::security::LiveSecurityHost>>,
 }
 
 impl LiveState {
@@ -310,6 +311,10 @@ pub(crate) struct LiveConnectionHost {
 }
 
 impl LiveConnectionHost {
+    pub(crate) fn bind_security(&self, host: Arc<crate::security::LiveSecurityHost>) {
+        self.state.lock().unwrap().security = Some(host);
+    }
+
     pub(crate) fn boot(
         rt: tokio::runtime::Handle,
         store: Store,
@@ -392,6 +397,7 @@ impl LiveConnectionHost {
             backend_task: None,
             follower_task: None,
             compose_task: None,
+            security: None,
         };
 
         let override_host = cli_host.or(env_host);
@@ -545,6 +551,9 @@ impl LiveConnectionHost {
         }
 
         let remote_compose = profile.host.starts_with("ssh://");
+        if let Some(sec) = &g.security {
+            sec.set_active(commands.clone(), remote_compose);
+        }
         Ok(SwitchedBackend {
             profile,
             backend: backend_id,

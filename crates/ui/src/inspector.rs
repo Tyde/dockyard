@@ -5,7 +5,7 @@ use crate::{
     ghost_button_style, h_divider, link_button_style, tooltip_box,
 };
 use dockyard_core::{
-    Health,
+    ContainerScanReport, Health,
     ids::{ResourceId, ResourceKind},
     store::Store,
 };
@@ -22,6 +22,20 @@ pub(crate) struct DriftNotice {
     pub field: String,
     pub live: String,
     pub file: String,
+}
+
+pub(crate) enum SecurityState<'a, M> {
+    NotScanned {
+        on_scan: Option<M>,
+    },
+    Scanning,
+    Scanned {
+        report: &'a ContainerScanReport,
+        on_view: M,
+        on_rescan: Option<M>,
+        on_apply: Option<M>,
+        on_copy_pull: Option<M>,
+    },
 }
 
 pub(crate) struct Links<N, F, D, C, M> {
@@ -44,6 +58,7 @@ pub(crate) fn view<'a, M: Clone + 'a>(
     labels_expanded: bool,
     copied_label: Option<&str>,
     drift: (&[DriftNotice], Option<M>),
+    security: Option<SecurityState<'a, M>>,
     links: Links<
         impl Fn(ResourceId) -> M + 'a,
         impl Fn(&str) -> Option<M>,
@@ -259,6 +274,9 @@ pub(crate) fn view<'a, M: Clone + 'a>(
             }
             if let Some(controls) = controls {
                 body = body.push(separator()).push(controls);
+            }
+            if let Some(sec) = security {
+                body = body.push(separator()).push(security_card(sec));
             }
             body = body.push(separator()).push(section("CONTAINER DETAILS"));
             let mut settings = column![
@@ -762,6 +780,196 @@ fn drift_card<'a, M: Clone + 'a>(entries: &[DriftNotice], show_diff: Option<M>) 
             ..Default::default()
         })
         .into()
+}
+
+fn security_card<'a, M: Clone + 'a>(state: SecurityState<'a, M>) -> Element<'a, M> {
+    match state {
+        SecurityState::NotScanned { on_scan } => {
+            let mut row_el = row![
+                text("SECURITY")
+                    .size(T.fonts.log_size - 1.0)
+                    .font(font_ui_semibold())
+                    .color(color(T.text.muted)),
+                text("· Not scanned")
+                    .size(T.fonts.log_size)
+                    .color(color(T.text.muted)),
+                Space::new().width(Length::Fill),
+            ]
+            .spacing(unit(1.0))
+            .align_y(Alignment::Center);
+            if let Some(msg) = on_scan {
+                row_el = row_el.push(
+                    button(
+                        text("Scan")
+                            .size(T.fonts.log_size)
+                            .color(color(T.text.link_on_panel)),
+                    )
+                    .padding([unit(0.5), unit(1.5)])
+                    .style(link_button_style(T.text.link_on_panel))
+                    .on_press(msg),
+                );
+            }
+            row_el.into()
+        }
+        SecurityState::Scanning => row![
+            text("SECURITY")
+                .size(T.fonts.log_size - 1.0)
+                .font(font_ui_semibold())
+                .color(color(T.text.muted)),
+            text("· Scanning vulnerabilities…")
+                .size(T.fonts.log_size)
+                .color(color(T.status.warn)),
+        ]
+        .spacing(unit(1.0))
+        .align_y(Alignment::Center)
+        .into(),
+        SecurityState::Scanned {
+            report,
+            on_view,
+            on_rescan,
+            on_apply,
+            on_copy_pull,
+        } => {
+            let counts = report.counts();
+            let (bg, title_color, body_color, link_tint, border_color, border_w) =
+                if counts.critical > 0 || counts.high > 0 {
+                    (
+                        T.bg.error,
+                        T.text.error,
+                        T.text.primary,
+                        T.text.link_on_panel,
+                        T.border.error_hint,
+                        1.0,
+                    )
+                } else if counts.medium > 0 {
+                    (
+                        T.bg.warn,
+                        T.text.warn_card_title,
+                        T.text.warn_card_text,
+                        T.text.warn_card_title,
+                        T.bg.warn,
+                        0.0,
+                    )
+                } else {
+                    (
+                        T.bg.editor,
+                        T.status.ok,
+                        T.text.secondary,
+                        T.text.link,
+                        T.border.divider,
+                        1.0,
+                    )
+                };
+
+            let summary_line = if counts.total() == 0 {
+                "✓ 0 known vulnerabilities".to_owned()
+            } else {
+                let mut parts = Vec::new();
+                if counts.critical > 0 {
+                    parts.push(format!("{} critical", counts.critical));
+                }
+                if counts.high > 0 {
+                    parts.push(format!("{} high", counts.high));
+                }
+                if counts.medium > 0 {
+                    parts.push(format!("{} medium", counts.medium));
+                }
+                if counts.low > 0 {
+                    parts.push(format!("{} low", counts.low));
+                }
+                format!("Security · {}", parts.join(", "))
+            };
+
+            let mut lines = column![
+                text(summary_line)
+                    .size(T.fonts.log_size)
+                    .font(font_ui_semibold())
+                    .color(color(title_color)),
+            ]
+            .spacing(unit(1.0));
+
+            if let Some(upd) = &report.update {
+                lines = lines.push(
+                    text(format!("Suggested: {}", upd.suggested_ref))
+                        .size(T.fonts.log_size)
+                        .font(font_code())
+                        .color(color(body_color))
+                        .wrapping(text::Wrapping::WordOrGlyph)
+                        .width(Length::Fill),
+                );
+            } else {
+                lines = lines.push(
+                    text(format!("Source: {}", report.source.label()))
+                        .size(T.fonts.log_size)
+                        .color(color(body_color)),
+                );
+            }
+
+            let mut action_row = row![
+                button(
+                    text("View in Security")
+                        .size(T.fonts.log_size)
+                        .color(color(link_tint)),
+                )
+                .padding([unit(0.5), unit(1.0)])
+                .style(link_button_style(link_tint))
+                .on_press(on_view),
+            ]
+            .spacing(unit(1.5))
+            .align_y(Alignment::Center);
+
+            if let Some(msg) = on_apply {
+                action_row = action_row.push(
+                    button(
+                        text("Apply in Compose")
+                            .size(T.fonts.log_size)
+                            .color(color(link_tint)),
+                    )
+                    .padding([unit(0.5), unit(1.0)])
+                    .style(link_button_style(link_tint))
+                    .on_press(msg),
+                );
+            } else if let Some(msg) = on_copy_pull {
+                action_row = action_row.push(
+                    button(
+                        text("Copy pull")
+                            .size(T.fonts.log_size)
+                            .color(color(link_tint)),
+                    )
+                    .padding([unit(0.5), unit(1.0)])
+                    .style(link_button_style(link_tint))
+                    .on_press(msg),
+                );
+            }
+            if let Some(msg) = on_rescan {
+                action_row = action_row.push(
+                    button(
+                        text("Re-scan")
+                            .size(T.fonts.log_size)
+                            .color(color(link_tint)),
+                    )
+                    .padding([unit(0.5), unit(1.0)])
+                    .style(link_button_style(link_tint))
+                    .on_press(msg),
+                );
+            }
+
+            lines = lines.push(action_row);
+            container(lines)
+                .padding(unit(2.25))
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(color(bg).into()),
+                    border: iced::Border {
+                        color: color(border_color),
+                        width: border_w,
+                        radius: unit(1.5).into(),
+                    },
+                    ..Default::default()
+                })
+                .into()
+        }
+    }
 }
 
 fn unit(n: f32) -> f32 {

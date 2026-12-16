@@ -14,6 +14,7 @@ mod menu;
 mod problems;
 mod remote;
 mod search;
+mod security;
 mod shell;
 mod stacks;
 mod terminal;
@@ -30,6 +31,7 @@ fn color(c: Rgba) -> iced::Color {
 }
 pub use connections::{ConnectionHost, SwitchedBackend};
 pub use dockyard_editor::Provider;
+pub use security::{ScanTarget, SecurityHost};
 pub use shell::{
     AppWorkspace, ComposeActions, DockerActions, LocalCompose, LocalFile, SaveFn, run, run_app,
     run_compose, run_demo, run_demo_with, run_docker, run_simulation, run_ssh,

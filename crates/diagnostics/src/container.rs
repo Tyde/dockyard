@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 
 use dockyard_core::{
-    Health, LifecycleEvent, LifecycleKind, ResourceId, ResourceKind, ResourceSnapshot, StatsSample,
+    ContainerScanReport, Health, LifecycleEvent, LifecycleKind, ResourceId, ResourceKind,
+    ResourceSnapshot, StatsSample,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
@@ -86,6 +87,7 @@ pub enum FindingKind {
     MemoryPressure,
     Unhealthy,
     StaleImage,
+    Vulnerabilities,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -604,6 +606,74 @@ fn short_digest(digest: &str) -> String {
     } else {
         prefix
     }
+}
+
+/// Summarize container vulnerability scan findings as a diagnostic card/problem row.
+pub fn vulnerability_finding(report: &ContainerScanReport) -> Option<Finding> {
+    if report.vulnerabilities.is_empty() {
+        return None;
+    }
+    let counts = report.counts();
+    let severity = if counts.critical > 0 || counts.high > 0 {
+        Severity::Error
+    } else if counts.medium > 0 {
+        Severity::Warning
+    } else {
+        Severity::Info
+    };
+
+    let short = match (counts.critical, counts.high, counts.medium, counts.low) {
+        (c, h, _, _) if c > 0 && h > 0 => format!("{c} crit, {h} high"),
+        (c, _, _, _) if c > 0 => format!("{c} crit CVE{}", if c == 1 { "" } else { "s" }),
+        (_, h, _, _) if h > 0 => format!("{h} high CVE{}", if h == 1 { "" } else { "s" }),
+        (_, _, m, _) if m > 0 => format!("{m} med CVE{}", if m == 1 { "" } else { "s" }),
+        (_, _, _, l) if l > 0 => format!("{l} low CVE{}", if l == 1 { "" } else { "s" }),
+        _ => format!(
+            "{} CVE{}",
+            counts.total(),
+            if counts.total() == 1 { "" } else { "s" }
+        ),
+    };
+
+    let total = counts.total();
+    let fixable = report.fixable_count();
+    let title = format!(
+        "{total} known vulnerabilit{} found in {} ({fixable} fixable).",
+        if total == 1 { "y" } else { "ies" },
+        report.image_ref
+    );
+
+    let mut evidence: Vec<String> = report
+        .vulnerabilities
+        .iter()
+        .take(3)
+        .map(|v| match &v.fixed_version {
+            Some(fixed) => format!(
+                "{} ({} {} -> {fixed})",
+                v.id, v.package, v.installed_version
+            ),
+            None => format!("{} ({} {})", v.id, v.package, v.installed_version),
+        })
+        .collect();
+    evidence.push(format!("Source: {}", report.source.label()));
+
+    let suggestion = report
+        .update
+        .as_ref()
+        .map(|u| format!("Update image to {}.", u.suggested_ref))
+        .or_else(|| {
+            (fixable > 0)
+                .then(|| "Update or rebuild the container image to pick up upstream fixes.".into())
+        });
+
+    Some(Finding {
+        kind: FindingKind::Vulnerabilities,
+        severity,
+        short,
+        title,
+        evidence,
+        suggestion,
+    })
 }
 
 #[cfg(test)]
@@ -1268,5 +1338,74 @@ mod tests {
         let mut pinned = container;
         pinned.detail["image"] = json!("shop/api@sha256:ff0d6ee13a4b");
         assert_eq!(stale_image_finding(&pinned, &[newer2]), None);
+    }
+
+    #[test]
+    fn vulnerability_finding_maps_severities_and_update_suggestion() {
+        use dockyard_core::{ImageUpdateSuggestion, ScanSource, VulnSeverity, Vulnerability};
+
+        let make_report = |severities: &[VulnSeverity], with_update: bool| ContainerScanReport {
+            container_id: cid("c1"),
+            container_name: "db-1".into(),
+            service_name: Some("postgres".into()),
+            project_name: Some("dev-stack".into()),
+            image_ref: "postgres:16-alpine".into(),
+            image_digest: None,
+            scanned_at: t(0),
+            source: ScanSource::OsvContainerPackages,
+            vulnerabilities: severities
+                .iter()
+                .enumerate()
+                .map(|(i, sev)| Vulnerability {
+                    id: format!("CVE-2025-{i:04}"),
+                    aliases: Vec::new(),
+                    severity: *sev,
+                    cvss: None,
+                    package: "openssl".into(),
+                    installed_version: "3.3.0-r0".into(),
+                    fixed_version: Some("3.3.2-r0".into()),
+                    summary: "test".into(),
+                    url: None,
+                })
+                .collect(),
+            update: with_update.then(|| ImageUpdateSuggestion {
+                current_ref: "postgres:16-alpine".into(),
+                current_tag: "16-alpine".into(),
+                suggested_tag: "16.8-alpine".into(),
+                suggested_ref: "postgres:16.8-alpine".into(),
+                major_tag: None,
+                reason: "fix".into(),
+            }),
+            note: None,
+        };
+
+        assert_eq!(vulnerability_finding(&make_report(&[], false)), None);
+
+        let crit = vulnerability_finding(&make_report(
+            &[
+                VulnSeverity::Critical,
+                VulnSeverity::High,
+                VulnSeverity::High,
+            ],
+            true,
+        ))
+        .unwrap();
+        assert_eq!(crit.kind, FindingKind::Vulnerabilities);
+        assert_eq!(crit.severity, Severity::Error);
+        assert_eq!(crit.short, "1 crit, 2 high");
+        assert!(
+            crit.suggestion
+                .as_deref()
+                .unwrap()
+                .contains("postgres:16.8-alpine")
+        );
+
+        let med = vulnerability_finding(&make_report(&[VulnSeverity::Medium], false)).unwrap();
+        assert_eq!(med.severity, Severity::Warning);
+        assert_eq!(med.short, "1 med CVE");
+
+        let low = vulnerability_finding(&make_report(&[VulnSeverity::Low], false)).unwrap();
+        assert_eq!(low.severity, Severity::Info);
+        assert_eq!(low.short, "1 low CVE");
     }
 }

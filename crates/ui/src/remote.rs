@@ -307,6 +307,68 @@ impl Preview {
             .is_some_and(editor::Editor::tags_open)
     }
 
+    pub(crate) fn can_apply_service_image(&self, service: &str, project: Option<&str>) -> bool {
+        self.tabs.iter().any(|p| {
+            project.is_none_or(|proj| p.id.key == proj)
+                && p.editor
+                    .as_ref()
+                    .is_some_and(|e| e.can_apply_service_image(service, project))
+        })
+    }
+
+    pub(crate) fn apply_service_image_tag(
+        &mut self,
+        service: &str,
+        project: Option<&str>,
+        new_tag: &str,
+        store: &Store,
+    ) -> Option<(String, Task<Message>)> {
+        let idx = self
+            .active
+            .filter(|&i| {
+                let p = &self.tabs[i];
+                project.is_none_or(|proj| p.id.key == proj)
+                    && p.editor
+                        .as_ref()
+                        .is_some_and(|e| e.can_apply_service_image(service, project))
+            })
+            .or_else(|| {
+                (0..self.tabs.len()).find(|&i| {
+                    let p = &self.tabs[i];
+                    project.is_none_or(|proj| p.id.key == proj)
+                        && p.editor
+                            .as_ref()
+                            .is_some_and(|e| e.can_apply_service_image(service, project))
+                })
+            })?;
+        self.activate(idx);
+        let p = &mut self.tabs[idx];
+        p.pinned = true;
+        let request = p.request;
+        let backend = p.id.backend.clone();
+        let (msg, task) = p
+            .editor
+            .as_mut()?
+            .apply_service_image_tag(service, project, new_tag, store, &backend)?;
+        Some((msg, task.map(move |m| Message::Editor(request, m))))
+    }
+
+    pub(crate) fn open_standalone_image_tags(
+        &mut self,
+        image_ref: String,
+        store: &Store,
+    ) -> Option<Task<Message>> {
+        let index = self.active?;
+        let p = self.tabs.get_mut(index)?;
+        let request = p.request;
+        let backend = p.id.backend.clone();
+        let task = p
+            .editor
+            .as_mut()?
+            .open_standalone_image_tags(image_ref, store, &backend);
+        Some(task.map(move |m| Message::Editor(request, m)))
+    }
+
     pub fn dismiss_hover(&mut self) {
         if let Some(index) = self.active
             && let Some(editor) = self.tabs.get_mut(index).and_then(|p| p.editor.as_mut())

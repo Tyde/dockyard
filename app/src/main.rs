@@ -1,6 +1,7 @@
 //! Own the backend runtime for the lifetime of the native window.
 mod connections;
 mod options;
+mod security;
 use anyhow::{Context, Result};
 use dockyard_core::{
     BackendId, Command, CommandEnvelope, CommandId, LogOpts, ProjectRef, ResourceKind, Store,
@@ -75,17 +76,26 @@ fn run(options: options::Options) -> Result<()> {
             None => (None, Vec::new(), None, None, false),
         };
 
-    let (connection_host, stack_host, switched): (
-        Arc<dyn dockyard_ui::ConnectionHost>,
-        Arc<dyn dockyard_ui::StackHost>,
-        dockyard_ui::SwitchedBackend,
-    ) = if options.fake {
+    struct BootedHosts {
+        connection_host: Arc<dyn dockyard_ui::ConnectionHost>,
+        stack_host: Arc<dyn dockyard_ui::StackHost>,
+        switched: dockyard_ui::SwitchedBackend,
+        security_host: Arc<dyn dockyard_ui::SecurityHost>,
+    }
+
+    let booted = if options.fake {
         let (host, switched) = connections::FakeConnectionHost::boot(
             rt.handle().clone(),
             store.clone(),
             fake_project,
         )?;
-        (host.clone(), host, switched)
+        let sec = security::FakeSecurityHost::new(rt.handle().clone());
+        BootedHosts {
+            connection_host: host.clone(),
+            stack_host: host,
+            switched,
+            security_host: sec,
+        }
     } else {
         let env_host = std::env::var("DOCKER_HOST")
             .ok()
@@ -99,26 +109,35 @@ fn run(options: options::Options) -> Result<()> {
             env_host,
             local_compose_spec,
         )?;
-        (host.clone(), host, switched)
+        let sec = security::LiveSecurityHost::new(rt.handle().clone(), store.clone());
+        sec.set_active(switched.docker.commands.clone(), switched.remote_compose);
+        host.bind_security(sec.clone());
+        BootedHosts {
+            connection_host: host.clone(),
+            stack_host: host,
+            switched,
+            security_host: sec,
+        }
     };
 
     dockyard_ui::run_app(dockyard_ui::AppWorkspace {
         store,
-        backend: switched.backend,
-        docker: switched.docker,
+        backend: booted.switched.backend,
+        docker: booted.switched.docker,
         compose: local_compose_ui,
         compose_providers,
-        compose_actions: switched.compose_actions,
-        remote_compose: switched.remote_compose,
+        compose_actions: booted.switched.compose_actions,
+        remote_compose: booted.switched.remote_compose,
         remote_provider: Some(if options.fake {
             fake_remote_provider
         } else {
             remote_provider
         }),
         examples,
-        profile: Some(switched.profile),
-        connections: connection_host,
-        stacks: Some(stack_host),
+        profile: Some(booted.switched.profile),
+        connections: booted.connection_host,
+        stacks: Some(booted.stack_host),
+        security: Some(booted.security_host),
     })
     .context("opening Dockyard")
 }

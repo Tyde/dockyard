@@ -6,7 +6,7 @@ pub mod drift;
 
 pub use container::{
     Finding, FindingKind, RestartHistory, Severity, container_findings, exit_phrase,
-    has_recent_oom, stale_image_finding, worst,
+    has_recent_oom, stale_image_finding, vulnerability_finding, worst,
 };
 
 const MIB: u64 = 1024 * 1024;

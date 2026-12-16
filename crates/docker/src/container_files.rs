@@ -691,6 +691,119 @@ async fn read_file(
     }
 }
 
+/// Reads a single regular file from a container archive, returning `Ok(None)` when the path is
+/// missing, a symlink, or not a regular file. Never extracts or writes to disk.
+pub(super) async fn read_regular_file_if_present(
+    docker: &Docker,
+    container: &str,
+    path: &str,
+) -> Result<Option<Vec<u8>>, BackendError> {
+    let path = normalize_path(path).map_err(BackendError::Failed)?;
+    if path == "/" {
+        return Ok(None);
+    }
+    let future = async {
+        let options = DownloadFromContainerOptionsBuilder::default()
+            .path(&path)
+            .build();
+        let stream = docker
+            .download_from_container(container, Some(options))
+            .map_err(|error| match error {
+                BollardError::DockerResponseServerError {
+                    status_code: 404, ..
+                } => String::new(),
+                _ => transport_message(&error, &path),
+            });
+        match read_archive(stream, &path).await {
+            Ok(file) => Ok(Some(file.bytes)),
+            Err(err)
+                if err.is_empty()
+                    || err.starts_with("Path not found")
+                    || err.starts_with("Path is a symbolic link")
+                    || err.starts_with("Path is a directory") =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(BackendError::Failed(err)),
+        }
+    };
+    match tokio::time::timeout(Duration::from_secs(8), future).await {
+        Ok(result) => result,
+        Err(_) => Err(BackendError::Failed(format!(
+            "Timed out reading {path} from container"
+        ))),
+    }
+}
+
+/// Streams regular files immediately inside `dir_path` (used for Distroless `dpkg/status.d`).
+pub(super) async fn read_dir_regular_files(
+    docker: &Docker,
+    container: &str,
+    dir_path: &str,
+    max_files: usize,
+    max_total_bytes: usize,
+) -> Result<Vec<Vec<u8>>, BackendError> {
+    let dir_path = normalize_path(dir_path).map_err(BackendError::Failed)?;
+    let future = async {
+        let options = DownloadFromContainerOptionsBuilder::default()
+            .path(&dir_path)
+            .build();
+        let stream = docker
+            .download_from_container(container, Some(options))
+            .map_err(|error| match error {
+                BollardError::DockerResponseServerError {
+                    status_code: 404, ..
+                } => String::new(),
+                _ => transport_message(&error, &dir_path),
+            });
+        let mut reader = ArchiveStream::with_limit(stream, Some(ARCHIVE_LIST_MAX_BYTES));
+        let mut overrides = PendingOverrides::default();
+        let mut out = Vec::new();
+        let mut total_bytes = 0usize;
+        while out.len() < max_files {
+            let header = match next_entry(&mut reader, &mut overrides).await {
+                Ok(Some(h)) => h,
+                Ok(None) => break,
+                Err(ArchiveStreamError::BudgetExceeded) => break,
+                Err(ArchiveStreamError::Failed(err)) if err.is_empty() => return Ok(Vec::new()),
+                Err(ArchiveStreamError::Failed(err)) => return Err(BackendError::Failed(err)),
+            };
+            if entry_kind(header.typeflag) == ContainerEntryKind::File
+                && header.size <= MAX_FILE_BYTES as u64
+            {
+                let size = header.size as usize;
+                if total_bytes.saturating_add(size) > max_total_bytes {
+                    break;
+                }
+                let bytes = reader
+                    .read_required(size)
+                    .await
+                    .map_err(|e| BackendError::Failed(e.into_string()))?;
+                reader
+                    .skip_padding(header.size)
+                    .await
+                    .map_err(|e| BackendError::Failed(e.into_string()))?;
+                total_bytes += bytes.len();
+                out.push(bytes);
+            } else {
+                reader
+                    .skip(header.size)
+                    .await
+                    .map_err(|e| BackendError::Failed(e.into_string()))?;
+                reader
+                    .skip_padding(header.size)
+                    .await
+                    .map_err(|e| BackendError::Failed(e.into_string()))?;
+            }
+        }
+        Ok(out)
+    };
+    match tokio::time::timeout(Duration::from_secs(8), future).await {
+        Ok(result) => result,
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
 fn transport_message(error: &BollardError, path: &str) -> String {
     match error {
         BollardError::DockerResponseServerError {

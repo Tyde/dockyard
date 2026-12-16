@@ -36,7 +36,8 @@ dockyard/
 │  ├─ k8s/           # placeholder for deferred Kubernetes work
 │  ├─ editor/        # Ropey history, tree-sitter highlighting, LSP client, extension hooks
 │  ├─ terminal/      # Alacritty emulator wrapper, with rendering in ui and exec transport in docker
-│  └─ diagnostics/   # container findings (OOM, restart loops, memory pressure, health), Compose memory limit rule and live-vs-file drift
+│  ├─ diagnostics/   # container findings (OOM, restart loops, memory pressure, health, vulnerabilities), Compose memory limit rule and live-vs-file drift
+│  └─ security/      # hybrid container vulnerability scanner (optional Trivy/Grype/Scout CLIs, OSV.dev over OS packages & OCI SBOMs) and update suggestions
 ├─ spikes/           # Phase 0 only: standalone workspaces (gpui, iced, spike-data), excluded from root
 └─ assets/fonts/     # Inter + JetBrains Mono (SIL OFL)
 ```
@@ -257,6 +258,18 @@ If the server is absent or exits, the editor keeps local highlighting and diagno
 
 ## Contract changes
 
+- Active container vulnerability scanning adds `crates/core/src/security.rs` (`VulnSeverity`,
+  `InstalledPackage`, `ContainerPackageInventory`, `Vulnerability`, `ScanSource`,
+  `ImageUpdateSuggestion`, `VulnCounts`, `ContainerScanReport`, `ScannerStatus`), additive
+  `Command::InspectContainerPackages(ResourceId)`, additive `BackendEvent::ContainerPackages(CommandId, ContainerPackageInventory)`,
+  and opt-in per-command Store inboxes `Store::{watch,take,forget}_container_packages` (cleared on
+  `Store::clear_backend`, emitting no `StoreChange`). `crates/docker/src/container_packages.rs` reads
+  `/etc/os-release` (fallback `/usr/lib/os-release`) and APK/DPKG (including Distroless `status.d`)
+  via bounded archive streaming or bounded read-only `rpm -qa` exec on running RPM containers (15 s
+  timeout, 4,000-package cap, 4 permits), while `FakeBackend` returns deterministic Alpine/Debian
+  package inventories. `crates/security` coordinates optional CLI scanners (`trivy`, `grype`, `docker scout`),
+  OSV.dev `querybatch` + `/v1/vulns/{id}` hydration, OCI SPDX SBOM fallback, per-digest 15-minute
+  caching with in-flight deduplication, and `dockyard_compose::registry` update suggestions.
 - Phase 3.5 (M2) stack creation & Compose management extends `RemoteComposeAction` with
   `DownVolumes`, `Pull`, `Start`, `Stop`, and `Restart`; adds `RemoteStackSpec` and
   `RemoteStackFile` (custom `Debug` redacting file/env contents); adds additive `Command`

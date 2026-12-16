@@ -113,6 +113,7 @@ dependencies = [
  "dockyard-compose",
  "dockyard-core",
  "dockyard-docker",
+ "dockyard-security",
  "dockyard-ui",
  "jiff",
  "tokio",
@@ -716,6 +717,28 @@ dependencies = [
 [[package]]
 name = "dockyard-k8s"
 version = "0.1.0"
+
+[[package]]
+name = "dockyard-security"
+version = "0.1.0"
+dependencies = [
+ "dockyard-core",
+ "dockyard-editor",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "jiff",
+ "parking_lot 0.13.0",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "dockyard-terminal"

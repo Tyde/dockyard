@@ -1,8 +1,8 @@
 use crate::{
     T, color, compose, compose_output, connections, diagnostics, editor, files, font_ui_medium,
     font_ui_semibold, ghost_button_style, h_divider, inspector, lifecycle, logs, menu,
-    primary_button_style, problems, remote, search, secondary_button_style, stacks, terminal,
-    tooltip_box, tree, v_divider,
+    primary_button_style, problems, remote, search, secondary_button_style, security, stacks,
+    terminal, tooltip_box, tree, v_divider,
 };
 use dockyard_core::{
     BackendId, Command, CommandEnvelope, CommandId, ConnState, ConnectionProfile, ExecSessionId,
@@ -129,6 +129,7 @@ pub struct AppWorkspace {
     pub profile: Option<ConnectionProfile>,
     pub connections: Arc<dyn connections::ConnectionHost>,
     pub stacks: Option<Arc<dyn stacks::StackHost>>,
+    pub security: Option<Arc<dyn security::SecurityHost>>,
 }
 
 pub fn run_app(workspace: AppWorkspace) -> iced::Result {
@@ -167,6 +168,7 @@ pub fn run_app(workspace: AppWorkspace) -> iced::Result {
         workspace.profile,
         Some(workspace.connections),
         workspace.stacks,
+        workspace.security,
     )
 }
 
@@ -221,7 +223,9 @@ fn open(
     workspace: Option<Workspace>,
     docker: Option<DockerActions>,
 ) -> iced::Result {
-    open_with_connections(store, backend, workspace, docker, None, None, None, None)
+    open_with_connections(
+        store, backend, workspace, docker, None, None, None, None, None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -234,6 +238,7 @@ fn open_with_connections(
     active_profile: Option<ConnectionProfile>,
     connection_host: Option<Arc<dyn connections::ConnectionHost>>,
     stack_host: Option<Arc<dyn stacks::StackHost>>,
+    security_host: Option<Arc<dyn security::SecurityHost>>,
 ) -> iced::Result {
     iced::application(
         move || {
@@ -246,6 +251,7 @@ fn open_with_connections(
                 active_profile.clone(),
                 connection_host.clone(),
                 stack_host.clone(),
+                security_host.clone(),
             )
         },
         Shell::update,
@@ -275,7 +281,7 @@ fn open_with_connections(
                     ) || (modifiers.command()
                         && matches!(
                             key.to_latin(physical_key),
-                            Some('k' | 's' | 'o' | 'n' | '1' | '4' | '6' | '7')
+                            Some('k' | 's' | 'o' | 'n' | '1' | '4' | '5' | '6' | '7')
                         ));
                     if want {
                         return Some(Message::Key {
@@ -368,6 +374,7 @@ struct Shell {
     focus_target: Option<compose::Focus>,
     tree: tree::Tree,
     diagnostics: diagnostics::Diagnostics,
+    security: security::Panel,
     logs: logs::Logs,
     search: search::Palette,
     menu: menu::Menu,
@@ -381,6 +388,7 @@ struct Shell {
     show_inspector: bool,
     show_logs: bool,
     show_problems: bool,
+    show_security: bool,
     show_compose_output: bool,
 }
 
@@ -415,6 +423,7 @@ enum Message {
     Logs(logs::Message),
     Tool(Tool),
     Problems(problems::Message),
+    Security(security::Message),
     ShowLogsTab,
     ShowComposeOutputTab,
     CloseComposeOutputTab,
@@ -446,7 +455,9 @@ impl Shell {
         workspace: Option<Workspace>,
         docker: Option<DockerActions>,
     ) -> (Self, Task<Message>) {
-        Self::boot_with_connections(store, backend, workspace, docker, None, None, None, None)
+        Self::boot_with_connections(
+            store, backend, workspace, docker, None, None, None, None, None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -459,6 +470,7 @@ impl Shell {
         active_profile: Option<ConnectionProfile>,
         connection_host: Option<Arc<dyn connections::ConnectionHost>>,
         stack_host: Option<Arc<dyn stacks::StackHost>>,
+        security_host: Option<Arc<dyn security::SecurityHost>>,
     ) -> (Self, Task<Message>) {
         let rx = store.subscribe();
         let prod = active_profile.as_ref().is_some_and(|p| p.production);
@@ -607,6 +619,7 @@ impl Shell {
                 focus_target: None,
                 tree: Default::default(),
                 diagnostics: Default::default(),
+                security: security::Panel::new(security_host),
                 logs: Default::default(),
                 search: Default::default(),
                 menu: Default::default(),
@@ -620,6 +633,7 @@ impl Shell {
                 show_inspector: true,
                 show_logs: true,
                 show_problems: false,
+                show_security: false,
                 show_compose_output: false,
             },
             Task::batch([
@@ -831,7 +845,53 @@ impl Shell {
                     .as_ref()
                     .is_some_and(remote::Preview::has_diff_context),
             has_compose_output: self.compose_output.has_run(),
+            can_scan_security: !security::collect_active_targets(&self.store, &self.backend)
+                .is_empty(),
         }
+    }
+
+    fn container_service_and_project(&self, id: &ResourceId) -> Option<(String, Option<String>)> {
+        let snap = self.store.get(id)?;
+        let service = snap
+            .labels
+            .get("com.docker.compose.service")
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .or_else(|| {
+                let parent = self.store.get(snap.parent.as_ref()?)?;
+                (parent.id.kind == ResourceKind::ComposeService).then_some(parent.name)
+            })?;
+        let project = snap
+            .labels
+            .get("com.docker.compose.project")
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .or_else(|| {
+                let svc = self.store.get(snap.parent.as_ref()?)?;
+                let proj = self.store.get(svc.parent.as_ref()?)?;
+                (proj.id.kind == ResourceKind::ComposeProject).then_some(proj.name)
+            });
+        Some((service, project))
+    }
+
+    fn can_apply_security_update(&self, report: &dockyard_core::ContainerScanReport) -> bool {
+        if self.is_read_only() {
+            return false;
+        }
+        let (service, project) = match (&report.service_name, &report.project_name) {
+            (Some(s), p) => (s.clone(), p.clone()),
+            _ => match self.container_service_and_project(&report.container_id) {
+                Some(pair) => pair,
+                None => return false,
+            },
+        };
+        self.editor
+            .as_ref()
+            .is_some_and(|e| e.can_apply_service_image(&service, project.as_deref()))
+            || self
+                .remote
+                .as_ref()
+                .is_some_and(|r| r.can_apply_service_image(&service, project.as_deref()))
     }
 
     fn stack_context(&self) -> stacks::StackContext {
@@ -1029,7 +1089,18 @@ impl Shell {
                 search::QuickAction::ToggleServices => self.update(Message::Tool(Tool::Services)),
                 search::QuickAction::ToggleInspector => self.update(Message::Tool(Tool::Inspector)),
                 search::QuickAction::ToggleLogs => self.update(Message::Tool(Tool::Logs)),
+                search::QuickAction::ToggleSecurity => self.update(Message::Tool(Tool::Security)),
                 search::QuickAction::ToggleProblems => self.update(Message::Tool(Tool::Problems)),
+                search::QuickAction::ScanVulnerabilities => {
+                    self.show_logs = true;
+                    self.show_security = true;
+                    self.show_problems = false;
+                    self.show_compose_output = false;
+                    if let Some(tabs) = &mut self.terminals {
+                        tabs.show_logs();
+                    }
+                    self.update(Message::Security(security::Message::ScanAllActive))
+                }
                 search::QuickAction::ShowComposeOutput => {
                     self.update(Message::ShowComposeOutputTab)
                 }
@@ -1638,6 +1709,8 @@ impl Shell {
         self.docker = Some(switched.docker.clone());
         self.compose_output = Default::default();
         self.show_compose_output = false;
+        self.show_security = false;
+        self.security.reset();
         self.selected = None;
         self.labels_expanded = false;
         self.focus_target = None;
@@ -1738,6 +1811,7 @@ impl Shell {
         let task = self.compose_output.start(&self.store, run);
         self.show_logs = true;
         self.show_problems = false;
+        self.show_security = false;
         self.show_compose_output = true;
         if let Some(tabs) = &mut self.terminals {
             tabs.show_logs();
@@ -1956,6 +2030,7 @@ impl Shell {
                     self.show_tree = true;
                     self.show_logs = true;
                     self.show_problems = false;
+                    self.show_security = false;
                     self.show_compose_output = false;
                     if let Some(tabs) = &mut self.terminals {
                         tabs.show_logs();
@@ -1965,8 +2040,107 @@ impl Shell {
             }
             Message::Logs(logs::Message::Problems) => {
                 self.show_problems = true;
+                self.show_security = false;
                 self.show_logs = true;
                 self.show_compose_output = false;
+            }
+            Message::Security(msg) => {
+                let (action, report) = self.security.update(msg, &self.store, &self.backend);
+                if let Some(report) = report {
+                    self.diagnostics.set_security_report(&report);
+                    self.diagnostics
+                        .refresh(&self.store, &self.backend, jiff::Timestamp::now());
+                    self.tree
+                        .refresh(&self.store, &self.backend, &self.diagnostics);
+                }
+                match action {
+                    security::Action::None => {}
+                    security::Action::Task(task) => return task.map(Message::Security),
+                    security::Action::ApplyUpdate {
+                        container_id,
+                        suggested_tag,
+                    } => {
+                        if self.is_read_only() {
+                            self.security
+                                .set_notice("Connection is read-only — cannot edit Compose.", true);
+                            return Task::none();
+                        }
+                        let Some((service, project)) =
+                            self.container_service_and_project(&container_id)
+                        else {
+                            self.security.set_notice(
+                                "This container is not managed by an open Compose stack.",
+                                true,
+                            );
+                            return Task::none();
+                        };
+                        if let Some(editor) = &mut self.editor
+                            && let Some((msg, task)) = editor.apply_service_image_tag(
+                                &service,
+                                project.as_deref(),
+                                &suggested_tag,
+                                &self.store,
+                                &self.backend,
+                            )
+                        {
+                            self.prefer_inspector = false;
+                            self.security.set_notice(msg, false);
+                            return task.map(Message::Editor);
+                        }
+                        if let Some(remote) = &mut self.remote
+                            && let Some((msg, task)) = remote.apply_service_image_tag(
+                                &service,
+                                project.as_deref(),
+                                &suggested_tag,
+                                &self.store,
+                            )
+                        {
+                            self.prefer_inspector = false;
+                            self.security.set_notice(msg, false);
+                            return task.map(Message::Remote);
+                        }
+                        self.security.set_notice(
+                            "Open this service's writable Compose file to apply updates.",
+                            true,
+                        );
+                    }
+                    security::Action::OpenInCompose(id) => {
+                        if let Some(task) = self.jump_to_definition(&id) {
+                            return task;
+                        }
+                        if self.remote.is_some() {
+                            self.prefer_inspector = false;
+                            return self.select(id, false);
+                        }
+                        self.security.set_notice(
+                            "Open the Compose file for this stack from the Stacks menu.",
+                            false,
+                        );
+                    }
+                    security::Action::BrowseTags(image_ref) => {
+                        if let Some(editor) = &mut self.editor {
+                            self.prefer_inspector = false;
+                            return editor
+                                .open_standalone_image_tags(image_ref, &self.store, &self.backend)
+                                .map(Message::Editor);
+                        }
+                        if let Some(remote) = &mut self.remote
+                            && let Some(task) =
+                                remote.open_standalone_image_tags(image_ref, &self.store)
+                        {
+                            self.prefer_inspector = false;
+                            return task.map(Message::Remote);
+                        }
+                    }
+                    security::Action::InspectContainer(id) => {
+                        self.show_inspector = true;
+                        self.prefer_inspector = true;
+                        return self.select(id, true);
+                    }
+                    security::Action::CopyText(value) => {
+                        return clipboard::write(value);
+                    }
+                }
             }
             Message::Problems(problems::Message::Open(problems::Target::Container(id))) => {
                 self.show_inspector = true;
@@ -1996,6 +2170,7 @@ impl Shell {
                     if matches!(msg, terminal::Message::Open(..)) {
                         self.show_logs = true;
                         self.show_problems = false;
+                        self.show_security = false;
                         self.show_compose_output = false;
                     }
                     tabs.update(msg, &self.store, self.selected.as_ref(), enabled);
@@ -2411,9 +2586,21 @@ impl Shell {
                     self.compose_output.reopen_tab();
                     self.show_logs = true;
                     self.show_problems = false;
+                    self.show_security = false;
                     self.show_compose_output = true;
                     if let Some(tabs) = &mut self.terminals {
                         tabs.show_logs();
+                    }
+                }
+                if resources {
+                    if matches!(
+                        self.store.connection(&self.backend),
+                        Some(ConnState::Disconnected { .. })
+                    ) {
+                        self.security.reset();
+                        self.diagnostics.clear_security();
+                    } else {
+                        self.security.prune(&self.store, &self.backend);
                     }
                 }
                 // Memory pressure depends on stats, so stats-only changes recompute findings and
@@ -2831,6 +3018,7 @@ impl Shell {
                         }
                         Some('1') => return self.update(Message::Tool(Tool::Services)),
                         Some('4') => return self.update(Message::Tool(Tool::Logs)),
+                        Some('5') => return self.update(Message::Tool(Tool::Security)),
                         Some('6') => return self.update(Message::Tool(Tool::Problems)),
                         Some('7') => return self.update(Message::Tool(Tool::Inspector)),
                         _ => {}
@@ -2864,10 +3052,12 @@ impl Shell {
                 self.logs.select(&self.store, None);
                 self.show_logs = true;
                 self.show_problems = false;
+                self.show_security = false;
                 self.show_compose_output = false;
             }
             Message::ShowLogsTab => {
                 self.show_problems = false;
+                self.show_security = false;
                 self.show_logs = true;
                 self.show_compose_output = false;
                 if let Some(tabs) = &mut self.terminals {
@@ -2878,6 +3068,7 @@ impl Shell {
                 if self.compose_output.has_run() {
                     self.compose_output.reopen_tab();
                     self.show_problems = false;
+                    self.show_security = false;
                     self.show_logs = true;
                     self.show_compose_output = true;
                     if let Some(tabs) = &mut self.terminals {
@@ -2895,6 +3086,7 @@ impl Shell {
             }
             Message::ShowTerminalTab(id) => {
                 self.show_problems = false;
+                self.show_security = false;
                 self.show_logs = true;
                 self.show_compose_output = false;
                 if let Some(tabs) = &mut self.terminals {
@@ -2928,11 +3120,24 @@ impl Shell {
                 self.show_problems = !(self.show_problems && self.show_logs);
                 self.show_logs = self.show_problems;
                 if self.show_problems {
+                    self.show_security = false;
                     self.show_compose_output = false;
+                }
+            }
+            Message::Tool(Tool::Security) => {
+                self.show_security = !(self.show_security && self.show_logs);
+                self.show_logs = self.show_security;
+                if self.show_security {
+                    self.show_problems = false;
+                    self.show_compose_output = false;
+                    if let Some(tabs) = &mut self.terminals {
+                        tabs.show_logs();
+                    }
                 }
             }
             Message::Tool(Tool::Logs) => {
                 let was_other = std::mem::take(&mut self.show_problems)
+                    || std::mem::take(&mut self.show_security)
                     || std::mem::take(&mut self.show_compose_output);
                 self.show_logs = was_other
                     || !self.show_logs
@@ -2951,6 +3156,7 @@ impl Shell {
                     .is_some_and(terminal::Tabs::showing_shell);
                 if self.show_logs
                     && !self.show_problems
+                    && !self.show_security
                     && !showing_shell
                     && self.show_compose_output
                     && self.compose_output.tab_open()
@@ -2959,6 +3165,7 @@ impl Shell {
                 } else if self.compose_output.has_run() {
                     self.compose_output.reopen_tab();
                     self.show_problems = false;
+                    self.show_security = false;
                     self.show_logs = true;
                     self.show_compose_output = true;
                     if let Some(tabs) = &mut self.terminals {
@@ -2972,6 +3179,7 @@ impl Shell {
             }
             Message::Tool(Tool::Terminal) => {
                 let was_other = std::mem::take(&mut self.show_problems)
+                    || std::mem::take(&mut self.show_security)
                     || std::mem::take(&mut self.show_compose_output);
                 if let Some(tabs) = &mut self.terminals {
                     self.show_logs = was_other || !self.show_logs || !tabs.showing_shell();
@@ -3222,7 +3430,7 @@ impl Shell {
                 .map(|_| tool(
                     Tool::Terminal,
                     "Terminal",
-                    self.show_logs && showing_shell && !self.show_problems
+                    self.show_logs && showing_shell && !self.show_problems && !self.show_security
                 )),
             self.compose_output.has_run().then(|| tool(
                 Tool::ComposeOutput,
@@ -3232,6 +3440,7 @@ impl Shell {
                     && self.compose_output.tab_open()
                     && !showing_shell
                     && !self.show_problems
+                    && !self.show_security
             )),
             tool(
                 Tool::Logs,
@@ -3239,7 +3448,13 @@ impl Shell {
                 self.show_logs
                     && !showing_shell
                     && !self.show_problems
+                    && !self.show_security
                     && !(self.show_compose_output && self.compose_output.tab_open())
+            ),
+            tool(
+                Tool::Security,
+                format!("Security ({mod_key}5)"),
+                self.show_logs && self.show_security
             ),
             tool(
                 Tool::Problems,
@@ -3423,6 +3638,52 @@ impl Shell {
                     .unwrap_or_default();
                 let show_diff =
                     (!drift_notices.is_empty()).then(|| Message::ShowDiff(self.selected.clone()));
+                let inspector_security = self
+                    .selected
+                    .as_ref()
+                    .and_then(|id| (id.kind == ResourceKind::Container).then_some(id))
+                    .map(|id| {
+                        if self.security.is_scanning_id(id) {
+                            inspector::SecurityState::Scanning
+                        } else if let Some(report) = self.security.report_for(id) {
+                            let on_apply = report
+                                .update
+                                .as_ref()
+                                .filter(|_| self.can_apply_security_update(report))
+                                .map(|u| {
+                                    Message::Security(security::Message::ApplyUpdate(
+                                        id.clone(),
+                                        u.suggested_tag.clone(),
+                                    ))
+                                });
+                            let on_copy_pull = report.update.as_ref().map(|u| {
+                                Message::Security(security::Message::CopyText(format!(
+                                    "docker pull {}",
+                                    u.suggested_ref
+                                )))
+                            });
+                            inspector::SecurityState::Scanned {
+                                report,
+                                on_view: Message::Tool(Tool::Security),
+                                on_rescan: Some(Message::Security(security::Message::ScanOne(
+                                    id.clone(),
+                                    true,
+                                ))),
+                                on_apply,
+                                on_copy_pull,
+                            }
+                        } else {
+                            let is_active = self
+                                .store
+                                .get(id)
+                                .is_some_and(|s| security::is_active_container(&s));
+                            inspector::SecurityState::NotScanned {
+                                on_scan: is_active.then(|| {
+                                    Message::Security(security::Message::ScanOne(id.clone(), false))
+                                }),
+                            }
+                        }
+                    });
                 upper.push(inspector::view(
                     &self.store,
                     &self.diagnostics,
@@ -3432,6 +3693,7 @@ impl Shell {
                     self.labels_expanded,
                     copied_label,
                     (&drift_notices, show_diff),
+                    inspector_security,
                     inspector::Links {
                         navigate: Message::Navigate,
                         show_fix: |service: &str| {
@@ -3717,9 +3979,14 @@ impl Shell {
     ) -> Element<'a, Message> {
         let count = problems::count(problem_rows);
         let compose_open = self.compose_output.tab_open();
-        let compose_active =
-            !self.show_problems && !showing_shell && self.show_compose_output && compose_open;
-        let logs_active = !self.show_problems && !showing_shell && !compose_active;
+        let security_active = self.show_security && !self.show_problems;
+        let compose_active = !self.show_problems
+            && !security_active
+            && !showing_shell
+            && self.show_compose_output
+            && compose_open;
+        let logs_active =
+            !self.show_problems && !security_active && !showing_shell && !compose_active;
         let problems_active = self.show_problems;
 
         let mut tabs = row![bottom_tab(
@@ -3772,7 +4039,7 @@ impl Shell {
 
         if let Some(terminals) = &self.terminals {
             for (id, name, active) in terminals.tab_entries() {
-                let is_active = !self.show_problems && active;
+                let is_active = !self.show_problems && !security_active && active;
                 let select_btn = button(
                     container(text(name).size(T.fonts.ui_size))
                         .padding([0., U * 2.5])
@@ -3803,6 +4070,12 @@ impl Shell {
         }
 
         tabs = tabs.push(bottom_tab(
+            self.security.tab_label(),
+            security_active,
+            Message::Tool(Tool::Security),
+        ));
+
+        tabs = tabs.push(bottom_tab(
             problems::label(count),
             problems_active,
             Message::Logs(logs::Message::Problems),
@@ -3822,6 +4095,11 @@ impl Shell {
             .width(Fill)
             .align_y(Center)
             .into()
+        } else if security_active {
+            let active_count = security::collect_active_targets(&self.store, &self.backend).len();
+            self.security
+                .toolbar_controls(active_count)
+                .map(Message::Security)
         } else if showing_shell
             && let Some((status, is_error)) = self
                 .terminals
@@ -3861,6 +4139,18 @@ impl Shell {
 
         let body: Element<'a, Message> = if problems_active {
             problems::body_view(problem_rows).map(Message::Problems)
+        } else if security_active {
+            let can_browse_tags =
+                self.editor.is_some() || self.remote.as_ref().is_some_and(remote::Preview::visible);
+            self.security
+                .body_view(
+                    &self.store,
+                    &self.backend,
+                    &|report| self.can_apply_security_update(report),
+                    &|id| self.container_service_and_project(id).is_some(),
+                    can_browse_tags,
+                )
+                .map(Message::Security)
         } else if showing_shell
             && let Some(term_body) = self
                 .terminals
@@ -3973,6 +4263,7 @@ enum Tool {
     Terminal,
     ComposeOutput,
     Logs,
+    Security,
     Problems,
 }
 
@@ -4129,6 +4420,15 @@ impl canvas::Program<Message> for ToolIcon {
                     b.circle(p(8., 8.), bounds.width * 6. / 16.);
                     line(b, 8., 4.5, 8., 9.);
                     line(b, 8., 11.5, 8., 12.);
+                }
+                Tool::Security => {
+                    b.move_to(p(8., 2.));
+                    b.line_to(p(13.5, 4.2));
+                    b.line_to(p(13.5, 8.2));
+                    b.quadratic_curve_to(p(13.5, 12.2), p(8., 14.5));
+                    b.quadratic_curve_to(p(2.5, 12.2), p(2.5, 8.2));
+                    b.line_to(p(2.5, 4.2));
+                    b.close();
                 }
                 Tool::Images => {
                     b.move_to(p(8., 1.));
@@ -5708,6 +6008,7 @@ mod files_tests {
             Some(profile),
             None,
             None,
+            None,
         );
         assert!(shell.is_read_only());
         assert!(shell.is_production());
@@ -5754,6 +6055,7 @@ mod files_tests {
                 fake: false,
             }),
             Some(dummy_provider),
+            None,
             None,
             None,
             None,
@@ -5917,6 +6219,7 @@ mod files_tests {
             Some(profile),
             None,
             Some(host.clone()),
+            None,
         );
         assert!(shell.remote.is_some());
         assert!(shell.editor.is_none());
@@ -5955,5 +6258,190 @@ mod files_tests {
         store.apply(BackendEvent::CommandDone(env.id, Ok(())));
         shell.refresh_pending_stack_op();
         assert!(!shell.stacks.as_ref().unwrap().is_modal_open());
+    }
+
+    #[test]
+    fn security_panel_scans_surfaces_problems_applies_compose_update_and_resets_on_switch() {
+        use dockyard_core::{Backend, FakeBackend};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FakeSecHost {
+            clears: Arc<AtomicUsize>,
+        }
+        impl security::SecurityHost for FakeSecHost {
+            fn status(&self) -> dockyard_core::ScannerStatus {
+                dockyard_core::ScannerStatus {
+                    available_clis: Vec::new(),
+                    builtin_osv: false,
+                    simulated: true,
+                }
+            }
+            fn scan_container(
+                &self,
+                target: security::ScanTarget,
+                _force: bool,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = dockyard_core::ContainerScanReport> + Send>,
+            > {
+                Box::pin(async move {
+                    dockyard_core::ContainerScanReport {
+                        container_id: target.container_id,
+                        container_name: target.container_name,
+                        service_name: target.service_name,
+                        project_name: target.project_name,
+                        image_ref: target.image_ref,
+                        image_digest: target.image_digest,
+                        scanned_at: jiff::Timestamp::UNIX_EPOCH,
+                        source: dockyard_core::ScanSource::Simulated,
+                        vulnerabilities: Vec::new(),
+                        update: None,
+                        note: None,
+                    }
+                })
+            }
+            fn clear_cache(&self) {
+                self.clears.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let fake = FakeBackend::mockup(Default::default()).remove(0);
+        let store = Store::new(Default::default());
+        let backend = fake.id();
+        store.apply(BackendEvent::Connection(backend.clone(), connected()));
+        for r in &fake.data().resources {
+            store.apply(BackendEvent::Upsert(r.clone()));
+        }
+        let clears = Arc::new(AtomicUsize::new(0));
+        let host = Arc::new(FakeSecHost {
+            clears: clears.clone(),
+        });
+        let (tx, _rx) = mpsc::channel(4);
+        let (mut shell, _) = Shell::boot_with_connections(
+            store.clone(),
+            backend.clone(),
+            Some(Workspace::Examples(
+                vec![Arc::new(dockyard_compose::DemoServices)],
+                None,
+            )),
+            Some(DockerActions {
+                commands: tx.clone(),
+                endpoint: "Fixture".into(),
+                fake: true,
+            }),
+            None,
+            None,
+            None,
+            None,
+            Some(host),
+        );
+        let _ = shell.update(Message::Refresh {
+            resources: true,
+            logs: false,
+            stats: false,
+        });
+
+        // Cmd/Ctrl+5 toggles Security mutually exclusively with Logs and Problems.
+        let _ = shell.update(Message::Key {
+            key: Key::Character("5".into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Digit5),
+            modifiers: Modifiers::COMMAND,
+            captured: false,
+        });
+        assert!(shell.show_logs && shell.show_security && !shell.show_problems);
+
+        // Delivering a scan report surfaces it in Diagnostics & Problems and enables Apply in Compose.
+        let postgres = store
+            .by_kind(&backend, ResourceKind::Container)
+            .into_iter()
+            .find(|id| store.get(id).is_some_and(|s| s.name.contains("postgres")))
+            .unwrap();
+        let report = dockyard_core::ContainerScanReport {
+            container_id: postgres.clone(),
+            container_name: "dev-stack-postgres-1".into(),
+            service_name: Some("postgres".into()),
+            project_name: Some("dev-stack".into()),
+            image_ref: "postgres:16-alpine".into(),
+            image_digest: None,
+            scanned_at: jiff::Timestamp::UNIX_EPOCH,
+            source: dockyard_core::ScanSource::Simulated,
+            vulnerabilities: vec![dockyard_core::Vulnerability {
+                id: "CVE-2025-1094".into(),
+                aliases: Vec::new(),
+                severity: dockyard_core::VulnSeverity::Critical,
+                cvss: Some(9.8),
+                package: "postgresql".into(),
+                installed_version: "16.4-r0".into(),
+                fixed_version: Some("16.8-r0".into()),
+                summary: "Critical flaw".into(),
+                url: None,
+            }],
+            update: Some(dockyard_core::ImageUpdateSuggestion {
+                current_ref: "postgres:16-alpine".into(),
+                current_tag: "16-alpine".into(),
+                suggested_tag: "16.8-alpine".into(),
+                suggested_ref: "postgres:16.8-alpine".into(),
+                major_tag: None,
+                reason: "fix".into(),
+            }),
+            note: None,
+        };
+        let _ = shell.update(Message::Security(security::Message::ReportReady(
+            0,
+            Box::new(report),
+        )));
+        assert!(shell.security.report_for(&postgres).is_some());
+        assert!(
+            shell
+                .problem_rows()
+                .iter()
+                .any(|r| r.label.starts_with("postgres · ") && r.short == "1 crit CVE")
+        );
+
+        // Applying the update edits the demo Compose YAML and supports undo.
+        let _ = shell.update(Message::Security(security::Message::ApplyUpdate(
+            postgres.clone(),
+            "16.8-alpine".into(),
+        )));
+        assert!(
+            shell
+                .editor
+                .as_ref()
+                .unwrap()
+                .active_text()
+                .contains("postgres:16.8-alpine")
+        );
+        let _ = shell.update(Message::Editor(editor::Message::Undo));
+        assert!(
+            shell
+                .editor
+                .as_ref()
+                .unwrap()
+                .active_text()
+                .contains("postgres:16-alpine")
+        );
+
+        // Switching backend clears security reports & cache and resets show_security.
+        let _ = shell.apply_switched_backend(connections::SwitchedBackend {
+            profile: ConnectionProfile {
+                id: "other".into(),
+                name: "Other".into(),
+                host: "unix:///var/run/docker.sock".into(),
+                source: dockyard_core::ConnectionSource::Saved,
+                production: false,
+                read_only: false,
+                stacks_root: None,
+            },
+            backend: BackendId("docker:other".into()),
+            docker: DockerActions {
+                commands: tx,
+                endpoint: "Other".into(),
+                fake: false,
+            },
+            compose_actions: None,
+            remote_compose: false,
+        });
+        assert!(!shell.show_security);
+        assert!(shell.security.report_for(&postgres).is_none());
+        assert_eq!(clears.load(Ordering::SeqCst), 1);
     }
 }

@@ -3,6 +3,7 @@ mod compose_files;
 mod compose_paths;
 mod compose_ssh;
 mod container_files;
+mod container_packages;
 mod endpoint;
 pub use endpoint::{test_connection, validate_host};
 mod exec;
@@ -13,6 +14,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 const MAX_CONCURRENT_READS: usize = 4;
 const MAX_CONCURRENT_FILE_READS: usize = 4;
+const MAX_CONCURRENT_PACKAGE_READS: usize = 4;
 const LIFECYCLE_LOOKBACK_SECS: i64 = 600;
 
 use async_trait::async_trait;
@@ -128,6 +130,8 @@ impl DockerBackend {
         let read_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_READS));
         let mut files = tokio::task::JoinSet::new();
         let file_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FILE_READS));
+        let mut packages = tokio::task::JoinSet::new();
+        let package_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PACKAGE_READS));
         let mut ops = tokio::task::JoinSet::new();
         let op_permits = Arc::new(tokio::sync::Semaphore::new(1));
         state.connected_at = Some(tokio::time::Instant::now());
@@ -180,6 +184,30 @@ impl DockerBackend {
                     let done = match result {
                         Ok(response) => {
                             sink.send(BackendEvent::ContainerFiles(id, response))
+                                .await
+                                .map_err(reason)?;
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    };
+                    sink.send(BackendEvent::CommandDone(id, done))
+                        .await
+                        .map_err(reason)?;
+                }
+                Some(response) = packages.join_next_with_id() => {
+                    let (task_id, result) = match response {
+                        Ok((task_id, result)) => (task_id, result),
+                        Err(err) => (
+                            err.id(),
+                            Err(BackendError::Failed("Container package worker stopped".into())),
+                        ),
+                    };
+                    let Some(id) = state.packages.remove(&task_id) else {
+                        continue;
+                    };
+                    let done = match result {
+                        Ok(inventory) => {
+                            sink.send(BackendEvent::ContainerPackages(id, inventory))
                                 .await
                                 .map_err(reason)?;
                             Ok(())
@@ -259,6 +287,21 @@ impl DockerBackend {
                                         request.execute(client).await
                                     });
                                     state.files.insert(handle.id(), envelope.id);
+                                    continue;
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }
+                        Command::InspectContainerPackages(container) => {
+                            match container_packages::Request::new(&container, &state.inventory) {
+                                Ok(request) => {
+                                    let permits = Arc::clone(&package_permits);
+                                    let client = docker.clone();
+                                    let handle = packages.spawn(async move {
+                                        let _permit = permits.acquire_owned().await.ok();
+                                        request.execute(client).await
+                                    });
+                                    state.packages.insert(handle.id(), envelope.id);
                                     continue;
                                 }
                                 Err(error) => Err(error),
@@ -527,6 +570,7 @@ impl Backend for DockerBackend {
                 .drain()
                 .map(|(tid, (id, _))| (tid, id))
                 .chain(state.files.drain())
+                .chain(state.packages.drain())
                 .chain(state.ops.drain())
             {
                 if sink
@@ -600,6 +644,7 @@ impl Backend for DockerBackend {
                     | Command::ReadCompose(_)
                     | Command::ListContainerDir(..)
                     | Command::ReadContainerFile(..)
+                    | Command::InspectContainerPackages(..)
                     | Command::Exec(_, _)
                     | Command::ExecInput(_, _)
                     | Command::ExecResize(_, _, _)
@@ -702,6 +747,7 @@ impl Drop for Worker {
 struct Session {
     reads: HashMap<tokio::task::Id, (dockyard_core::CommandId, ResourceId)>,
     files: HashMap<tokio::task::Id, dockyard_core::CommandId>,
+    packages: HashMap<tokio::task::Id, dockyard_core::CommandId>,
     ops: HashMap<tokio::task::Id, dockyard_core::CommandId>,
     compose_extra_paths: HashMap<ResourceId, Vec<String>>,
     connected_at: Option<tokio::time::Instant>,

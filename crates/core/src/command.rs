@@ -133,6 +133,7 @@ pub enum Command {
     UnfollowLogs(ResourceId),
     ListContainerDir(ResourceId, String),
     ReadContainerFile(ResourceId, String),
+    InspectContainerPackages(ResourceId),
     ReadCompose(ResourceId),
     WriteCompose(ComposeWrite),
     RemoteCompose(ResourceId, RemoteComposeAction),
@@ -168,6 +169,7 @@ impl Command {
             | Command::UnfollowLogs(id)
             | Command::ListContainerDir(id, _)
             | Command::ReadContainerFile(id, _)
+            | Command::InspectContainerPackages(id)
             | Command::Scale(id, _)
             | Command::RolloutRestart(id)
             | Command::RolloutUndo(id) => Some(id),
@@ -278,6 +280,7 @@ mod tests {
         for cmd in [
             Command::ListContainerDir(container.clone(), "/app".into()),
             Command::ReadContainerFile(container.clone(), "/app/README.md".into()),
+            Command::InspectContainerPackages(container.clone()),
         ] {
             assert_eq!(cmd.target(), Some(&container));
             let json = serde_json::to_string(&cmd).unwrap();

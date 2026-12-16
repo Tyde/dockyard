@@ -22,3 +22,4 @@ tokio.workspace = true
 dockyard-ui.workspace = true
 dockyard-docker.workspace = true
 dockyard-compose.workspace = true
+dockyard-security.workspace = true

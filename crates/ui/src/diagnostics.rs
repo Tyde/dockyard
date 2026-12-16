@@ -2,19 +2,38 @@
 
 use std::collections::{HashMap, HashSet};
 
-use dockyard_core::{BackendId, ResourceId, ResourceKind, ResourceSnapshot, Store};
+use dockyard_core::{
+    BackendId, ContainerScanReport, ResourceId, ResourceKind, ResourceSnapshot, Store,
+};
 use dockyard_diagnostics::{
-    Finding, RestartHistory, Severity, container_findings, stale_image_finding, worst,
+    Finding, FindingKind, RestartHistory, Severity, container_findings, stale_image_finding,
+    vulnerability_finding, worst,
 };
 
 #[derive(Default)]
 pub(crate) struct Diagnostics {
     history: RestartHistory,
     findings: HashMap<ResourceId, Vec<Finding>>,
+    security_findings: HashMap<ResourceId, Finding>,
     observed: HashSet<ResourceId>,
 }
 
 impl Diagnostics {
+    pub(crate) fn set_security_report(&mut self, report: &ContainerScanReport) {
+        match vulnerability_finding(report) {
+            Some(finding) => {
+                self.security_findings
+                    .insert(report.container_id.clone(), finding);
+            }
+            None => {
+                self.security_findings.remove(&report.container_id);
+            }
+        }
+    }
+
+    pub(crate) fn clear_security(&mut self) {
+        self.security_findings.clear();
+    }
     pub(crate) fn refresh(
         &mut self,
         store: &Store,
@@ -50,10 +69,14 @@ impl Diagnostics {
             if let Some(stale) = stale_image_finding(&snapshot, &images) {
                 found.push(stale);
             }
+            if let Some(vuln) = self.security_findings.get(id) {
+                found.push(vuln.clone());
+            }
             if !found.is_empty() {
                 next.insert(id.clone(), found);
             }
         }
+        self.security_findings.retain(|id, _| present.contains(id));
         for id in self.observed.difference(&present) {
             self.history.forget(id);
         }
@@ -99,7 +122,10 @@ impl Diagnostics {
             .findings
             .iter()
             .filter(|(id, found)| {
-                Some(*id) != except && found.iter().any(|f| f.severity >= Severity::Error)
+                Some(*id) != except
+                    && found.iter().any(|f| {
+                        f.kind != FindingKind::Vulnerabilities && f.severity >= Severity::Error
+                    })
             })
             .map(|(id, _)| id);
         self.worst_of(store, candidates)
@@ -251,5 +277,77 @@ mod tests {
                 && r.short == "stale image"
                 && r.severity == Severity::Warning
         }));
+    }
+
+    #[test]
+    fn vulnerability_findings_integrate_into_problems_without_hijacking_runtime_worst() {
+        use dockyard_core::{ContainerScanReport, ScanSource, VulnSeverity, Vulnerability};
+
+        let (store, backend) = fixture();
+        let mut diagnostics = Diagnostics::default();
+        let now: jiff::Timestamp = "2026-12-11T00:00:00Z".parse().unwrap();
+
+        let api = container(&store, &backend, "api-1");
+        let postgres = container(&store, &backend, "postgres-1");
+        let worker = container(&store, &backend, "worker-1");
+
+        let make_report = |id: ResourceId, sev: VulnSeverity| ContainerScanReport {
+            container_id: id,
+            container_name: "c".into(),
+            service_name: None,
+            project_name: None,
+            image_ref: "img:1".into(),
+            image_digest: None,
+            scanned_at: now,
+            source: ScanSource::Simulated,
+            vulnerabilities: vec![Vulnerability {
+                id: "CVE-2025-1".into(),
+                aliases: Vec::new(),
+                severity: sev,
+                cvss: None,
+                package: "openssl".into(),
+                installed_version: "1.0".into(),
+                fixed_version: Some("1.1".into()),
+                summary: "test".into(),
+                url: None,
+            }],
+            update: None,
+            note: None,
+        };
+
+        diagnostics.set_security_report(&make_report(api.clone(), VulnSeverity::Low));
+        diagnostics.set_security_report(&make_report(postgres.clone(), VulnSeverity::Critical));
+        diagnostics.set_security_report(&make_report(worker.clone(), VulnSeverity::Critical));
+        diagnostics.refresh(&store, &backend, now);
+
+        // Worker already has RestartLoop (Error); runtime finding stays worst() ahead of Vulnerabilities.
+        assert_eq!(
+            worst(diagnostics.for_resource(&worker)).unwrap().kind,
+            FindingKind::RestartLoop
+        );
+
+        // Low CVE is omitted from Problems; Critical CVE appears.
+        let rows = crate::problems::rows(&store, &backend, &diagnostics, None);
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r.label.starts_with("api · ") && r.short.contains("CVE"))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.label.starts_with("postgres · ") && r.short == "1 crit CVE")
+        );
+
+        // worst_elsewhere ignores Vulnerabilities (even Critical) on postgres when redis/worker are excluded.
+        let redis = container(&store, &backend, "redis-1");
+        assert!(diagnostics.worst_elsewhere(&store, Some(&redis)).unwrap().0 == worker);
+        diagnostics.clear_security();
+        diagnostics.refresh(&store, &backend, now);
+        assert!(
+            !diagnostics
+                .for_resource(&postgres)
+                .iter()
+                .any(|f| f.kind == FindingKind::Vulnerabilities)
+        );
     }
 }
