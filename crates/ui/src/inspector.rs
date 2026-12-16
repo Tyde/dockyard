@@ -1,8 +1,8 @@
 //! Resource-aware details for the selected item in the services tree.
 
 use crate::{
-    T, color, diagnostics::Diagnostics, font_code, font_ui_medium, font_ui_semibold,
-    ghost_button_style, h_divider, link_button_style, tooltip_box,
+    T, color, diagnostics::Diagnostics, font_code, font_code_medium, font_ui_medium,
+    font_ui_semibold, ghost_button_style, h_divider, link_button_style, tooltip_box,
 };
 use dockyard_core::{
     ContainerScanReport, Health,
@@ -10,6 +10,7 @@ use dockyard_core::{
     store::Store,
 };
 use dockyard_diagnostics::{Finding, FindingKind, Severity};
+use dockyard_editor::{ImageUpdateInfo, ImageUpdateStatus, VersionMatchKind};
 use iced::{
     Alignment, Element, Length, Point, Size,
     widget::{
@@ -46,6 +47,17 @@ pub(crate) enum SecurityState<'a, M> {
     },
 }
 
+pub(crate) enum LatestImageState<'a, M> {
+    Loading,
+    Ready {
+        info: &'a ImageUpdateInfo,
+        on_pin: Option<(String, M)>,
+        on_browse: Option<M>,
+        on_copy_pull: Option<M>,
+        on_refresh: M,
+    },
+}
+
 pub(crate) struct Links<N, F, D, C, M> {
     pub navigate: N,
     pub show_fix: F,
@@ -62,11 +74,12 @@ pub(crate) fn view<'a, M: Clone + 'a>(
     diagnostics: &Diagnostics,
     selected: Option<&ResourceId>,
     wide: bool,
-    fill_width: bool,
+    panel_width: Length,
     labels_expanded: bool,
     copied_label: Option<&str>,
     drift: (&[DriftNotice], Option<M>),
     security: Option<SecurityState<'a, M>>,
+    latest_image: Option<LatestImageState<'a, M>>,
     links: Links<
         impl Fn(ResourceId) -> M + 'a,
         impl Fn(&str) -> Option<M>,
@@ -76,14 +89,9 @@ pub(crate) fn view<'a, M: Clone + 'a>(
     >,
     actions: impl FnOnce(&dockyard_core::ResourceSnapshot) -> Option<Element<'a, M>>,
 ) -> Element<'a, M> {
-    let panel_width = if fill_width {
-        Length::Fill
-    } else {
-        Length::Fixed(312.0)
-    };
     let Some(snapshot) = selected.and_then(|id| store.get(id)) else {
         let header = panel_header("none", copied_label);
-        let empty_content: Element<'_, M> = if fill_width {
+        let empty_content: Element<'_, M> = if panel_width == Length::Fill {
             crate::logo::welcome_lockup("Select a resource to inspect")
         } else {
             column![
@@ -214,6 +222,9 @@ pub(crate) fn view<'a, M: Clone + 'a>(
         ResourceKind::Container => {
             body = body.push(separator());
             body = body.push(field_mono("Image", string(&detail, "image"), &links.copy));
+            if let Some(latest) = latest_image {
+                body = body.push(latest_image_card(latest));
+            }
             body = body.push(field_mono("Ports", ports(&detail), &links.copy));
             body = body.push(separator());
             body = body.push(section("RESOURCE USAGE"));
@@ -355,6 +366,9 @@ pub(crate) fn view<'a, M: Clone + 'a>(
             body = body.push(separator()).push(section("SERVICE"));
             body = body.push(field("Project", string(&detail, "project")));
             body = body.push(field_mono("Image", string(&detail, "image"), &links.copy));
+            if let Some(latest) = latest_image {
+                body = body.push(latest_image_card(latest));
+            }
             let children = store.children(&snapshot.id);
             body = body.push(field("Containers", children.len().to_string()));
             for id in children {
@@ -1111,6 +1125,236 @@ fn security_card<'a, M: Clone + 'a>(state: SecurityState<'a, M>) -> Element<'a, 
     }
 }
 
+fn latest_image_card<'a, M: Clone + 'a>(state: LatestImageState<'a, M>) -> Element<'a, M> {
+    match state {
+        LatestImageState::Loading => row![
+            text("LATEST TAG")
+                .size(T.fonts.log_size - 1.0)
+                .font(font_ui_semibold())
+                .color(color(T.text.muted)),
+            text("· Checking registry…")
+                .size(T.fonts.log_size)
+                .color(color(T.text.secondary)),
+        ]
+        .spacing(unit(1.0))
+        .align_y(Alignment::Center)
+        .into(),
+        LatestImageState::Ready {
+            info,
+            on_pin,
+            on_browse,
+            on_copy_pull,
+            on_refresh,
+        } => {
+            let is_warn = info.status == ImageUpdateStatus::UpdateAvailable;
+            let (bg, title_color, body_color, link_tint, border_color, border_w) = if is_warn {
+                (
+                    T.bg.warn,
+                    T.text.warn_card_title,
+                    T.text.warn_card_text,
+                    T.text.warn_card_title,
+                    T.bg.warn,
+                    0.0,
+                )
+            } else {
+                let title_tint = match info.status {
+                    ImageUpdateStatus::UpToDate => T.status.ok,
+                    ImageUpdateStatus::MutableTag => T.status.warn,
+                    ImageUpdateStatus::Unavailable => T.text.muted,
+                    _ => T.text.primary,
+                };
+                (
+                    T.bg.editor,
+                    title_tint,
+                    T.text.secondary,
+                    T.text.link_on_panel,
+                    T.border.divider,
+                    1.0,
+                )
+            };
+
+            let heading = match info.status {
+                ImageUpdateStatus::UpdateAvailable => "▲ Update available",
+                ImageUpdateStatus::UpToDate => "✓ Up to date on :latest",
+                ImageUpdateStatus::MutableTag => "Mutable :latest tag",
+                ImageUpdateStatus::Unavailable => "Registry check unavailable",
+                ImageUpdateStatus::Loading => "Checking registry…",
+            };
+
+            let mut lines = column![
+                text(heading)
+                    .size(T.fonts.log_size)
+                    .font(font_ui_semibold())
+                    .color(color(title_color)),
+            ]
+            .spacing(unit(1.0));
+
+            if let Some(closest) = &info.closest_version {
+                let (kind_label, kind_bg, kind_fg) = match closest.kind {
+                    VersionMatchKind::ExactDigest => ("Exact", T.bg.ok, T.status.ok),
+                    VersionMatchKind::ImageLabel => ("Label", T.bg.selection, T.text.primary),
+                    VersionMatchKind::BuildDate => ("~Date", T.bg.warn, T.text.warn_card_title),
+                };
+                lines = lines.push(
+                    row![
+                        text("Running:").size(11.0).color(color(T.text.muted)),
+                        container(text(kind_label).size(10.5).color(color(kind_fg)))
+                            .padding([unit(0.25), unit(1.0)])
+                            .style(move |_| container::Style {
+                                background: Some(color(kind_bg).into()),
+                                border: iced::border::rounded(unit(0.75)),
+                                ..Default::default()
+                            }),
+                        text(closest.tag.clone())
+                            .size(T.fonts.log_size)
+                            .font(font_code_medium())
+                            .color(color(T.text.primary)),
+                    ]
+                    .spacing(unit(1.0))
+                    .align_y(Alignment::Center),
+                );
+                let mut detail = closest.reason.clone();
+                let mut neighbors = Vec::new();
+                if let Some(prev) = &closest.previous {
+                    neighbors.push(format!("Prev: {prev}"));
+                }
+                if let Some(next) = &closest.next {
+                    neighbors.push(format!("Next: {next}"));
+                }
+                if !neighbors.is_empty() {
+                    detail.push_str(&format!(" ({})", neighbors.join(" / ")));
+                }
+                lines = lines.push(
+                    text(detail)
+                        .size(11.0)
+                        .color(color(body_color))
+                        .wrapping(text::Wrapping::WordOrGlyph)
+                        .width(Length::Fill),
+                );
+            }
+
+            if let Some(rt) = &info.remote_tag {
+                let age = rt
+                    .remote_updated
+                    .as_deref()
+                    .and_then(|ts| relative_age(ts, jiff::Timestamp::now()));
+                let remote_line = match rt.update_available {
+                    Some(true) => {
+                        let mut s = match &rt.remote_version {
+                            Some(rv) => format!("Remote :{} → {rv}", rt.tag),
+                            None => format!("Remote :{} has a newer digest", rt.tag),
+                        };
+                        if let Some(a) = &age {
+                            s.push_str(&format!(" · {a} ago"));
+                        }
+                        Some(s)
+                    }
+                    Some(false) => {
+                        let mut s = match &rt.remote_version {
+                            Some(rv) => format!("Matches remote :{} ({rv})", rt.tag),
+                            None => format!("Matches remote :{}", rt.tag),
+                        };
+                        if let Some(a) = &age {
+                            s.push_str(&format!(" · {a} ago"));
+                        }
+                        Some(s)
+                    }
+                    None => rt.remote_version.as_ref().map(|rv| {
+                        let mut s = format!("Remote :{} → {rv}", rt.tag);
+                        if let Some(a) = &age {
+                            s.push_str(&format!(" · {a} ago"));
+                        }
+                        s
+                    }),
+                };
+                if let Some(text_line) = remote_line {
+                    lines = lines.push(
+                        text(text_line)
+                            .size(11.0)
+                            .font(font_code())
+                            .color(color(body_color))
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                            .width(Length::Fill),
+                    );
+                }
+            } else if info.status == ImageUpdateStatus::Unavailable
+                && let Some(note) = &info.note
+            {
+                lines = lines.push(
+                    text(note.clone())
+                        .size(11.0)
+                        .color(color(T.text.muted))
+                        .wrapping(text::Wrapping::WordOrGlyph)
+                        .width(Length::Fill),
+                );
+            }
+
+            let mut action_row = row![].spacing(unit(1.5)).align_y(Alignment::Center);
+            if let Some((tag, msg)) = on_pin {
+                action_row = action_row.push(
+                    button(
+                        text(format!("Pin to {tag}"))
+                            .size(T.fonts.log_size)
+                            .color(color(link_tint)),
+                    )
+                    .padding([unit(0.5), unit(1.0)])
+                    .style(link_button_style(link_tint))
+                    .on_press(msg),
+                );
+            }
+            if let Some(msg) = on_browse {
+                action_row = action_row.push(
+                    button(
+                        text("Browse tags…")
+                            .size(T.fonts.log_size)
+                            .color(color(link_tint)),
+                    )
+                    .padding([unit(0.5), unit(1.0)])
+                    .style(link_button_style(link_tint))
+                    .on_press(msg),
+                );
+            }
+            if let Some(msg) = on_copy_pull {
+                action_row = action_row.push(
+                    button(
+                        text("Copy pull")
+                            .size(T.fonts.log_size)
+                            .color(color(link_tint)),
+                    )
+                    .padding([unit(0.5), unit(1.0)])
+                    .style(link_button_style(link_tint))
+                    .on_press(msg),
+                );
+            }
+            action_row = action_row.push(
+                button(
+                    text("Refresh")
+                        .size(T.fonts.log_size)
+                        .color(color(link_tint)),
+                )
+                .padding([unit(0.5), unit(1.0)])
+                .style(link_button_style(link_tint))
+                .on_press(on_refresh),
+            );
+            lines = lines.push(action_row);
+
+            container(lines)
+                .padding(unit(2.25))
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(color(bg).into()),
+                    border: iced::Border {
+                        color: color(border_color),
+                        width: border_w,
+                        radius: unit(1.5).into(),
+                    },
+                    ..Default::default()
+                })
+                .into()
+        }
+    }
+}
+
 fn unit(n: f32) -> f32 {
     T.sizes.unit * n
 }
@@ -1423,5 +1667,143 @@ mod tests {
         );
         assert_eq!(relative_age("2026-12-15T12:05:00Z", now), None);
         assert_eq!(relative_age("not-a-timestamp", now), None);
+    }
+
+    #[test]
+    fn inspector_renders_latest_image_card_in_loading_update_and_uptodate_states() {
+        use dockyard_core::{BackendId, ResourceSnapshot};
+        use dockyard_editor::{ClosestVersion, RemoteTagStatus};
+
+        let backend = BackendId("docker:local".into());
+        let store = Store::new(Default::default());
+        let cid = ResourceId::new(&backend, ResourceKind::Container, "c1");
+        store.apply(dockyard_core::BackendEvent::Upsert(ResourceSnapshot {
+            id: cid.clone(),
+            parent: None,
+            name: "web-1".into(),
+            health: Health::Running,
+            labels: Default::default(),
+            detail: serde_json::json!({
+                "image": "nginx:latest",
+                "image_digest": "sha256:abc",
+            }),
+        }));
+        let diag = Diagnostics::default();
+        let make_links = || Links {
+            navigate: |_: ResourceId| (),
+            show_fix: |_: &str| None,
+            show_definition: |_: &ResourceId| None,
+            copy: |_: String, _: String| (),
+            toggle_labels: (),
+        };
+
+        let _loading = view(
+            &store,
+            &diag,
+            Some(&cid),
+            false,
+            Length::Fixed(312.0),
+            false,
+            None,
+            (&[], None),
+            None,
+            Some(LatestImageState::Loading),
+            make_links(),
+            |_| None,
+        );
+
+        let update_info = ImageUpdateInfo {
+            status: ImageUpdateStatus::UpdateAvailable,
+            registry: "docker.io".into(),
+            repository: "nginx".into(),
+            current_tag: "latest".into(),
+            recommended: Some("1.27.4".into()),
+            newer_versions: vec!["1.27.4".into()],
+            all_tags: Vec::new(),
+            closest_version: Some(ClosestVersion {
+                tag: "1.26.3".into(),
+                kind: VersionMatchKind::BuildDate,
+                reason: "Built 3d before running image".into(),
+                previous: None,
+                next: Some("1.27.3".into()),
+                image_created: None,
+                revision: None,
+            }),
+            remote_tag: Some(RemoteTagStatus {
+                tag: "latest".into(),
+                remote_digest: Some("sha256:new".into()),
+                remote_updated: Some("2026-12-15T10:00:00Z".into()),
+                remote_version: Some("1.27.4".into()),
+                update_available: Some(true),
+            }),
+            note: None,
+        };
+        let _update = view(
+            &store,
+            &diag,
+            Some(&cid),
+            false,
+            Length::Fixed(312.0),
+            false,
+            None,
+            (&[], None),
+            None,
+            Some(LatestImageState::Ready {
+                info: &update_info,
+                on_pin: Some(("1.27.4".into(), ())),
+                on_browse: Some(()),
+                on_copy_pull: Some(()),
+                on_refresh: (),
+            }),
+            make_links(),
+            |_| None,
+        );
+
+        let ok_info = ImageUpdateInfo {
+            status: ImageUpdateStatus::UpToDate,
+            registry: "docker.io".into(),
+            repository: "nginx".into(),
+            current_tag: "latest".into(),
+            recommended: Some("1.27.4".into()),
+            newer_versions: Vec::new(),
+            all_tags: Vec::new(),
+            closest_version: Some(ClosestVersion {
+                tag: "1.27.4".into(),
+                kind: VersionMatchKind::ExactDigest,
+                reason: "Exact digest match for running container".into(),
+                previous: Some("1.27.3".into()),
+                next: None,
+                image_created: None,
+                revision: None,
+            }),
+            remote_tag: Some(RemoteTagStatus {
+                tag: "latest".into(),
+                remote_digest: Some("sha256:new".into()),
+                remote_updated: None,
+                remote_version: Some("1.27.4".into()),
+                update_available: Some(false),
+            }),
+            note: None,
+        };
+        let _uptodate = view(
+            &store,
+            &diag,
+            Some(&cid),
+            false,
+            Length::Fixed(312.0),
+            false,
+            None,
+            (&[], None),
+            None,
+            Some(LatestImageState::Ready {
+                info: &ok_info,
+                on_pin: None,
+                on_browse: None,
+                on_copy_pull: None,
+                on_refresh: (),
+            }),
+            make_links(),
+            |_| None,
+        );
     }
 }

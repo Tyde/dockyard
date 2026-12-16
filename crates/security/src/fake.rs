@@ -1,17 +1,23 @@
 //! Deterministic offline scanner used in `--fake` mode and UI tests.
 
+use std::sync::Arc;
+
 use dockyard_core::{ContainerScanReport, ScanSource, ScannerStatus, VulnSeverity, Vulnerability};
-use dockyard_editor::ImageLookupFn;
+use dockyard_editor::{ImageContextLookupFn, ImageLookupFn};
 
 use crate::{ScanInput, suggest::suggest_update};
 
 #[derive(Clone)]
 pub struct FakeScanner {
-    lookup: ImageLookupFn,
+    lookup: ImageContextLookupFn,
 }
 
 impl FakeScanner {
     pub fn new(lookup: ImageLookupFn) -> Self {
+        Self::new_with_context(Arc::new(move |image_ref, _local_ctx| lookup(image_ref)))
+    }
+
+    pub fn new_with_context(lookup: ImageContextLookupFn) -> Self {
         Self { lookup }
     }
 
@@ -25,7 +31,7 @@ impl FakeScanner {
 
     pub async fn scan(&self, input: ScanInput) -> ContainerScanReport {
         let vulnerabilities = simulated_vulns(&input.image_ref);
-        let update_info = (self.lookup)(input.image_ref.clone()).await;
+        let update_info = (self.lookup)(input.image_ref.clone(), input.local_context.clone()).await;
         let (update, suggest_note) =
             suggest_update(&input.image_ref, &update_info, &vulnerabilities);
         let note = suggest_note.or_else(|| {

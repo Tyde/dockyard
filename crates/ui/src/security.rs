@@ -421,6 +421,7 @@ impl Panel {
         bar.push(scan_btn).into()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn body_view<'a>(
         &'a self,
         store: &Store,
@@ -429,6 +430,7 @@ impl Panel {
         can_apply_compose: &impl Fn(&ContainerScanReport) -> bool,
         has_compose_service: &impl Fn(&ResourceId) -> bool,
         can_browse_tags: bool,
+        narrow: bool,
     ) -> Element<'a, Message> {
         let active_targets = collect_active_targets(store, backend);
         if self.reports.is_empty() && !self.is_scanning() {
@@ -548,26 +550,39 @@ impl Panel {
             can_browse_tags,
         );
 
-        container(
-            row![
-                container(left_list)
-                    .width(Length::FillPortion(42))
-                    .height(Fill),
-                container(Space::new())
-                    .width(1.0)
-                    .height(Fill)
-                    .style(|_| container::Style::default().background(color(T.border.divider))),
-                container(right_detail)
-                    .width(Length::FillPortion(58))
-                    .height(Fill),
-            ]
+        let pane: Element<'a, Message> =
+            if narrow {
+                column![
+                    container(left_list).height(Length::Fixed(110.)),
+                    container(Space::new()).height(1.0).width(Fill).style(|_| {
+                        container::Style::default().background(color(T.border.divider))
+                    }),
+                    container(right_detail).height(Fill),
+                ]
+                .width(Fill)
+                .height(Fill)
+                .into()
+            } else {
+                row![
+                    container(left_list)
+                        .width(Length::FillPortion(42))
+                        .height(Fill),
+                    container(Space::new()).width(1.0).height(Fill).style(|_| {
+                        container::Style::default().background(color(T.border.divider))
+                    }),
+                    container(right_detail)
+                        .width(Length::FillPortion(58))
+                        .height(Fill),
+                ]
+                .width(Fill)
+                .height(Fill)
+                .into()
+            };
+        container(pane)
             .width(Fill)
-            .height(Fill),
-        )
-        .width(Fill)
-        .height(Fill)
-        .style(|_| container::Style::default().background(color(T.bg.editor)))
-        .into()
+            .height(Fill)
+            .style(|_| container::Style::default().background(color(T.bg.editor)))
+            .into()
     }
 
     fn sorted_filtered_rows<'a>(&'a self, store: &Store) -> Vec<RowEntry<'a>> {

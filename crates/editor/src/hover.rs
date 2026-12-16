@@ -1,4 +1,6 @@
 //! Framework-neutral hover tooltip data model and async image version lookup contract.
+use dockyard_core::{ResourceKind, ResourceSnapshot, Store};
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::ops::Range;
 use std::pin::Pin;
@@ -89,6 +91,259 @@ pub struct ClosestVersion {
     pub revision: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalImageContext {
+    pub repo_digests: Vec<String>,
+    pub image_id: Option<String>,
+    pub local_tags: Vec<String>,
+    pub created: Option<String>,
+    pub version_label: Option<String>,
+    pub revision: Option<String>,
+}
+
+impl LocalImageContext {
+    pub fn is_empty(&self) -> bool {
+        self.repo_digests.is_empty()
+            && self.image_id.is_none()
+            && self.local_tags.is_empty()
+            && self.created.is_none()
+            && self.version_label.is_none()
+            && self.revision.is_none()
+    }
+
+    pub fn cache_fingerprint(&self) -> String {
+        let mut digests = self.repo_digests.clone();
+        digests.sort();
+        digests.dedup();
+        let mut tags = self.local_tags.clone();
+        tags.sort();
+        tags.dedup();
+        format!(
+            "id={};digests={};created={};ver={};tags={}",
+            self.image_id.as_deref().unwrap_or(""),
+            digests.join(","),
+            self.created.as_deref().unwrap_or(""),
+            self.version_label.as_deref().unwrap_or(""),
+            tags.join(","),
+        )
+    }
+}
+
+pub fn image_cache_key(image_ref: &str, local_context: Option<&LocalImageContext>) -> String {
+    match local_context {
+        Some(ctx) if !ctx.is_empty() => format!("{image_ref}|{}", ctx.cache_fingerprint()),
+        _ => image_ref.to_owned(),
+    }
+}
+
+pub fn local_image_context_for_container(
+    store: &Store,
+    container: &ResourceSnapshot,
+) -> LocalImageContext {
+    let image_id = container.detail["image_digest"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let local_img = image_id.as_deref().and_then(|cid| {
+        store
+            .by_kind(&container.id.backend, ResourceKind::Image)
+            .into_iter()
+            .filter_map(|id| store.get(&id))
+            .find(|img| digests_match(&img.id.key, cid))
+    });
+
+    let mut repo_digests_set = BTreeSet::new();
+    if let Some(img) = &local_img {
+        for raw in img.detail["repo_digests"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+        {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let digest = trimmed.split_once('@').map_or(trimmed, |(_, d)| d).trim();
+            if !digest.is_empty() {
+                repo_digests_set.insert(digest.to_ascii_lowercase());
+            }
+        }
+    }
+
+    let target_repo = container.detail["image"]
+        .as_str()
+        .and_then(normalize_repo_for_match);
+    let mut local_tags_set = BTreeSet::new();
+    if let (Some(img), Some(want_repo)) = (&local_img, &target_repo) {
+        let mut refs: Vec<&str> = img.detail["repo_tags"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .collect();
+        if refs.is_empty() {
+            if let Some(t) = img.detail["tag"].as_str() {
+                refs.push(t);
+            } else if !img.name.is_empty() {
+                refs.push(&img.name);
+            }
+        }
+        for r in refs {
+            let trimmed = r.trim();
+            if trimmed.is_empty() || trimmed == "<none>:<none>" || trimmed == "<none>" {
+                continue;
+            }
+            if let Some((repo, tag)) = split_repo_tag_for_match(trimmed)
+                && repo == *want_repo
+            {
+                let tag = tag.unwrap_or("latest");
+                if !tag.eq_ignore_ascii_case("latest") && tag != "<none>" {
+                    local_tags_set.insert(tag.to_owned());
+                }
+            }
+        }
+    }
+
+    let label_lookup = |keys: &[&str]| -> Option<String> {
+        for key in keys {
+            if let Some(v) = container
+                .labels
+                .get(*key)
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(v.to_owned());
+            }
+        }
+        if let Some(img) = &local_img {
+            for key in keys {
+                if let Some(v) = img
+                    .labels
+                    .get(*key)
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(v.to_owned());
+                }
+            }
+        }
+        None
+    };
+
+    let version_label = label_lookup(&[
+        "org.opencontainers.image.version",
+        "org.label-schema.version",
+    ]);
+    let revision = label_lookup(&[
+        "org.opencontainers.image.revision",
+        "org.label-schema.vcs-ref",
+    ]);
+    let created = label_lookup(&[
+        "org.opencontainers.image.created",
+        "org.label-schema.build-date",
+    ])
+    .or_else(|| {
+        local_img.as_ref().and_then(|img| {
+            let raw = &img.detail["created"];
+            if let Some(secs) = raw.as_i64().filter(|&s| s > 0) {
+                jiff::Timestamp::from_second(secs)
+                    .ok()
+                    .map(|ts| ts.to_string())
+            } else {
+                raw.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+                    .map(|ts| ts.to_string())
+            }
+        })
+    });
+
+    LocalImageContext {
+        repo_digests: repo_digests_set.into_iter().collect(),
+        image_id,
+        local_tags: local_tags_set.into_iter().collect(),
+        created,
+        version_label,
+        revision,
+    }
+}
+
+fn digests_match(a: &str, b: &str) -> bool {
+    let Some(a) = a
+        .trim()
+        .strip_prefix("sha256:")
+        .map(str::to_ascii_lowercase)
+    else {
+        return false;
+    };
+    let Some(b) = b
+        .trim()
+        .strip_prefix("sha256:")
+        .map(str::to_ascii_lowercase)
+    else {
+        return false;
+    };
+    if a == b {
+        return true;
+    }
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    short.len() >= 12 && long.starts_with(&short)
+}
+
+fn split_repo_tag_for_match(raw: &str) -> Option<(String, Option<&str>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("sha256:") {
+        return None;
+    }
+    let without_digest = trimmed.split_once('@').map_or(trimmed, |(a, _)| a);
+    let last_slash = without_digest.rfind('/');
+    let last_colon = without_digest.rfind(':');
+    let (repo_part, tag) = match (last_slash, last_colon) {
+        (Some(s), Some(c)) if c > s => (&without_digest[..c], Some(&without_digest[c + 1..])),
+        (None, Some(c)) => (&without_digest[..c], Some(&without_digest[c + 1..])),
+        _ => (without_digest, None),
+    };
+    let normalized = normalize_repo_for_match(repo_part)?;
+    Some((normalized, tag.filter(|t| !t.is_empty())))
+}
+
+fn normalize_repo_for_match(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains("${") {
+        return None;
+    }
+    let without_digest = trimmed.split_once('@').map_or(trimmed, |(a, _)| a);
+    let last_slash = without_digest.rfind('/');
+    let last_colon = without_digest.rfind(':');
+    let repo_part = match (last_slash, last_colon) {
+        (Some(s), Some(c)) if c > s => &without_digest[..c],
+        (None, Some(c)) => &without_digest[..c],
+        _ => without_digest,
+    };
+    let mut r = repo_part;
+    for prefix in [
+        "docker.io/library/",
+        "index.docker.io/library/",
+        "registry-1.docker.io/library/",
+        "docker.io/",
+        "index.docker.io/",
+        "registry-1.docker.io/",
+        "library/",
+    ] {
+        if let Some(rest) = r.strip_prefix(prefix) {
+            r = rest;
+            break;
+        }
+    }
+    (!r.is_empty()).then(|| r.to_owned())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnvVarTarget {
     pub var_name: String,
@@ -112,9 +367,14 @@ pub struct ImageQuery {
     pub editable: bool,
     /// Backing env-file variable when `image:` interpolates a single env var.
     pub env_target: Option<EnvVarTarget>,
+    /// Local image metadata for the deployed container (used for `:latest` checks).
+    pub local_context: Option<LocalImageContext>,
 }
 
 impl ImageQuery {
+    pub fn cache_key(&self) -> String {
+        image_cache_key(&self.image_ref, self.local_context.as_ref())
+    }
     /// Build an unquoted `repo:new_tag` reference preserving registry and port.
     pub fn unquoted_ref_for_tag(&self, new_tag: &str) -> String {
         let base = self
@@ -184,6 +444,15 @@ pub struct ImageTagEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteTagStatus {
+    pub tag: String,
+    pub remote_digest: Option<String>,
+    pub remote_updated: Option<String>,
+    pub remote_version: Option<String>,
+    pub update_available: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageUpdateInfo {
     pub status: ImageUpdateStatus,
     pub registry: String,
@@ -195,6 +464,7 @@ pub struct ImageUpdateInfo {
     pub newer_versions: Vec<String>,
     pub all_tags: Vec<ImageTagEntry>,
     pub closest_version: Option<ClosestVersion>,
+    pub remote_tag: Option<RemoteTagStatus>,
     pub note: Option<String>,
 }
 
@@ -209,6 +479,7 @@ impl ImageUpdateInfo {
             newer_versions: Vec::new(),
             all_tags: Vec::new(),
             closest_version: None,
+            remote_tag: None,
             note: Some("Checking registry for newer tags…".into()),
         }
     }
@@ -216,6 +487,8 @@ impl ImageUpdateInfo {
 
 pub type ImageLookupFuture = Pin<Box<dyn Future<Output = ImageUpdateInfo> + Send>>;
 pub type ImageLookupFn = Arc<dyn Fn(String) -> ImageLookupFuture + Send + Sync>;
+pub type ImageContextLookupFn =
+    Arc<dyn Fn(String, Option<LocalImageContext>) -> ImageLookupFuture + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HoverInfo {
@@ -245,6 +518,7 @@ mod tests {
             quote: None,
             editable: true,
             env_target: None,
+            local_context: None,
         };
         assert_eq!(plain.replacement_for_tag("7.4.3"), "redis:7.4.3");
 
@@ -254,6 +528,7 @@ mod tests {
             quote: None,
             editable: true,
             env_target: None,
+            local_context: None,
         };
         assert_eq!(untagged.replacement_for_tag("1.27.3"), "nginx:1.27.3");
 
@@ -263,6 +538,7 @@ mod tests {
             quote: Some('"'),
             editable: true,
             env_target: None,
+            local_context: None,
         };
         assert_eq!(
             custom_port_untagged.replacement_for_tag("1.15.0"),
@@ -275,6 +551,7 @@ mod tests {
             quote: Some('\''),
             editable: true,
             env_target: None,
+            local_context: None,
         };
         assert_eq!(
             custom_port_tagged.replacement_for_tag("v1.3.1"),
@@ -287,6 +564,7 @@ mod tests {
             quote: None,
             editable: true,
             env_target: None,
+            local_context: None,
         };
         assert_eq!(
             with_digest.replacement_for_tag("16.8-alpine"),
@@ -304,6 +582,7 @@ mod tests {
                 line: 2,
                 whole_image: true,
             }),
+            local_context: None,
         };
         assert!(env_whole.can_apply());
         assert_eq!(
@@ -322,7 +601,87 @@ mod tests {
                 line: 3,
                 whole_image: false,
             }),
+            local_context: None,
         };
         assert_eq!(env_tag_only.env_value_for_tag("v1.4.0"), "v1.4.0");
+    }
+
+    #[test]
+    fn builds_local_image_context_by_digest_and_computes_cache_key() {
+        use dockyard_core::{BackendEvent, BackendId, Health, ResourceId};
+        use std::collections::BTreeMap;
+
+        let backend = BackendId("docker:local".into());
+        let store = Store::new(Default::default());
+
+        // Newer pulled :latest image on disk (should NOT be matched for container running old image).
+        store.apply(BackendEvent::Upsert(ResourceSnapshot {
+            id: ResourceId::new(&backend, ResourceKind::Image, "sha256:newlatest00001"),
+            parent: None,
+            name: "nginx:latest".into(),
+            health: Health::Unknown,
+            labels: BTreeMap::from([("org.opencontainers.image.version".into(), "1.27.4".into())]),
+            detail: serde_json::json!({
+                "repo_tags": ["nginx:latest", "nginx:1.27.4"],
+                "repo_digests": ["nginx@sha256:newdigest"],
+                "created": 1765500000i64,
+            }),
+        }));
+
+        // Older image still running in container (matched by image_digest).
+        let mut old_labels = BTreeMap::new();
+        old_labels.insert("org.opencontainers.image.version".into(), "1.26.3".into());
+        store.apply(BackendEvent::Upsert(ResourceSnapshot {
+            id: ResourceId::new(&backend, ResourceKind::Image, "sha256:oldimage000011223344"),
+            parent: None,
+            name: "<none>:<none>".into(),
+            health: Health::Unknown,
+            labels: old_labels,
+            detail: serde_json::json!({
+                "repo_tags": ["docker.io/library/nginx:1.26.3", "nginx:latest", "<none>:<none>"],
+                "repo_digests": ["nginx@sha256:OldDigest1234", "nginx@sha256:olddigest1234"],
+                "created": 1764000000i64,
+            }),
+        }));
+
+        let container = ResourceSnapshot {
+            id: ResourceId::new(&backend, ResourceKind::Container, "c1"),
+            parent: None,
+            name: "web-1".into(),
+            health: Health::Running,
+            labels: BTreeMap::from([(
+                "org.opencontainers.image.revision".into(),
+                "deadbeef123".into(),
+            )]),
+            detail: serde_json::json!({
+                "image": "nginx:latest",
+                "image_digest": "sha256:oldimage00001",
+            }),
+        };
+
+        let ctx = local_image_context_for_container(&store, &container);
+        assert!(!ctx.is_empty());
+        assert_eq!(ctx.image_id.as_deref(), Some("sha256:oldimage00001"));
+        assert_eq!(ctx.repo_digests, vec!["sha256:olddigest1234"]);
+        assert_eq!(ctx.local_tags, vec!["1.26.3"]);
+        assert_eq!(ctx.version_label.as_deref(), Some("1.26.3"));
+        assert_eq!(ctx.revision.as_deref(), Some("deadbeef123"));
+        assert!(
+            ctx.created
+                .as_deref()
+                .is_some_and(|c| c.starts_with("2025-") || c.contains('T'))
+        );
+
+        assert_eq!(image_cache_key("nginx:latest", None), "nginx:latest");
+        assert_eq!(
+            image_cache_key("nginx:latest", Some(&LocalImageContext::default())),
+            "nginx:latest"
+        );
+        let k1 = image_cache_key("nginx:latest", Some(&ctx));
+        assert!(k1.starts_with("nginx:latest|id=sha256:oldimage00001;"));
+
+        let mut ctx2 = ctx.clone();
+        ctx2.repo_digests = vec!["sha256:different".into()];
+        assert_ne!(k1, image_cache_key("nginx:latest", Some(&ctx2)));
     }
 }

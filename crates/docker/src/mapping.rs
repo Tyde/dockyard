@@ -265,7 +265,7 @@ pub(crate) fn snapshots(
             tag.clone(),
             Health::Unknown,
             image.labels.into_iter().collect(),
-            json!({"tag":tag,"repo_tags":image.repo_tags,"size_bytes":image.size,"created":image.created}),
+            json!({"tag":tag,"repo_tags":image.repo_tags,"repo_digests":image.repo_digests,"size_bytes":image.size,"created":image.created}),
         ));
     }
     for volume in volumes {
@@ -408,7 +408,7 @@ mod tests {
         .unwrap();
         let image: ImageSummary = serde_json::from_value(json!({
             "Id": "sha256:image", "ParentId": "", "RepoTags": ["image:latest"],
-            "RepoDigests": [], "Created": 42, "Size": 1024, "SharedSize": 0,
+            "RepoDigests": ["image@sha256:abcdef"], "Created": 42, "Size": 1024, "SharedSize": 0,
             "Labels": {"owner": "test"}, "Containers": 0
         }))
         .unwrap();
@@ -444,6 +444,7 @@ mod tests {
             .unwrap();
         assert_eq!(image.detail["size_bytes"], 1024);
         assert_eq!(image.detail["repo_tags"], json!(["image:latest"]));
+        assert_eq!(image.detail["repo_digests"], json!(["image@sha256:abcdef"]));
         assert_eq!(image.labels["owner"], "test");
         let volume = rows
             .iter()

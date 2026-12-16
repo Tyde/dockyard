@@ -2,6 +2,15 @@
 
 ## Session handoff
 
+The left panel, Inspector and bottom panel have draggable dividers with session-local sizing.
+Individual tool tabs can float, dock at the sides or top, and split across the bottom.
+The shell uses Iced's multi-window daemon and keeps tool data in a single workspace.
+The macOS toolbar now includes the native window controls. The demo window was visually
+checked on macOS and the UI tests cover drag events and sizing limits.
+Local and SSH editor tabs support nested, resizable splits through the tab context menu
+and drag-and-drop. A headless Iced test exercises both gestures and an SSH fixture tests
+file selection and edit routing across stacks.
+
 Phase 1 is complete. Phase 2 continues with Docker and Compose, and Phase 3 cross-workstream
 features have started. Keep Kubernetes on hold.
 Phase 3.5 M1 (in-app connection manager, atomic `connections.json`, auto-discovery, live hot-swap,

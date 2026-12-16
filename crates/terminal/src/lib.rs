@@ -1,11 +1,14 @@
 //! Framework-neutral terminal emulation backed by Alacritty's terminal core.
 
+mod pty;
+pub use pty::{PtyConfig, PtyEvent, PtyTerminal};
+
 use alacritty_terminal::{
     event::VoidListener,
     grid::{Dimensions, Scroll as GridScroll},
     index::{Column, Line},
     term::{Config, Osc52, Term, TermMode, cell::Flags},
-    vte::ansi::{Color as AnsiColor, NamedColor},
+    vte::ansi::{ClearMode, Color as AnsiColor, Handler, NamedColor},
 };
 
 /// A color as displayed by the terminal.
@@ -33,9 +36,9 @@ pub struct Terminal {
     parser: alacritty_terminal::vte::ansi::Processor,
 }
 
-struct Size {
-    cols: usize,
-    rows: usize,
+pub(crate) struct Size {
+    pub(crate) cols: usize,
+    pub(crate) rows: usize,
 }
 impl Dimensions for Size {
     fn total_lines(&self) -> usize {
@@ -125,9 +128,19 @@ impl Terminal {
     pub fn app_cursor(&self) -> bool {
         self.term.mode().contains(TermMode::APP_CURSOR)
     }
+
+    pub fn bracketed_paste(&self) -> bool {
+        self.term.mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
+    pub fn clear(&mut self) {
+        Handler::clear_screen(&mut self.term, ClearMode::All);
+        Handler::clear_screen(&mut self.term, ClearMode::Saved);
+        self.term.grid_mut().scroll_display(GridScroll::Bottom);
+    }
 }
 
-fn normalize(color: alacritty_terminal::vte::ansi::Color) -> Color {
+pub(crate) fn normalize(color: alacritty_terminal::vte::ansi::Color) -> Color {
     match color {
         AnsiColor::Spec(rgb) => Color::Rgb(rgb.r, rgb.g, rgb.b),
         AnsiColor::Indexed(index) => Color::Indexed(index),

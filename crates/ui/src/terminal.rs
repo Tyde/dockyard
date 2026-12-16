@@ -1,5 +1,5 @@
 //! Each tab owns its emulator and stays bound to its original container.
-mod screen;
+pub(crate) mod screen;
 use crate::{
     T, color, lifecycle::can_exec, primary_button_style, secondary_button_style,
     shell::DockerActions,
@@ -231,11 +231,7 @@ impl Tabs {
                 }
             }
             Message::Input(id, _) | Message::Resize(id, ..) | Message::Scroll(id, _) => {
-                let Some(tab) = self
-                    .tabs
-                    .iter_mut()
-                    .find(|t| t.id == id && self.active == Some(id))
-                else {
+                let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
                     return;
                 };
                 if let Message::Scroll(_, lines) = msg {
@@ -283,8 +279,8 @@ impl Tabs {
             .collect()
     }
 
-    pub fn active_status(&self) -> Option<(String, bool)> {
-        let tab = self.tabs.iter().find(|t| self.active == Some(t.id))?;
+    pub fn status(&self, id: Id) -> Option<(String, bool)> {
+        let tab = self.tabs.iter().find(|t| t.id == id)?;
         let is_error = tab.ended.is_some() || tab.warning.is_some();
         let status =
             tab.ended
@@ -304,8 +300,8 @@ impl Tabs {
         ))
     }
 
-    pub fn active_body(&self) -> Option<Element<'_, Message>> {
-        let tab = self.tabs.iter().find(|t| self.active == Some(t.id))?;
+    pub fn body(&self, id: Id) -> Option<Element<'_, Message>> {
+        let tab = self.tabs.iter().find(|t| t.id == id)?;
         Some(
             container(canvas(screen::Screen(tab)).width(Fill).height(Fill))
                 .padding(U * 2.)
@@ -367,7 +363,10 @@ mod tests {
         assert_eq!(tabs.tabs[1].terminal.cells().next().unwrap().ch, 'b');
         let input = |id| Message::Input(id, b"x".to_vec());
         tabs.update(input(first), &store, None, true);
-        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            rx.try_recv().unwrap().cmd,
+            Command::ExecInput(first, vec![b'x'])
+        );
         tabs.update(input(second), &store, None, true);
         tabs.update(input(second), &store, None, true);
         assert_eq!(

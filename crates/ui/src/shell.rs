@@ -1,9 +1,11 @@
+mod dock;
 use crate::{
     T, color, compose, compose_output, connections, diagnostics, editor, files, font_ui_medium,
-    font_ui_semibold, ghost_button_style, h_divider, inspector, lifecycle, logs, menu,
-    primary_button_style, problems, remote, search, secondary_button_style, security, stacks,
+    font_ui_semibold, ghost_button_style, h_divider, host_terminal, inspector, lifecycle, logs,
+    menu, primary_button_style, problems, remote, search, secondary_button_style, security, stacks,
     terminal, tooltip_box, tree, v_divider,
 };
+use dock::{Place, Tab};
 use dockyard_core::{
     BackendId, Command, CommandEnvelope, CommandId, ConnState, ConnectionProfile, ExecSessionId,
     Health, OVERRIDE_COMPOSE_FILENAMES, RemoteStackFile, ResourceId, ResourceKind, Store,
@@ -22,6 +24,30 @@ use std::sync::Arc;
 type Providers = Vec<Arc<dyn Provider>>;
 
 const U: f32 = T.sizes.unit;
+
+#[derive(Clone, Copy, Debug)]
+enum Split {
+    Tree,
+    Inspector,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PanelSizes {
+    tree: f32,
+    inspector: f32,
+    bottom: f32,
+}
+
+impl Default for PanelSizes {
+    fn default() -> Self {
+        Self {
+            tree: T.sizes.tree_width,
+            inspector: 312.,
+            bottom: T.sizes.logs_height,
+        }
+    }
+}
 
 pub fn run(store: Store, backend: BackendId) -> iced::Result {
     open(store, backend, None, None)
@@ -130,6 +156,7 @@ pub struct AppWorkspace {
     pub connections: Arc<dyn connections::ConnectionHost>,
     pub stacks: Option<Arc<dyn stacks::StackHost>>,
     pub security: Option<Arc<dyn security::SecurityHost>>,
+    pub image_lookup: Option<dockyard_editor::ImageContextLookupFn>,
 }
 
 pub fn run_app(workspace: AppWorkspace) -> iced::Result {
@@ -169,6 +196,7 @@ pub fn run_app(workspace: AppWorkspace) -> iced::Result {
         Some(workspace.connections),
         workspace.stacks,
         workspace.security,
+        workspace.image_lookup,
     )
 }
 
@@ -224,7 +252,7 @@ fn open(
     docker: Option<DockerActions>,
 ) -> iced::Result {
     open_with_connections(
-        store, backend, workspace, docker, None, None, None, None, None,
+        store, backend, workspace, docker, None, None, None, None, None, None,
     )
 }
 
@@ -239,10 +267,11 @@ fn open_with_connections(
     connection_host: Option<Arc<dyn connections::ConnectionHost>>,
     stack_host: Option<Arc<dyn stacks::StackHost>>,
     security_host: Option<Arc<dyn security::SecurityHost>>,
+    image_lookup: Option<dockyard_editor::ImageContextLookupFn>,
 ) -> iced::Result {
-    iced::application(
+    iced::daemon(
         move || {
-            Shell::boot_with_connections(
+            let (mut shell, task) = Shell::boot_with_connections(
                 store.clone(),
                 backend.clone(),
                 workspace.clone(),
@@ -252,16 +281,34 @@ fn open_with_connections(
                 connection_host.clone(),
                 stack_host.clone(),
                 security_host.clone(),
-            )
+                image_lookup.clone(),
+            );
+            let (id, open) = iced::window::open(iced::window::Settings {
+                size: Size::new(T.sizes.window_width, T.sizes.window_height),
+                min_size: Some(Size::new(
+                    T.sizes.tree_width * 2.5,
+                    T.sizes.logs_height * 2.5,
+                )),
+                position: iced::window::Position::Centered,
+                icon: crate::logo::window_icon(),
+                #[cfg(target_os = "macos")]
+                platform_specific: iced::window::settings::PlatformSpecific {
+                    title_hidden: true,
+                    titlebar_transparent: true,
+                    fullsize_content_view: true,
+                },
+                ..Default::default()
+            });
+            shell.dock.main = id;
+            (shell, Task::batch([open.discard(), task]))
         },
-        Shell::update,
-        Shell::view,
+        Shell::update_windows,
+        Shell::window_view,
     )
     .subscription(|_| {
         Subscription::batch([
-            iced::window::open_events().map(|_| Message::WindowOpened),
-            iced::window::resize_events().map(|(_, size)| Message::Resize(size)),
-            iced::event::listen_with(|event, status, _| {
+            iced::window::events().map(|(id, event)| Message::Window(id, event)),
+            iced::event::listen_with(|event, status, id| {
                 if let iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     key,
                     physical_key,
@@ -281,23 +328,24 @@ fn open_with_connections(
                     ) || (modifiers.command()
                         && matches!(
                             key.to_latin(physical_key),
-                            Some('k' | 's' | 'o' | 'n' | '1' | '4' | '5' | '6' | '7')
+                            Some('k' | 's' | 'o' | 'n' | '1' | '4' | '5' | '6' | '7' | '8')
                         ));
                     if want {
-                        return Some(Message::Key {
+                        return Some(Message::WindowKey(
+                            id,
                             key,
                             physical_key,
                             modifiers,
-                            captured: status == iced::event::Status::Captured,
-                        });
+                            status == iced::event::Status::Captured,
+                        ));
                     }
                 }
                 None
             }),
         ])
     })
-    .title("Dockyard")
-    .theme(|_: &Shell| iced::Theme::Dark)
+    .title(|s: &Shell, id| s.dock.title(id))
+    .theme(|_: &Shell, _| iced::Theme::Dark)
     .style(|_, _| iced::theme::Style {
         background_color: color(T.bg.editor),
         text_color: color(T.text.primary),
@@ -308,16 +356,6 @@ fn open_with_connections(
     .font(include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf").as_slice())
     .font(include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf").as_slice())
     .font(include_bytes!("../../../assets/fonts/JetBrainsMono-Medium.ttf").as_slice())
-    .window(iced::window::Settings {
-        size: Size::new(T.sizes.window_width, T.sizes.window_height),
-        min_size: Some(Size::new(
-            T.sizes.tree_width * 2.5,
-            T.sizes.logs_height * 2.5,
-        )),
-        position: iced::window::Position::Centered,
-        icon: crate::logo::window_icon(),
-        ..Default::default()
-    })
     .run()
 }
 
@@ -360,6 +398,7 @@ struct Shell {
     controls: Option<compose::Controls>,
     compose_output: compose_output::Console,
     terminals: Option<terminal::Tabs>,
+    host_terminal: host_terminal::Panel,
     lifecycle: Option<lifecycle::Controls>,
     docker: Option<DockerActions>,
     files: Option<files::Browser>,
@@ -375,6 +414,11 @@ struct Shell {
     tree: tree::Tree,
     diagnostics: diagnostics::Diagnostics,
     security: security::Panel,
+    image_lookup: Option<dockyard_editor::ImageContextLookupFn>,
+    latest_cache:
+        std::collections::HashMap<String, (std::time::Instant, dockyard_editor::ImageUpdateInfo)>,
+    latest_in_flight: std::collections::HashSet<String>,
+    latest_failed: std::collections::HashSet<String>,
     logs: logs::Logs,
     search: search::Palette,
     menu: menu::Menu,
@@ -383,6 +427,8 @@ struct Shell {
     copied: Option<(String, std::time::Instant)>,
     counts: [Vec<ResourceId>; 5],
     window: Size,
+    dock: dock::Dock,
+    panels: PanelSizes,
     prefer_inspector: bool,
     show_tree: bool,
     show_inspector: bool,
@@ -390,6 +436,7 @@ struct Shell {
     show_problems: bool,
     show_security: bool,
     show_compose_output: bool,
+    show_host_terminal: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -418,6 +465,7 @@ enum Message {
     PickedWizardFolder(Option<PathBuf>),
     PickedWizardImportYaml(Option<String>),
     Terminal(terminal::Message),
+    HostTerminal(host_terminal::Message),
     Tree(tree::Message),
     Menu(menu::Message),
     Logs(logs::Message),
@@ -426,10 +474,16 @@ enum Message {
     Security(security::Message),
     ScanSecurityTarget(ResourceId, bool),
     ViewSecurityTarget(Option<ResourceId>),
+    LatestImageStatus(String, Box<dockyard_editor::ImageUpdateInfo>),
+    RefreshLatestImage(ResourceId),
+    PinLatestImage(ResourceId, String),
+    BrowseLatestTags(String, Option<Box<dockyard_editor::LocalImageContext>>),
     ShowLogsTab,
+    SelectSecurity,
     ShowComposeOutputTab,
     CloseComposeOutputTab,
     ShowTerminalTab(ExecSessionId),
+    ShowHostTerminalTab,
     Search(search::Message),
     OpenSearch,
     Key {
@@ -441,8 +495,27 @@ enum Message {
     CopyField(String, String),
     ToggleLabels,
     All,
-    WindowOpened,
+    Window(iced::window::Id, iced::window::Event),
+    WindowKey(
+        iced::window::Id,
+        Key,
+        keyboard::key::Physical,
+        Modifiers,
+        bool,
+    ),
+    Place(Tab, Place),
+    PressTab(Tab),
+    TabMenu(Tab),
+    CancelTab,
+    DragTab(Tab, dock::Gesture),
+    ResizeDock(usize, f32),
+    ResizeTools(iced::widget::pane_grid::ResizeEvent),
     Resize(Size),
+    DragSplit(Split, f32),
+    #[cfg(target_os = "macos")]
+    DragWindow,
+    #[cfg(target_os = "macos")]
+    ZoomWindow,
     SwitchPane,
     Reload,
     Navigate(ResourceId),
@@ -458,7 +531,7 @@ impl Shell {
         docker: Option<DockerActions>,
     ) -> (Self, Task<Message>) {
         Self::boot_with_connections(
-            store, backend, workspace, docker, None, None, None, None, None,
+            store, backend, workspace, docker, None, None, None, None, None, None,
         )
     }
 
@@ -473,6 +546,7 @@ impl Shell {
         connection_host: Option<Arc<dyn connections::ConnectionHost>>,
         stack_host: Option<Arc<dyn stacks::StackHost>>,
         security_host: Option<Arc<dyn security::SecurityHost>>,
+        image_lookup: Option<dockyard_editor::ImageContextLookupFn>,
     ) -> (Self, Task<Message>) {
         let rx = store.subscribe();
         let prod = active_profile.as_ref().is_some_and(|p| p.production);
@@ -592,6 +666,22 @@ impl Shell {
         });
         let connections = connection_host.map(connections::Manager::new);
         let stacks = stack_host.map(stacks::Manager::new);
+        let endpoint = docker
+            .as_ref()
+            .map(|a| a.endpoint.clone())
+            .or_else(|| actions.as_ref().map(|a| a.endpoint.clone()));
+        let host_terminal = host_terminal::Panel::new(host_terminal::HostContext {
+            fake,
+            endpoint_label: endpoint
+                .clone()
+                .or_else(|| active_profile.as_ref().map(|p| p.name.clone()))
+                .unwrap_or_else(|| "local".into()),
+            host_uri: active_profile
+                .as_ref()
+                .map(|p| p.host.clone())
+                .or_else(|| endpoint.clone().filter(|e| e.starts_with("ssh://"))),
+            workdir: local_stack.as_ref().map(|s| s.workdir.clone()),
+        });
         (
             Self {
                 store,
@@ -601,11 +691,9 @@ impl Shell {
                 fake,
                 saves,
                 save_error: None,
-                endpoint: docker
-                    .as_ref()
-                    .map(|a| a.endpoint.clone())
-                    .or_else(|| actions.as_ref().map(|a| a.endpoint.clone())),
+                endpoint,
                 terminals: docker.clone().map(terminal::Tabs::new),
+                host_terminal,
                 lifecycle,
                 docker,
                 files: None,
@@ -622,6 +710,10 @@ impl Shell {
                 tree: Default::default(),
                 diagnostics: Default::default(),
                 security: security::Panel::new(security_host),
+                image_lookup,
+                latest_cache: Default::default(),
+                latest_in_flight: Default::default(),
+                latest_failed: Default::default(),
                 logs: Default::default(),
                 search: Default::default(),
                 menu: Default::default(),
@@ -629,7 +721,9 @@ impl Shell {
                 labels_expanded: false,
                 copied: None,
                 counts: Default::default(),
+                dock: Default::default(),
                 window: Size::new(T.sizes.window_width, T.sizes.window_height),
+                panels: PanelSizes::default(),
                 prefer_inspector: false,
                 show_tree: true,
                 show_inspector: true,
@@ -637,6 +731,7 @@ impl Shell {
                 show_problems: false,
                 show_security: false,
                 show_compose_output: false,
+                show_host_terminal: false,
             },
             Task::batch([
                 Task::done(Message::Refresh {
@@ -651,6 +746,39 @@ impl Shell {
     }
     fn is_read_only(&self) -> bool {
         self.active_profile.as_ref().is_some_and(|p| p.read_only)
+    }
+
+    fn host_terminal_context(&self) -> host_terminal::HostContext {
+        host_terminal::HostContext {
+            fake: self.fake,
+            endpoint_label: self
+                .endpoint
+                .clone()
+                .or_else(|| self.active_profile.as_ref().map(|p| p.name.clone()))
+                .unwrap_or_else(|| "local".into()),
+            host_uri: self
+                .active_profile
+                .as_ref()
+                .map(|p| p.host.clone())
+                .or_else(|| self.endpoint.clone().filter(|e| e.starts_with("ssh://"))),
+            workdir: self.local_stack.as_ref().map(|s| s.workdir.clone()),
+        }
+    }
+
+    fn overlay_open(&self) -> bool {
+        self.search.open
+            || self.menu.is_open()
+            || self.logs.is_picker_open()
+            || self.editor_tags_open()
+            || self.files.is_some()
+            || self
+                .connections
+                .as_ref()
+                .is_some_and(connections::Manager::is_overlay_open)
+            || self
+                .stacks
+                .as_ref()
+                .is_some_and(stacks::Manager::is_overlay_open)
     }
 
     fn is_production(&self) -> bool {
@@ -708,6 +836,66 @@ impl Shell {
                     .is_some_and(|r| r.active_controls().is_some()))
     }
 
+    // Keep the compact breakpoint independent of dragging so the active divider
+    // cannot disappear mid-gesture. Clamp preferences only for the current layout.
+    fn panel_sizes(&self) -> PanelSizes {
+        const MIN_TREE: f32 = 220.;
+        const MIN_INSPECTOR: f32 = 280.;
+        let split_inspector = self.show_inspector
+            && !self.compact()
+            && !matches!(
+                self.store.connection(&self.backend),
+                Some(ConnState::Disconnected { .. })
+            );
+        let workspace = self.window.width - self.side_space() - U * (12. + 10.) - 2. * (U / 4.);
+        let available = workspace
+            - crate::divider::HIT * (u8::from(self.show_tree) + u8::from(split_inspector)) as f32;
+        let min_tree = if self.show_tree { MIN_TREE } else { 0. };
+        let min_inspector = if split_inspector { MIN_INSPECTOR } else { 0. };
+        let side_budget = (available - 360.).max(min_tree + min_inspector);
+        let tree = if self.show_tree {
+            self.panels
+                .tree
+                .clamp(MIN_TREE, side_budget - min_inspector)
+        } else {
+            0.
+        };
+        let inspector = if split_inspector {
+            self.panels
+                .inspector
+                .clamp(MIN_INSPECTOR, (side_budget - tree).max(MIN_INSPECTOR))
+        } else {
+            0.
+        };
+        let max_bottom =
+            self.window.height - self.top_height() - T.sizes.toolbar - T.sizes.status_bar - 240.;
+        PanelSizes {
+            tree,
+            inspector,
+            bottom: self.panels.bottom.clamp(112., max_bottom.max(112.)),
+        }
+    }
+
+    fn drag_split(&mut self, split: Split, delta: f32) {
+        let visible = self.panel_sizes();
+        match split {
+            Split::Tree => {
+                self.panels.tree = visible.tree + delta;
+                let next = self.panel_sizes();
+                // Stop at the editor minimum instead of pushing the opposite divider.
+                self.panels.tree = next.tree - (visible.inspector - next.inspector).max(0.);
+            }
+            Split::Inspector => {
+                self.panels.inspector = visible.inspector - delta;
+                self.panels.inspector = self.panel_sizes().inspector;
+            }
+            Split::Bottom => {
+                self.panels.bottom = visible.bottom - delta;
+                self.panels.bottom = self.panel_sizes().bottom;
+            }
+        }
+    }
+
     fn compact(&self) -> bool {
         let sidebar = if self.show_tree {
             T.sizes.tree_width
@@ -715,7 +903,12 @@ impl Shell {
             0.
         };
         let right_stripe = U * 10.;
-        self.window.width - sidebar - T.sizes.strip_icon_width - right_stripe - U * 2.
+        self.window.width
+            - self.side_space()
+            - sidebar
+            - T.sizes.strip_icon_width
+            - right_stripe
+            - U * 2.
             < T.sizes.tree_width * 2.6
             && (self.editor.is_some() || self.remote.as_ref().is_some_and(remote::Preview::visible))
     }
@@ -756,7 +949,8 @@ impl Shell {
         self.labels_expanded = false;
         self.copied = None;
         self.focus_target = None;
-        task
+        let latest_task = self.maybe_check_selected_latest(false);
+        Task::batch([task, latest_task])
     }
 
     fn search_context(&self) -> search::Context {
@@ -882,6 +1076,142 @@ impl Shell {
                 (proj.id.kind == ResourceKind::ComposeProject).then_some(proj.name)
             });
         Some((service, project))
+    }
+
+    fn latest_service_and_project(&self, id: &ResourceId) -> Option<(String, Option<String>)> {
+        let snap = self.store.get(id)?;
+        if snap.id.kind == ResourceKind::ComposeService {
+            let service = snap.name.clone();
+            let project = snap.detail["project"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    snap.labels
+                        .get("com.docker.compose.project")
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                })
+                .or_else(|| {
+                    snap.parent
+                        .as_ref()
+                        .and_then(|pid| self.store.get(pid))
+                        .filter(|p| p.id.kind == ResourceKind::ComposeProject)
+                        .map(|p| p.name)
+                });
+            return Some((service, project));
+        }
+        self.container_service_and_project(id)
+    }
+
+    fn active_image_lookup(&self) -> Option<dockyard_editor::ImageContextLookupFn> {
+        self.image_lookup
+            .clone()
+            .or_else(|| {
+                self.editor
+                    .as_ref()
+                    .and_then(editor::Editor::image_lookup_with_context)
+            })
+            .or_else(|| {
+                self.remote
+                    .as_ref()
+                    .and_then(remote::Preview::image_lookup_with_context)
+            })
+    }
+
+    fn selected_latest_target(
+        &self,
+    ) -> Option<(
+        ResourceId,
+        String,
+        Option<dockyard_editor::LocalImageContext>,
+    )> {
+        let id = self.selected.as_ref()?;
+        let snap = self.store.get(id)?;
+        match snap.id.kind {
+            ResourceKind::Container => {
+                let image_ref = snap.detail["image"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                dockyard_diagnostics::compose::unpinned_image_tag(image_ref)?;
+                let ctx = dockyard_editor::local_image_context_for_container(&self.store, &snap);
+                Some((
+                    id.clone(),
+                    image_ref.to_owned(),
+                    (!ctx.is_empty()).then_some(ctx),
+                ))
+            }
+            ResourceKind::ComposeService => {
+                let first_container = self
+                    .store
+                    .children(id)
+                    .into_iter()
+                    .filter(|cid| cid.kind == ResourceKind::Container)
+                    .filter_map(|cid| self.store.get(&cid))
+                    .next();
+                let image_ref = snap.detail["image"]
+                    .as_str()
+                    .or_else(|| {
+                        first_container
+                            .as_ref()
+                            .and_then(|c| c.detail["image"].as_str())
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?
+                    .to_owned();
+                dockyard_diagnostics::compose::unpinned_image_tag(&image_ref)?;
+                let ctx = first_container
+                    .map(|c| dockyard_editor::local_image_context_for_container(&self.store, &c))
+                    .filter(|c| !c.is_empty());
+                Some((id.clone(), image_ref, ctx))
+            }
+            _ => None,
+        }
+    }
+
+    fn maybe_check_selected_latest(&mut self, force: bool) -> Task<Message> {
+        if matches!(
+            self.store.connection(&self.backend),
+            Some(ConnState::Disconnected { .. })
+        ) {
+            return Task::none();
+        }
+        let Some((_, image_ref, local_ctx)) = self.selected_latest_target() else {
+            return Task::none();
+        };
+        let cache_key = dockyard_editor::image_cache_key(&image_ref, local_ctx.as_ref());
+        if force {
+            self.latest_cache.remove(&cache_key);
+            self.latest_failed.remove(&cache_key);
+        } else if self
+            .latest_cache
+            .get(&cache_key)
+            .is_some_and(|(at, _)| at.elapsed() < std::time::Duration::from_secs(600))
+            || self.latest_failed.contains(&cache_key)
+        {
+            return Task::none();
+        }
+        if !self.latest_in_flight.insert(cache_key.clone()) {
+            return Task::none();
+        }
+        let Some(lookup) = self.active_image_lookup() else {
+            self.latest_in_flight.remove(&cache_key);
+            return Task::none();
+        };
+        Task::perform(lookup(image_ref, local_ctx), move |info| {
+            Message::LatestImageStatus(cache_key, Box::new(info))
+        })
+    }
+
+    fn check_editor_latest(&mut self) -> Task<Message> {
+        if let Some(editor) = &mut self.editor {
+            return editor.check_latest_images().map(Message::Editor);
+        }
+        if let Some(remote) = &mut self.remote {
+            return remote.check_latest_images().map(Message::Remote);
+        }
+        Task::none()
     }
 
     fn can_apply_security_update(&self, report: &dockyard_core::ContainerScanReport) -> bool {
@@ -1102,6 +1432,9 @@ impl Shell {
                 search::QuickAction::ToggleLogs => self.update(Message::Tool(Tool::Logs)),
                 search::QuickAction::ToggleSecurity => self.update(Message::Tool(Tool::Security)),
                 search::QuickAction::ToggleProblems => self.update(Message::Tool(Tool::Problems)),
+                search::QuickAction::ToggleHostTerminal => {
+                    self.update(Message::Tool(Tool::HostTerminal))
+                }
                 search::QuickAction::ScanVulnerabilities => {
                     self.open_security_panel();
                     self.update(Message::Security(security::Message::ScanAllActive))
@@ -1639,6 +1972,7 @@ impl Shell {
                 self.show_logs = true;
                 self.show_problems = false;
                 self.show_compose_output = false;
+                self.show_host_terminal = false;
                 Task::none()
             }
             menu::ContextAction::ScanSecurity(id) => self.open_and_scan_resource(id, true),
@@ -1687,6 +2021,7 @@ impl Shell {
         self.show_security = true;
         self.show_problems = false;
         self.show_compose_output = false;
+        self.show_host_terminal = false;
         if let Some(tabs) = &mut self.terminals {
             tabs.show_logs();
         }
@@ -1774,7 +2109,11 @@ impl Shell {
         self.compose_output = Default::default();
         self.show_compose_output = false;
         self.show_security = false;
+        self.show_host_terminal = false;
         self.security.reset();
+        self.latest_cache.clear();
+        self.latest_in_flight.clear();
+        self.latest_failed.clear();
         self.selected = None;
         self.labels_expanded = false;
         self.focus_target = None;
@@ -1806,11 +2145,22 @@ impl Shell {
             self.controls = None;
         }
 
-        Task::done(Message::Refresh {
-            resources: true,
-            logs: true,
-            stats: false,
-        })
+        let host_task = self
+            .host_terminal
+            .set_context(
+                self.host_terminal_context(),
+                self.tool_visible(Tab::HostTerminal),
+            )
+            .map(Message::HostTerminal);
+
+        Task::batch([
+            Task::done(Message::Refresh {
+                resources: true,
+                logs: true,
+                stats: false,
+            }),
+            host_task,
+        ])
     }
 
     fn apply_opened_local_stack(
@@ -1843,7 +2193,18 @@ impl Shell {
             c
         });
         self.prefer_inspector = false;
-        let mut task = self.focus_editor_task();
+        let host_task = self
+            .host_terminal
+            .set_context(
+                self.host_terminal_context(),
+                self.tool_visible(Tab::HostTerminal),
+            )
+            .map(Message::HostTerminal);
+        let mut task = Task::batch([
+            self.focus_editor_task(),
+            self.check_editor_latest(),
+            host_task,
+        ]);
         if start_after_create
             && self.actions_enabled()
             && let Some(controls) = &mut self.controls
@@ -1861,6 +2222,10 @@ impl Shell {
         self.save_error = None;
         self.controls = None;
         self.local_stack = None;
+        let _ = self.host_terminal.set_context(
+            self.host_terminal_context(),
+            self.tool_visible(Tab::HostTerminal),
+        );
         if self.remote_compose_enabled
             && let Some(docker) = &self.docker
             && let Some(provider) = self.remote_provider
@@ -1877,6 +2242,7 @@ impl Shell {
         self.show_problems = false;
         self.show_security = false;
         self.show_compose_output = true;
+        self.show_host_terminal = false;
         if let Some(tabs) = &mut self.terminals {
             tabs.show_logs();
         }
@@ -2067,11 +2433,45 @@ impl Shell {
 
     fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
-            Message::WindowOpened => crate::logo::apply_macos_app_icon(),
+            Message::WindowKey(id, key, physical_key, modifiers, captured) => {
+                if id == self.dock.main
+                    || (self.dock.is_logs_window(id) && self.logs.is_picker_open())
+                {
+                    return self.update(Message::Key {
+                        key,
+                        physical_key,
+                        modifiers,
+                        captured,
+                    });
+                }
+            }
+            Message::Window(id, event) => return self.window_event(id, event),
+            Message::Place(t, p) => return self.place_tool(t, p),
+            Message::PressTab(t) => {
+                return self.drag_tab(t, dock::Gesture::Start(self.dock.press.get()));
+            }
+            Message::TabMenu(t) => self.dock.menu = Some((t, self.dock.press.get())),
+            Message::CancelTab => {
+                self.dock.menu = None;
+                self.dock.drag = None;
+            }
+            Message::DragTab(t, e) => return self.drag_tab(t, e),
+            Message::ResizeDock(i, d) => self.resize_dock(i, d),
+            Message::ResizeTools(e) => self.dock.grid.resize(e.split, e.ratio),
             Message::Resize(size) => {
                 self.window = size;
                 self.menu.close();
                 self.dismiss_editor_hover();
+            }
+            #[cfg(target_os = "macos")]
+            Message::DragWindow => return iced::window::drag(self.dock.main),
+            #[cfg(target_os = "macos")]
+            Message::ZoomWindow => {
+                return iced::window::toggle_maximize(self.dock.main);
+            }
+            Message::DragSplit(split, delta) => {
+                self.dismiss_editor_hover();
+                self.drag_split(split, delta);
             }
             Message::SwitchPane => self.prefer_inspector = !self.prefer_inspector,
             Message::Reload => {
@@ -2096,6 +2496,7 @@ impl Shell {
                     self.show_problems = false;
                     self.show_security = false;
                     self.show_compose_output = false;
+                    self.show_host_terminal = false;
                     if let Some(tabs) = &mut self.terminals {
                         tabs.show_logs();
                     }
@@ -2108,6 +2509,7 @@ impl Shell {
                 self.show_security = false;
                 self.show_logs = true;
                 self.show_compose_output = false;
+                self.show_host_terminal = false;
             }
             Message::ScanSecurityTarget(id, force) => {
                 return self.open_and_scan_resource(id, force);
@@ -2192,15 +2594,29 @@ impl Shell {
                         );
                     }
                     security::Action::BrowseTags(image_ref) => {
+                        let local_ctx = self
+                            .selected
+                            .as_ref()
+                            .and_then(|id| self.store.get(id))
+                            .filter(|s| s.id.kind == ResourceKind::Container)
+                            .map(|c| {
+                                dockyard_editor::local_image_context_for_container(&self.store, &c)
+                            })
+                            .filter(|c| !c.is_empty());
                         if let Some(editor) = &mut self.editor {
                             self.prefer_inspector = false;
                             return editor
-                                .open_standalone_image_tags(image_ref, &self.store, &self.backend)
+                                .open_standalone_image_tags(
+                                    image_ref,
+                                    local_ctx,
+                                    &self.store,
+                                    &self.backend,
+                                )
                                 .map(Message::Editor);
                         }
                         if let Some(remote) = &mut self.remote
                             && let Some(task) =
-                                remote.open_standalone_image_tags(image_ref, &self.store)
+                                remote.open_standalone_image_tags(image_ref, local_ctx, &self.store)
                         {
                             self.prefer_inspector = false;
                             return task.map(Message::Remote);
@@ -2246,9 +2662,13 @@ impl Shell {
                         self.show_problems = false;
                         self.show_security = false;
                         self.show_compose_output = false;
+                        self.show_host_terminal = false;
                     }
                     tabs.update(msg, &self.store, self.selected.as_ref(), enabled);
                 }
+            }
+            Message::HostTerminal(msg) => {
+                return self.host_terminal.update(msg).map(Message::HostTerminal);
             }
             Message::Lifecycle(msg) => {
                 let enabled = self.lifecycle_enabled();
@@ -2596,6 +3016,7 @@ impl Shell {
                     self.show_logs = true;
                     self.show_problems = false;
                     self.show_compose_output = true;
+                    self.show_host_terminal = false;
                     if let Some(tabs) = &mut self.terminals {
                         tabs.show_logs();
                     }
@@ -2616,6 +3037,7 @@ impl Shell {
                         self.show_compose_output = false;
                         self.show_logs = true;
                         self.show_problems = false;
+                        self.show_host_terminal = false;
                         if let Some(tabs) = &mut self.terminals {
                             tabs.show_logs();
                         }
@@ -2662,6 +3084,7 @@ impl Shell {
                     self.show_problems = false;
                     self.show_security = false;
                     self.show_compose_output = true;
+                    self.show_host_terminal = false;
                     if let Some(tabs) = &mut self.terminals {
                         tabs.show_logs();
                     }
@@ -2673,6 +3096,9 @@ impl Shell {
                     ) {
                         self.security.reset();
                         self.diagnostics.clear_security();
+                        self.latest_cache.clear();
+                        self.latest_in_flight.clear();
+                        self.latest_failed.clear();
                     } else {
                         self.security.prune(&self.store, &self.backend);
                     }
@@ -2716,6 +3142,7 @@ impl Shell {
                     select_task = self.select(id, true);
                     self.show_logs = true;
                     self.show_problems = false;
+                    self.show_host_terminal = false;
                     if !self.show_compose_output
                         && let Some(tabs) = &mut self.terminals
                     {
@@ -2762,11 +3189,86 @@ impl Shell {
                 if resources || logs {
                     self.logs.refresh(&self.store, &self.backend)
                 }
+                let (latest_task, editor_latest_task) = if resources {
+                    (
+                        self.maybe_check_selected_latest(false),
+                        self.check_editor_latest(),
+                    )
+                } else {
+                    (Task::none(), Task::none())
+                };
                 return Task::batch([
                     files_focus,
                     select_task,
+                    latest_task,
+                    editor_latest_task,
                     output_task.map(Message::ComposeOutput),
                 ]);
+            }
+            Message::LatestImageStatus(cache_key, info) => {
+                self.latest_in_flight.remove(&cache_key);
+                if info.status == dockyard_editor::ImageUpdateStatus::Unavailable {
+                    self.latest_failed.insert(cache_key);
+                } else {
+                    self.latest_failed.remove(&cache_key);
+                    self.latest_cache
+                        .insert(cache_key, (std::time::Instant::now(), *info));
+                }
+            }
+            Message::RefreshLatestImage(id) => {
+                if self.selected.as_ref() == Some(&id) {
+                    return self.maybe_check_selected_latest(true);
+                }
+            }
+            Message::PinLatestImage(id, tag) => {
+                if !self.is_read_only()
+                    && let Some((service, project)) = self.latest_service_and_project(&id)
+                {
+                    if let Some(editor) = &mut self.editor
+                        && let Some((_, task)) = editor.apply_service_image_tag(
+                            &service,
+                            project.as_deref(),
+                            &tag,
+                            &self.store,
+                            &self.backend,
+                        )
+                    {
+                        self.prefer_inspector = false;
+                        return task.map(Message::Editor);
+                    }
+                    if let Some(remote) = &mut self.remote
+                        && let Some((_, task)) = remote.apply_service_image_tag(
+                            &service,
+                            project.as_deref(),
+                            &tag,
+                            &self.store,
+                        )
+                    {
+                        self.prefer_inspector = false;
+                        return task.map(Message::Remote);
+                    }
+                }
+            }
+            Message::BrowseLatestTags(image_ref, local_context) => {
+                let local_context = local_context.map(|b| *b);
+                if let Some(editor) = &mut self.editor {
+                    self.prefer_inspector = false;
+                    return editor
+                        .open_standalone_image_tags(
+                            image_ref,
+                            local_context,
+                            &self.store,
+                            &self.backend,
+                        )
+                        .map(Message::Editor);
+                }
+                if let Some(remote) = &mut self.remote
+                    && let Some(task) =
+                        remote.open_standalone_image_tags(image_ref, local_context, &self.store)
+                {
+                    self.prefer_inspector = false;
+                    return task.map(Message::Remote);
+                }
             }
             Message::Remote(msg) => {
                 if let Some(remote) = &mut self.remote {
@@ -2774,7 +3276,8 @@ impl Shell {
                     if let Some(id) = target {
                         return self.update(Message::Editor(editor::Message::Inspect(id)));
                     }
-                    return task.map(Message::Remote);
+                    let latest_task = self.check_editor_latest();
+                    return Task::batch([task.map(Message::Remote), latest_task]);
                 }
             }
             Message::Editor(editor::Message::Inspect(id)) => {
@@ -2794,6 +3297,7 @@ impl Shell {
                     self.labels_expanded = false;
                     self.copied = None;
                     self.focus_target = None;
+                    return self.maybe_check_selected_latest(false);
                 }
             }
             Message::Editor(editor::Message::Save) => self.save_compose(),
@@ -2832,9 +3336,9 @@ impl Shell {
             }
             Message::Editor(msg) => {
                 if let Some(editor) = &mut self.editor {
-                    return editor
-                        .update(msg, &self.store, &self.backend)
-                        .map(Message::Editor);
+                    let task = editor.update(msg, &self.store, &self.backend);
+                    let latest_task = self.check_editor_latest();
+                    return Task::batch([task.map(Message::Editor), latest_task]);
                 }
             }
             Message::Tree(msg) => match self.tree.update(msg) {
@@ -3112,6 +3616,7 @@ impl Shell {
                         Some('5') => return self.update(Message::Tool(Tool::Security)),
                         Some('6') => return self.update(Message::Tool(Tool::Problems)),
                         Some('7') => return self.update(Message::Tool(Tool::Inspector)),
+                        Some('8') => return self.update(Message::Tool(Tool::HostTerminal)),
                         _ => {}
                     }
                 }
@@ -3145,12 +3650,15 @@ impl Shell {
                 self.show_problems = false;
                 self.show_security = false;
                 self.show_compose_output = false;
+                self.show_host_terminal = false;
             }
+            Message::SelectSecurity => self.open_security_panel(),
             Message::ShowLogsTab => {
                 self.show_problems = false;
                 self.show_security = false;
                 self.show_logs = true;
                 self.show_compose_output = false;
+                self.show_host_terminal = false;
                 if let Some(tabs) = &mut self.terminals {
                     tabs.show_logs();
                 }
@@ -3163,6 +3671,7 @@ impl Shell {
                     self.show_security = false;
                     self.show_logs = true;
                     self.show_compose_output = true;
+                    self.show_host_terminal = false;
                     if let Some(tabs) = &mut self.terminals {
                         tabs.show_logs();
                     }
@@ -3182,6 +3691,7 @@ impl Shell {
                 self.show_security = false;
                 self.show_logs = true;
                 self.show_compose_output = false;
+                self.show_host_terminal = false;
                 if let Some(tabs) = &mut self.terminals {
                     tabs.update(
                         terminal::Message::Select(Some(id)),
@@ -3190,6 +3700,21 @@ impl Shell {
                         false,
                     );
                 }
+            }
+            Message::ShowHostTerminalTab => {
+                self.logs.close_picker();
+                self.show_problems = false;
+                self.show_security = false;
+                self.show_compose_output = false;
+                self.show_host_terminal = true;
+                self.show_logs = true;
+                if let Some(tabs) = &mut self.terminals {
+                    tabs.show_logs();
+                }
+                return self
+                    .host_terminal
+                    .ensure_started()
+                    .map(Message::HostTerminal);
             }
             Message::Tool(
                 tool @ (Tool::Services | Tool::Images | Tool::Volumes | Tool::Networks),
@@ -3209,6 +3734,9 @@ impl Shell {
                     self.show_inspector = !self.show_inspector;
                 }
             }
+            Message::Tool(tool) if self.separate_tool(tool).is_some() => {
+                return self.focus_tool(tool);
+            }
             Message::Tool(Tool::Problems) => {
                 self.logs.close_picker();
                 self.show_problems = !(self.show_problems && self.show_logs);
@@ -3216,6 +3744,7 @@ impl Shell {
                 if self.show_problems {
                     self.show_security = false;
                     self.show_compose_output = false;
+                    self.show_host_terminal = false;
                 }
             }
             Message::Tool(Tool::Security) => {
@@ -3225,6 +3754,7 @@ impl Shell {
                 if self.show_security {
                     self.show_problems = false;
                     self.show_compose_output = false;
+                    self.show_host_terminal = false;
                     if let Some(tabs) = &mut self.terminals {
                         tabs.show_logs();
                     }
@@ -3233,7 +3763,8 @@ impl Shell {
             Message::Tool(Tool::Logs) => {
                 let was_other = std::mem::take(&mut self.show_problems)
                     || std::mem::take(&mut self.show_security)
-                    || std::mem::take(&mut self.show_compose_output);
+                    || std::mem::take(&mut self.show_compose_output)
+                    || std::mem::take(&mut self.show_host_terminal);
                 self.show_logs = was_other
                     || !self.show_logs
                     || self
@@ -3256,6 +3787,7 @@ impl Shell {
                 if self.show_logs
                     && !self.show_problems
                     && !self.show_security
+                    && !self.show_host_terminal
                     && !showing_shell
                     && self.show_compose_output
                     && self.compose_output.tab_open()
@@ -3265,6 +3797,7 @@ impl Shell {
                     self.compose_output.reopen_tab();
                     self.show_problems = false;
                     self.show_security = false;
+                    self.show_host_terminal = false;
                     self.show_logs = true;
                     self.show_compose_output = true;
                     if let Some(tabs) = &mut self.terminals {
@@ -3279,7 +3812,8 @@ impl Shell {
             Message::Tool(Tool::Terminal) => {
                 let was_other = std::mem::take(&mut self.show_problems)
                     || std::mem::take(&mut self.show_security)
-                    || std::mem::take(&mut self.show_compose_output);
+                    || std::mem::take(&mut self.show_compose_output)
+                    || std::mem::take(&mut self.show_host_terminal);
                 if let Some(tabs) = &mut self.terminals {
                     self.show_logs = was_other || !self.show_logs || !tabs.showing_shell();
                     if !tabs.showing_shell() {
@@ -3290,6 +3824,23 @@ impl Shell {
                             false,
                         );
                     }
+                }
+            }
+            Message::Tool(Tool::HostTerminal) => {
+                self.logs.close_picker();
+                self.show_host_terminal = !(self.show_host_terminal && self.show_logs);
+                self.show_logs = self.show_host_terminal;
+                if self.show_host_terminal {
+                    self.show_problems = false;
+                    self.show_security = false;
+                    self.show_compose_output = false;
+                    if let Some(tabs) = &mut self.terminals {
+                        tabs.show_logs();
+                    }
+                    return self
+                        .host_terminal
+                        .ensure_started()
+                        .map(Message::HostTerminal);
                 }
             }
         }
@@ -3497,12 +4048,19 @@ impl Shell {
         ]
         .align_y(Center)
         .spacing(U * 2.)
-        .padding([0., U * 3.])
+        // Leave the native macOS traffic lights unobstructed.
+        .padding(
+            iced::Padding::from([0., U * 3.]).left(if cfg!(target_os = "macos") {
+                82.
+            } else {
+                U * 3.
+            }),
+        )
         .height(T.sizes.toolbar);
-        let showing_shell = self
-            .terminals
-            .as_ref()
-            .is_some_and(terminal::Tabs::showing_shell);
+        #[cfg(target_os = "macos")]
+        let toolbar = iced::widget::mouse_area(toolbar)
+            .on_press(Message::DragWindow)
+            .on_double_click(Message::ZoomWindow);
         let mod_key = if cfg!(target_os = "macos") {
             "⌘"
         } else {
@@ -3529,36 +4087,35 @@ impl Shell {
                 .map(|_| tool(
                     Tool::Terminal,
                     "Terminal",
-                    self.show_logs && showing_shell && !self.show_problems && !self.show_security
+                    self.terminals.as_ref().is_some_and(|t| t
+                        .tab_entries()
+                        .iter()
+                        .any(|(id, _, _)| self.tool_visible(Tab::Terminal(*id))))
                 )),
             self.compose_output.has_run().then(|| tool(
                 Tool::ComposeOutput,
                 "Compose Output",
-                self.show_logs
-                    && self.show_compose_output
-                    && self.compose_output.tab_open()
-                    && !showing_shell
-                    && !self.show_problems
-                    && !self.show_security
+                self.tool_visible(Tab::Compose)
             )),
             tool(
                 Tool::Logs,
                 format!("Logs ({mod_key}4)"),
-                self.show_logs
-                    && !showing_shell
-                    && !self.show_problems
-                    && !self.show_security
-                    && !(self.show_compose_output && self.compose_output.tab_open())
+                self.tool_visible(Tab::Logs)
             ),
             tool(
                 Tool::Security,
                 format!("Security ({mod_key}5)"),
-                self.show_logs && self.show_security
+                self.tool_visible(Tab::Security)
             ),
             tool(
                 Tool::Problems,
                 format!("Problems ({mod_key}6)"),
-                self.show_logs && self.show_problems
+                self.tool_visible(Tab::Problems)
+            ),
+            tool(
+                Tool::HostTerminal,
+                format!("Host Terminal ({mod_key}8)"),
+                self.tool_visible(Tab::HostTerminal)
             )
         ]
         .spacing(U)
@@ -3576,29 +4133,23 @@ impl Shell {
         .padding(U)
         .width(U * 10.)
         .height(Fill);
-        let mut upper = row![].height(Fill).spacing(U / 4.);
+        let sizes = self.panel_sizes();
+        let mut upper = row![].height(Fill);
         if self.show_tree {
-            upper = upper.push(
-                self.tree
-                    .view_with_stack_actions(
-                        self.selected.as_ref(),
-                        !(self.search.open
-                            || self.menu.is_open()
-                            || self.logs.is_picker_open()
-                            || self.editor_tags_open()
-                            || self.files.is_some()
-                            || self
-                                .connections
-                                .as_ref()
-                                .is_some_and(connections::Manager::is_overlay_open)
-                            || self
-                                .stacks
-                                .as_ref()
-                                .is_some_and(stacks::Manager::is_overlay_open)),
-                        self.stacks.is_some(),
-                    )
-                    .map(Message::Tree),
-            );
+            upper = upper
+                .push(
+                    self.tree
+                        .view_with_stack_actions(
+                            self.selected.as_ref(),
+                            !self.overlay_open(),
+                            self.stacks.is_some(),
+                            sizes.tree,
+                        )
+                        .map(Message::Tree),
+                )
+                .push(crate::divider::vertical(|dx| {
+                    Message::DragSplit(Split::Tree, dx)
+                }));
         }
         let disconnected = matches!(&state, Some(ConnState::Disconnected { .. }));
         if show_editor && !disconnected {
@@ -3840,16 +4391,78 @@ impl Shell {
                     }
                     _ => None,
                 });
+                let inspector_latest =
+                    self.selected_latest_target()
+                        .and_then(|(id, image_ref, local_ctx)| {
+                            let cache_key =
+                                dockyard_editor::image_cache_key(&image_ref, local_ctx.as_ref());
+                            if let Some((_, info)) =
+                                self.latest_cache.get(&cache_key).filter(|(at, _)| {
+                                    at.elapsed() < std::time::Duration::from_secs(600)
+                                })
+                            {
+                                let can_pin = !self.is_read_only()
+                                    && self.latest_service_and_project(&id).is_some_and(
+                                        |(svc, proj)| {
+                                            self.editor.as_ref().is_some_and(|e| {
+                                                e.can_apply_service_image(&svc, proj.as_deref())
+                                            }) || self.remote.as_ref().is_some_and(|r| {
+                                                r.can_apply_service_image(&svc, proj.as_deref())
+                                            })
+                                        },
+                                    );
+                                let on_pin = can_pin
+                                    .then(|| {
+                                        info.recommended.clone().map(|tag| {
+                                            (tag.clone(), Message::PinLatestImage(id.clone(), tag))
+                                        })
+                                    })
+                                    .flatten();
+                                let has_tags_ui = self.editor.is_some()
+                                    || self.remote.as_ref().is_some_and(remote::Preview::visible);
+                                let on_browse = has_tags_ui.then(|| {
+                                    Message::BrowseLatestTags(
+                                        image_ref.clone(),
+                                        local_ctx.clone().map(Box::new),
+                                    )
+                                });
+                                let on_copy_pull = Some(Message::CopyField(
+                                    "pull command".into(),
+                                    format!("docker pull {image_ref}"),
+                                ));
+                                Some(inspector::LatestImageState::Ready {
+                                    info,
+                                    on_pin,
+                                    on_browse,
+                                    on_copy_pull,
+                                    on_refresh: Message::RefreshLatestImage(id),
+                                })
+                            } else if self.latest_in_flight.contains(&cache_key) {
+                                Some(inspector::LatestImageState::Loading)
+                            } else {
+                                None
+                            }
+                        });
+                if !fill_inspector {
+                    upper = upper.push(crate::divider::vertical(|dx| {
+                        Message::DragSplit(Split::Inspector, dx)
+                    }));
+                }
                 upper.push(inspector::view(
                     &self.store,
                     &self.diagnostics,
                     self.selected.as_ref(),
                     fill_inspector && self.window.width > T.sizes.tree_width * 3.,
-                    fill_inspector,
+                    if fill_inspector {
+                        Fill
+                    } else {
+                        iced::Length::Fixed(sizes.inspector)
+                    },
                     self.labels_expanded,
                     copied_label,
                     (&drift_notices, show_diff),
                     inspector_security,
+                    inspector_latest,
                     inspector::Links {
                         navigate: Message::Navigate,
                         show_fix: |service: &str| {
@@ -3921,11 +4534,7 @@ impl Shell {
                 ))
             }
         };
-        let problem_rows = self.problem_rows();
-        let mut workspace = column![upper].spacing(U / 4.).width(Fill);
-        if self.show_logs {
-            workspace = workspace.push(self.bottom_panel(&problem_rows, showing_shell));
-        }
+        let workspace = self.workspace(upper.into(), sizes.bottom);
         let has_editor =
             self.editor.is_some() || self.remote.as_ref().is_some_and(remote::Preview::visible);
         let copied_toast = self
@@ -3999,6 +4608,7 @@ impl Shell {
         ]
         .spacing(U / 4.)
         .into();
+
         if let Some(stacks) = &self.stacks
             && stacks.is_modal_open()
         {
@@ -4042,7 +4652,9 @@ impl Shell {
             stack![root, self.search.view().map(Message::Search)].into()
         } else if let Some(menu) = self.menu.view(self.window) {
             stack![root, menu.map(Message::Menu)].into()
-        } else if let Some(picker) = self.logs.picker_view(self.window) {
+        } else if !self.dock.logs_floating()
+            && let Some(picker) = self.logs.picker_view(self.window, sizes.bottom)
+        {
             stack![root, picker.map(Message::Logs)].into()
         } else {
             root
@@ -4133,26 +4745,31 @@ impl Shell {
     fn bottom_panel<'a>(
         &'a self,
         problem_rows: &[problems::Row],
-        showing_shell: bool,
+        tab: Tab,
+        group: bool,
+        width: f32,
     ) -> Element<'a, Message> {
         let count = problems::count(problem_rows);
-        let compose_open = self.compose_output.tab_open();
-        let security_active = self.show_security && !self.show_problems;
-        let compose_active = !self.show_problems
-            && !security_active
-            && !showing_shell
-            && self.show_compose_output
-            && compose_open;
-        let logs_active =
-            !self.show_problems && !security_active && !showing_shell && !compose_active;
-        let problems_active = self.show_problems;
-
-        let mut tabs = row![bottom_tab(
-            text("Logs").size(T.fonts.ui_size).into(),
-            logs_active,
-            Message::ShowLogsTab,
-        )]
-        .align_y(Center);
+        let include = |t| {
+            if group {
+                self.dock.place(t) == Place::Tabs
+            } else {
+                t == tab
+            }
+        };
+        let compose_open = include(Tab::Compose) && self.compose_output.tab_open();
+        let security_active = tab == Tab::Security;
+        let compose_active = tab == Tab::Compose;
+        let problems_active = tab == Tab::Problems;
+        let host_terminal_active = tab == Tab::HostTerminal;
+        let mut tabs = row![].align_y(Center);
+        if include(Tab::Logs) {
+            tabs = tabs.push(bottom_tab(
+                text("Logs").size(T.fonts.ui_size).into(),
+                tab == Tab::Logs,
+                Tab::Logs,
+            ));
+        }
 
         if compose_open && let Some((label, run_state)) = self.compose_output.tab_label() {
             let (glyph, tint) = match run_state {
@@ -4173,8 +4790,8 @@ impl Shell {
                 .center_y(T.sizes.panel_header - U / 2.),
             )
             .padding(0)
-            .style(editor::tab_style(compose_active))
-            .on_press(Message::ShowComposeOutputTab);
+            .style(editor::tab_style(compose_active));
+            let select_btn = dock::tab(select_btn, Tab::Compose);
             let close_btn = button(text("×").size(T.fonts.ui_size))
                 .padding([U / 2., U * 1.5])
                 .style(ghost_button_style(false))
@@ -4196,16 +4813,19 @@ impl Shell {
         }
 
         if let Some(terminals) = &self.terminals {
-            for (id, name, active) in terminals.tab_entries() {
-                let is_active = !self.show_problems && !security_active && active;
+            for (id, name, _) in terminals.tab_entries() {
+                if !include(Tab::Terminal(id)) {
+                    continue;
+                }
+                let is_active = tab == Tab::Terminal(id);
                 let select_btn = button(
                     container(text(name).size(T.fonts.ui_size))
                         .padding([0., U * 2.5])
                         .center_y(T.sizes.panel_header - U / 2.),
                 )
                 .padding(0)
-                .style(editor::tab_style(is_active))
-                .on_press(Message::ShowTerminalTab(id));
+                .style(editor::tab_style(is_active));
+                let select_btn = dock::tab(select_btn, Tab::Terminal(id));
                 let close_btn = button(text("×").size(T.fonts.ui_size))
                     .padding([U / 2., U * 1.5])
                     .style(ghost_button_style(false))
@@ -4227,22 +4847,29 @@ impl Shell {
             }
         }
 
-        tabs = tabs.push(bottom_tab(
-            self.security.tab_label(),
-            security_active,
-            Message::Tool(Tool::Security),
-        ));
-
-        tabs = tabs.push(bottom_tab(
-            problems::label(count),
-            problems_active,
-            Message::Logs(logs::Message::Problems),
-        ));
-
-        let tab_strip = scrollable(tabs)
-            .direction(scrollable::Direction::Horizontal(Default::default()))
-            .width(iced::Length::Shrink);
-
+        if include(Tab::Security) {
+            tabs = tabs.push(bottom_tab(
+                self.security.tab_label(),
+                security_active,
+                Tab::Security,
+            ));
+        }
+        if include(Tab::Problems) {
+            tabs = tabs.push(bottom_tab(
+                problems::label(count),
+                problems_active,
+                Tab::Problems,
+            ));
+        }
+        if include(Tab::HostTerminal) {
+            tabs = tabs.push(bottom_tab(
+                text("Host Terminal").size(T.fonts.ui_size).into(),
+                host_terminal_active,
+                Tab::HostTerminal,
+            ));
+        }
+        let tab_strip =
+            scrollable(tabs).direction(scrollable::Direction::Horizontal(Default::default()));
         let selected_security_target = if security_active {
             self.selected.as_ref().and_then(|id| {
                 security::scannable_label(&self.store, id).map(|label| (id.clone(), label))
@@ -4266,11 +4893,8 @@ impl Shell {
             self.security
                 .toolbar_controls(active_count, selected_security_target.clone())
                 .map(Message::Security)
-        } else if showing_shell
-            && let Some((status, is_error)) = self
-                .terminals
-                .as_ref()
-                .and_then(terminal::Tabs::active_status)
+        } else if let Tab::Terminal(id) = tab
+            && let Some((status, is_error)) = self.terminals.as_ref().and_then(|t| t.status(id))
         {
             row![
                 Space::new().width(Fill),
@@ -4285,6 +4909,10 @@ impl Shell {
             .width(Fill)
             .align_y(Center)
             .into()
+        } else if host_terminal_active {
+            self.host_terminal
+                .toolbar_controls()
+                .map(Message::HostTerminal)
         } else if compose_active {
             self.compose_output
                 .toolbar_controls()
@@ -4293,15 +4921,22 @@ impl Shell {
             self.logs.toolbar_controls().map(Message::Logs)
         };
 
-        let header = container(
-            row![tab_strip, right_controls]
-                .spacing(U * 2.)
-                .padding(iced::Padding::new(0.).right(U * 2.5))
-                .align_y(Center),
-        )
-        .height(T.sizes.panel_header)
-        .width(Fill)
-        .style(panel);
+        let narrow = width < 1150.;
+        let tabs = tab_strip.width(if narrow { Fill } else { iced::Length::Shrink });
+        let controls = scrollable(right_controls)
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(2).scroller_width(2),
+            ))
+            .width(Fill);
+        let header: Element<'a, Message> = if narrow {
+            column![tabs, controls].into()
+        } else {
+            row![tabs, controls].spacing(4).align_y(Center).into()
+        };
+        let header = container(header)
+            .padding(iced::Padding::default().right(4))
+            .width(Fill)
+            .style(panel);
 
         let body: Element<'a, Message> = if problems_active {
             problems::body_view(problem_rows).map(Message::Problems)
@@ -4316,22 +4951,24 @@ impl Shell {
                     &|report| self.can_apply_security_update(report),
                     &|id| self.container_service_and_project(id).is_some(),
                     can_browse_tags,
+                    width < 560.,
                 )
                 .map(Message::Security)
-        } else if showing_shell
-            && let Some(term_body) = self
-                .terminals
-                .as_ref()
-                .and_then(terminal::Tabs::active_body)
+        } else if let Tab::Terminal(id) = tab
+            && let Some(term_body) = self.terminals.as_ref().and_then(|t| t.body(id))
         {
             term_body.map(Message::Terminal)
+        } else if host_terminal_active {
+            self.host_terminal
+                .body_view(!self.overlay_open())
+                .map(Message::HostTerminal)
         } else if compose_active {
             self.compose_output.body_view().map(Message::ComposeOutput)
         } else {
             self.logs.body_view().map(Message::Logs)
         };
 
-        container(column![header, h_divider(), body].height(T.sizes.logs_height))
+        container(column![header, h_divider(), body].height(Fill))
             .width(Fill)
             .style(|_| container::Style::default().background(color(T.bg.editor)))
             .into()
@@ -4396,24 +5033,21 @@ fn counts(store: &Store, backend: &BackendId) -> [Vec<ResourceId>; 5] {
     totals
 }
 
-fn bottom_tab<'a, M: Clone + 'a>(
-    content: Element<'a, M>,
-    active: bool,
-    on_press: M,
-) -> Element<'a, M> {
-    button(
-        column![
-            container(content)
-                .padding([0., U * 3.])
-                .center_y(T.sizes.panel_header - U / 2.),
-            editor::tab_underline(active),
-        ]
-        .width(iced::Length::Shrink),
+fn bottom_tab<'a>(content: Element<'a, Message>, active: bool, tab: Tab) -> Element<'a, Message> {
+    dock::tab(
+        button(
+            column![
+                container(content)
+                    .padding([0., U * 3.])
+                    .center_y(T.sizes.panel_header - U / 2.),
+                editor::tab_underline(active),
+            ]
+            .width(iced::Length::Shrink),
+        )
+        .padding(0)
+        .style(editor::tab_style(active)),
+        tab,
     )
-    .padding(0)
-    .style(editor::tab_style(active))
-    .on_press(on_press)
-    .into()
 }
 
 fn panel(_: &iced::Theme) -> container::Style {
@@ -4428,6 +5062,7 @@ enum Tool {
     Networks,
     Inspector,
     Terminal,
+    HostTerminal,
     ComposeOutput,
     Logs,
     Security,
@@ -4566,6 +5201,17 @@ impl canvas::Program<Message> for ToolIcon {
                     line(b, 4.5, 6., 6.5, 8.);
                     b.line_to(p(4.5, 10.));
                     line(b, 8., 10.5, 11.5, 10.5);
+                }
+                Tool::HostTerminal => {
+                    b.rectangle(
+                        p(1.5, 2.),
+                        Size::new(bounds.width * 13. / 16., bounds.height * 9.5 / 16.),
+                    );
+                    line(b, 4.2, 5., 6.2, 6.75);
+                    b.line_to(p(4.2, 8.5));
+                    line(b, 7.8, 8.75, 11.2, 8.75);
+                    line(b, 8., 11.5, 8., 14.);
+                    line(b, 4.5, 14., 11.5, 14.);
                 }
                 Tool::ComposeOutput => {
                     b.move_to(p(2.5, 3.));
@@ -5181,6 +5827,40 @@ mod tests {
         let _ = shell.update(Message::Tree(tree::Message::Select(standalone_idx)));
         assert_eq!(shell.selected.as_ref(), Some(&standalone));
         assert_eq!(shell.editor.as_ref().unwrap().active_tab(), 1);
+    }
+
+    #[test]
+    fn split_drags_preserve_the_editor_and_restore_sizes_after_window_resize() {
+        let (mut shell, _) = Shell::boot(
+            Store::new(Default::default()),
+            BackendId("docker:local".into()),
+            Some(Workspace::Examples(vec![], None)),
+            None,
+        );
+        let original = shell.window;
+        let _ = shell.update(Message::DragSplit(Split::Tree, 40.));
+        let _ = shell.update(Message::DragSplit(Split::Inspector, -30.));
+        let _ = shell.update(Message::DragSplit(Split::Bottom, -60.));
+        let sized = shell.panel_sizes();
+        assert_eq!(sized.tree, T.sizes.tree_width + 40.);
+        assert_eq!(sized.inspector, 342.);
+        assert_eq!(sized.bottom, T.sizes.logs_height + 60.);
+        let _ = shell.update(Message::Resize(Size::new(800., 610.)));
+        let small = shell.panel_sizes();
+        assert!(shell.compact());
+        assert_eq!(small.inspector, 0.);
+        assert!(small.bottom < sized.bottom);
+        let _ = shell.update(Message::Resize(original));
+        assert_eq!(shell.panel_sizes().inspector, sized.inspector);
+        assert_eq!(shell.panel_sizes().bottom, sized.bottom);
+        let _ = shell.update(Message::DragSplit(Split::Tree, 5000.));
+        let limit = shell.panel_sizes();
+        assert_eq!(limit.inspector, sized.inspector);
+        assert!(limit.tree + limit.inspector <= original.width - 360.);
+        let _ = shell.update(Message::DragSplit(Split::Tree, -1.));
+        assert_eq!(shell.panel_sizes().tree, limit.tree - 1.);
+        let _ = shell.update(Message::DragSplit(Split::Bottom, 5000.));
+        assert_eq!(shell.panel_sizes().bottom, 112.);
     }
 
     #[test]
@@ -6176,6 +6856,7 @@ mod files_tests {
             None,
             None,
             None,
+            None,
         );
         assert!(shell.is_read_only());
         assert!(shell.is_production());
@@ -6222,6 +6903,7 @@ mod files_tests {
                 fake: false,
             }),
             Some(dummy_provider),
+            None,
             None,
             None,
             None,
@@ -6387,6 +7069,7 @@ mod files_tests {
             None,
             Some(host.clone()),
             None,
+            None,
         );
         assert!(shell.remote.is_some());
         assert!(shell.editor.is_none());
@@ -6500,6 +7183,7 @@ mod files_tests {
             None,
             None,
             Some(host),
+            None,
         );
         let _ = shell.update(Message::Refresh {
             resources: true,
@@ -6676,6 +7360,7 @@ mod files_tests {
             None,
             None,
             Some(Arc::new(DummyHost)),
+            None,
         );
         let _ = shell.update(Message::Refresh {
             resources: true,
@@ -6822,5 +7507,280 @@ mod files_tests {
         let _ = shell.update(Message::Tool(Tool::Security));
         assert!(!shell.logs.is_picker_open());
         assert!(shell.show_security);
+    }
+
+    #[test]
+    fn selecting_latest_container_populates_cache_and_invalidates_when_digest_changes() {
+        use dockyard_editor::{
+            ClosestVersion, ImageUpdateInfo, ImageUpdateStatus, RemoteTagStatus, VersionMatchKind,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let store = Store::new(Default::default());
+        let backend = BackendId("docker:local".into());
+        store.apply(BackendEvent::Connection(backend.clone(), connected()));
+        let cid = ResourceId::new(&backend, ResourceKind::Container, "web-c1");
+        let img1 = ResourceId::new(&backend, ResourceKind::Image, "sha256:old111111111111");
+        store.apply(BackendEvent::Upsert(ResourceSnapshot {
+            id: img1,
+            parent: None,
+            name: "nginx:1.26.3".into(),
+            health: Health::Unknown,
+            labels: Default::default(),
+            detail: serde_json::json!({
+                "repo_tags": ["nginx:1.26.3", "nginx:latest"],
+                "repo_digests": ["nginx@sha256:digest_old"],
+            }),
+        }));
+        store.apply(BackendEvent::Upsert(ResourceSnapshot {
+            id: cid.clone(),
+            parent: None,
+            name: "web".into(),
+            health: Health::Running,
+            labels: Default::default(),
+            detail: serde_json::json!({
+                "image": "nginx:latest",
+                "image_digest": "sha256:old111111111111",
+            }),
+        }));
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let lookup: dockyard_editor::ImageContextLookupFn = Arc::new(move |_, _| {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                ImageUpdateInfo {
+                    status: ImageUpdateStatus::UpdateAvailable,
+                    registry: "docker.io".into(),
+                    repository: "nginx".into(),
+                    current_tag: "latest".into(),
+                    recommended: Some("1.27.4".into()),
+                    newer_versions: vec!["1.27.4".into()],
+                    all_tags: Vec::new(),
+                    closest_version: None,
+                    remote_tag: None,
+                    note: None,
+                }
+            })
+        });
+
+        let (mut shell, _) = Shell::boot_with_connections(
+            store.clone(),
+            backend.clone(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(lookup),
+        );
+        let _ = shell.select(cid.clone(), false);
+        let (_, image_ref, ctx1) = shell.selected_latest_target().unwrap();
+        let key1 = dockyard_editor::image_cache_key(&image_ref, ctx1.as_ref());
+        assert!(shell.latest_in_flight.contains(&key1));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let _ = shell.select(cid.clone(), false);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let info = ImageUpdateInfo {
+            status: ImageUpdateStatus::UpdateAvailable,
+            registry: "docker.io".into(),
+            repository: "nginx".into(),
+            current_tag: "latest".into(),
+            recommended: Some("1.27.4".into()),
+            newer_versions: vec!["1.27.4".into()],
+            all_tags: Vec::new(),
+            closest_version: Some(ClosestVersion {
+                tag: "1.26.3".into(),
+                kind: VersionMatchKind::ExactDigest,
+                reason: "Same local image is also tagged 1.26.3".into(),
+                previous: None,
+                next: Some("1.27.4".into()),
+                image_created: None,
+                revision: None,
+            }),
+            remote_tag: Some(RemoteTagStatus {
+                tag: "latest".into(),
+                remote_digest: Some("sha256:new".into()),
+                remote_updated: None,
+                remote_version: Some("1.27.4".into()),
+                update_available: Some(true),
+            }),
+            note: None,
+        };
+        let _ = shell.update(Message::LatestImageStatus(key1.clone(), Box::new(info)));
+        assert!(!shell.latest_in_flight.contains(&key1));
+        assert!(shell.latest_cache.contains_key(&key1));
+        let _ = shell.select(cid.clone(), false);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Container recreated with a different image digest produces a new cache key and triggers lookup.
+        let img2 = ResourceId::new(&backend, ResourceKind::Image, "sha256:new222222222222");
+        store.apply(BackendEvent::Upsert(ResourceSnapshot {
+            id: img2,
+            parent: None,
+            name: "nginx:1.27.4".into(),
+            health: Health::Unknown,
+            labels: Default::default(),
+            detail: serde_json::json!({
+                "repo_tags": ["nginx:1.27.4", "nginx:latest"],
+                "repo_digests": ["nginx@sha256:digest_new"],
+            }),
+        }));
+        store.apply(BackendEvent::Upsert(ResourceSnapshot {
+            id: cid,
+            parent: None,
+            name: "web".into(),
+            health: Health::Running,
+            labels: Default::default(),
+            detail: serde_json::json!({
+                "image": "nginx:latest",
+                "image_digest": "sha256:new222222222222",
+            }),
+        }));
+        let _ = shell.update(Message::Refresh {
+            resources: true,
+            logs: false,
+            stats: false,
+        });
+        let (_, _, ctx2) = shell.selected_latest_target().unwrap();
+        let key2 = dockyard_editor::image_cache_key(&image_ref, ctx2.as_ref());
+        assert_ne!(key1, key2);
+        assert!(shell.latest_in_flight.contains(&key2));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn host_terminal_toggles_docks_and_tracks_connection_context() {
+        use dockyard_core::{Backend, FakeBackend};
+        let store = Store::new(Default::default());
+        let fake = FakeBackend::mockup(Default::default()).remove(0);
+        let backend = fake.id();
+        store.apply(BackendEvent::Connection(backend.clone(), connected()));
+        for snapshot in &fake.data().resources {
+            store.apply(BackendEvent::Upsert(snapshot.clone()));
+        }
+        for line in &fake.data().logs {
+            store.apply(BackendEvent::Log(line.resource.clone(), line.line.clone()));
+        }
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let profile = ConnectionProfile {
+            id: "fake-local".into(),
+            name: "Local Docker (Demo)".into(),
+            host: "unix:///var/run/docker.sock".into(),
+            source: dockyard_core::ConnectionSource::Fake,
+            production: false,
+            read_only: false,
+            stacks_root: None,
+        };
+        let docker = DockerActions {
+            commands: tx,
+            endpoint: "Local Docker (Demo)".into(),
+            fake: true,
+        };
+        let (mut shell, _) = Shell::boot_with_connections(
+            store,
+            backend,
+            Some(Workspace::Examples(vec![], None)),
+            Some(docker),
+            None,
+            Some(profile),
+            None,
+            None,
+            None,
+            None,
+        );
+        let _ = shell.update(Message::Refresh {
+            resources: true,
+            logs: true,
+            stats: false,
+        });
+
+        // Starts lazily in Idle state.
+        assert!(!shell.show_host_terminal);
+        assert!(shell.host_terminal.is_idle());
+
+        // Tool::HostTerminal closes the Logs picker, opens Host Terminal, and starts simulated shell.
+        let _ = shell.update(Message::Logs(logs::Message::TogglePicker));
+        assert!(shell.logs.is_picker_open());
+        let _ = shell.update_windows(Message::Tool(Tool::HostTerminal));
+        assert!(!shell.logs.is_picker_open());
+        assert!(shell.show_logs && shell.show_host_terminal);
+        assert!(shell.host_terminal.is_simulated());
+        assert!(
+            shell
+                .host_terminal
+                .cells_text()
+                .contains("Simulated local host shell")
+        );
+
+        // Cmd/Ctrl+8 toggles Host Terminal off and back on; Search Everywhere reopens cleanly.
+        let _ = shell.update_windows(Message::WindowKey(
+            shell.dock.main,
+            Key::Character("8".into()),
+            keyboard::key::Physical::Code(keyboard::key::Code::Digit8),
+            Modifiers::COMMAND,
+            false,
+        ));
+        assert!(!shell.show_host_terminal && !shell.show_logs);
+        let _ = shell.update_windows(Message::WindowKey(
+            shell.dock.main,
+            Key::Character("8".into()),
+            keyboard::key::Physical::Code(keyboard::key::Code::Digit8),
+            Modifiers::COMMAND,
+            false,
+        ));
+        assert!(shell.show_host_terminal && shell.show_logs);
+        let _ = shell.update_windows(Message::Tool(Tool::HostTerminal));
+        assert!(!shell.show_host_terminal && !shell.show_logs);
+        let _ = shell.activate_search_target(search::Target::Action(
+            search::QuickAction::ToggleHostTerminal,
+        ));
+        assert!(shell.show_host_terminal && shell.show_logs);
+
+        let _ = shell.update_windows(Message::Tool(Tool::Logs));
+        assert!(!shell.show_host_terminal && shell.show_logs);
+        let _ = shell.update_windows(Message::ShowHostTerminalTab);
+        assert!(shell.show_host_terminal && shell.show_logs);
+
+        // Dock placement works for Split, Right, and Float.
+        let _ = shell.update_windows(Message::Place(Tab::HostTerminal, Place::Split));
+        assert_eq!(shell.dock.place(Tab::HostTerminal), Place::Split);
+        assert!(shell.tool_visible(Tab::HostTerminal));
+        let _ = shell.update_windows(Message::Place(Tab::HostTerminal, Place::Right));
+        assert_eq!(shell.dock.place(Tab::HostTerminal), Place::Right);
+        let _ = shell.update_windows(Message::Place(Tab::HostTerminal, Place::Float));
+        assert_eq!(shell.dock.place(Tab::HostTerminal), Place::Float);
+
+        // Switching to an SSH connection restarts a visible Host Terminal in SSH context.
+        let (tx2, _rx2) = tokio::sync::mpsc::channel(4);
+        let _ = shell.apply_switched_backend(connections::SwitchedBackend {
+            profile: ConnectionProfile {
+                id: "fake-staging".into(),
+                name: "Staging SSH (Demo)".into(),
+                host: "ssh://staging.internal".into(),
+                source: dockyard_core::ConnectionSource::Fake,
+                production: false,
+                read_only: false,
+                stacks_root: None,
+            },
+            backend: BackendId("docker:ssh://staging.internal".into()),
+            docker: DockerActions {
+                commands: tx2,
+                endpoint: "Staging SSH (Demo)".into(),
+                fake: true,
+            },
+            compose_actions: None,
+            remote_compose: true,
+        });
+        assert!(shell.host_terminal.is_simulated());
+        assert!(
+            shell
+                .host_terminal
+                .cells_text()
+                .contains("staging.internal")
+        );
     }
 }

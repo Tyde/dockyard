@@ -1,6 +1,8 @@
 //! The native editor owns shaping, selection, clipboard and viewport state per tab.
+mod drop_zone;
 mod hover;
 mod overlay;
+pub(crate) mod splits;
 mod tags;
 mod yaml;
 use crate::{
@@ -18,7 +20,7 @@ use iced::{
     keyboard::{Key, key::Named},
     widget::{Space, button, column, container, row, text, text_editor, tooltip},
 };
-use iced::{Size, Task};
+use iced::{Size, Task, widget::pane_grid::Pane};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{ops::Range, sync::Arc};
@@ -296,6 +298,7 @@ pub struct Editor {
     id: u64,
     tabs: Vec<Tab>,
     active: usize,
+    splits: splits::Grid<usize>,
     providers: Vec<Arc<dyn Provider>>,
     env: dockyard_editor::EnvMap,
     yaml: yaml::Yaml,
@@ -307,6 +310,9 @@ pub struct Editor {
 
 #[derive(Clone, Debug)]
 pub enum Message {
+    Layout(splits::Event<usize>),
+    InPane(Pane, Box<Message>),
+    BackgroundScroll(usize, operation::AbsoluteOffset),
     Server(lsp::Event),
     Complete,
     Cycle(isize),
@@ -348,7 +354,7 @@ pub enum Message {
     },
     HoverCopy(String),
     ImageVersions(String, Box<dockyard_editor::ImageUpdateInfo>),
-    OpenImageTags(dockyard_editor::ImageQuery),
+    OpenImageTags(Box<dockyard_editor::ImageQuery>),
     CloseImageTags,
     ImageTagsFilter(String),
     ImageTagsCategory(tags::CategoryFilter),
@@ -412,6 +418,7 @@ impl Editor {
             id: NEXT_EDITOR_ID.fetch_add(1, Ordering::Relaxed),
             tabs: EXAMPLES.map(Tab::new).into(),
             active: 0,
+            splits: Default::default(),
             providers,
             env: Default::default(),
             yaml: Default::default(),
@@ -445,6 +452,7 @@ impl Editor {
             id: NEXT_EDITOR_ID.fetch_add(1, Ordering::Relaxed),
             tabs,
             active: 0,
+            splits: Default::default(),
             providers,
             env,
             yaml: Default::default(),
@@ -473,6 +481,7 @@ impl Editor {
             id: NEXT_EDITOR_ID.fetch_add(1, Ordering::Relaxed),
             tabs,
             active: 0,
+            splits: Default::default(),
             providers,
             env,
             yaml: Default::default(),
@@ -713,9 +722,18 @@ impl Editor {
         Some((msg, task))
     }
 
+    pub(crate) fn image_lookup_with_context(
+        &self,
+    ) -> Option<dockyard_editor::ImageContextLookupFn> {
+        self.providers
+            .iter()
+            .find_map(|p| p.image_lookup_with_context())
+    }
+
     pub(crate) fn open_standalone_image_tags(
         &mut self,
         image_ref: String,
+        local_context: Option<dockyard_editor::LocalImageContext>,
         store: &Store,
         backend: &BackendId,
     ) -> Task<Message> {
@@ -726,13 +744,20 @@ impl Editor {
             quote: None,
             editable: false,
             env_target: None,
+            local_context,
         };
+        let cache_key = query.cache_key();
         let local_tags = tags::collect_local_tags(store, backend, &image_ref);
-        let (info, fetch_task) = match self.hover.cached_image(&image_ref) {
+        let (info, fetch_task) = match self.hover.cached_image(&cache_key) {
             Some(cached) => (cached, Task::none()),
             None => (
                 dockyard_editor::ImageUpdateInfo::loading(&image_ref, ""),
-                self.hover.fetch_image(image_ref, &self.providers),
+                self.hover.fetch_image(
+                    cache_key,
+                    image_ref,
+                    query.local_context.clone(),
+                    &self.providers,
+                ),
             ),
         };
         self.tags_panel = Some(tags::TagsPanel::new(
@@ -808,6 +833,7 @@ impl Editor {
                         line,
                         whole_image,
                     }),
+                    local_context: None,
                 };
                 return Some(ServiceImageEdit::EnvVar {
                     env_tab_idx,
@@ -822,6 +848,7 @@ impl Editor {
                 quote,
                 editable: true,
                 env_target: None,
+                local_context: None,
             };
             Some(ServiceImageEdit::Scalar { tab_idx, query })
         };
@@ -990,6 +1017,7 @@ impl Editor {
                 tab.rebuild_resolved(&self.env);
             }
         }
+        self.apply_image_watch_inlays();
         self.hover.refresh_active(
             self.active,
             &self.tabs[self.active],
@@ -1002,12 +1030,149 @@ impl Editor {
         );
     }
 
+    pub(crate) fn check_latest_images(&mut self) -> Task<Message> {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return Task::none();
+        };
+        if tab.syntax.language() != Language::Yaml {
+            return Task::none();
+        }
+        let watches = tab.decorations.image_watches.clone();
+        let mut tasks = Vec::new();
+        for watch in watches.into_iter().take(8) {
+            let cache_key =
+                dockyard_editor::image_cache_key(&watch.image_ref, watch.local_context.as_ref());
+            if self.hover.cached_image(&cache_key).is_some()
+                || self.hover.is_in_flight(&cache_key)
+                || self.hover.is_failed(&cache_key)
+            {
+                continue;
+            }
+            tasks.push(self.hover.fetch_image(
+                cache_key,
+                watch.image_ref,
+                watch.local_context,
+                &self.providers,
+            ));
+        }
+        Task::batch(tasks)
+    }
+
+    fn apply_image_watch_inlays(&mut self) {
+        use dockyard_core::HealthClass;
+        use dockyard_editor::{ImageUpdateStatus, Inlay, InlayKind, VersionMatchKind};
+
+        for tab in &mut self.tabs {
+            if tab.syntax.language() != Language::Yaml {
+                continue;
+            }
+            let watches = tab.decorations.image_watches.clone();
+            for watch in watches {
+                if tab.decorations.inlays.iter().any(|i| i.line == watch.line) {
+                    continue;
+                }
+                let cache_key = dockyard_editor::image_cache_key(
+                    &watch.image_ref,
+                    watch.local_context.as_ref(),
+                );
+                let Some(info) = self.hover.cached_image(&cache_key) else {
+                    continue;
+                };
+                let (text, health) = match info.status {
+                    ImageUpdateStatus::UpdateAvailable => {
+                        let running = info.closest_version.as_ref().map(|cv| {
+                            let prefix = if cv.kind == VersionMatchKind::BuildDate {
+                                "~"
+                            } else {
+                                ""
+                            };
+                            format!("{prefix}{}", cv.tag)
+                        });
+                        let remote = info
+                            .remote_tag
+                            .as_ref()
+                            .and_then(|r| r.remote_version.as_deref());
+                        let label = match (running, remote) {
+                            (Some(run), Some(rv)) => format!("{run} · update → {rv}"),
+                            (Some(run), None) => format!("{run} · update available"),
+                            (None, Some(rv)) => format!("update → {rv}"),
+                            (None, None) => "update available".to_owned(),
+                        };
+                        (label, HealthClass::Warn)
+                    }
+                    ImageUpdateStatus::UpToDate => {
+                        let tag = info
+                            .closest_version
+                            .as_ref()
+                            .map(|cv| {
+                                let prefix = if cv.kind == VersionMatchKind::BuildDate {
+                                    "~"
+                                } else {
+                                    ""
+                                };
+                                format!("{prefix}{}", cv.tag)
+                            })
+                            .or_else(|| {
+                                info.remote_tag
+                                    .as_ref()
+                                    .and_then(|r| r.remote_version.clone())
+                            });
+                        let label = match tag {
+                            Some(t) => format!("{t} · up to date"),
+                            None => "up to date".to_owned(),
+                        };
+                        (label, HealthClass::Ok)
+                    }
+                    ImageUpdateStatus::MutableTag => {
+                        let Some(rv) = info
+                            .remote_tag
+                            .as_ref()
+                            .and_then(|r| r.remote_version.as_deref())
+                        else {
+                            continue;
+                        };
+                        (format!("latest → {rv}"), HealthClass::Neutral)
+                    }
+                    ImageUpdateStatus::Loading | ImageUpdateStatus::Unavailable => continue,
+                };
+                tab.decorations.inlays.push(Inlay {
+                    line: watch.line,
+                    text,
+                    kind: InlayKind::Status(health),
+                });
+            }
+        }
+    }
+
     pub fn update(
         &mut self,
         message: Message,
         store: &Store,
         backend: &BackendId,
     ) -> Task<Message> {
+        match message {
+            Message::Layout(event) => {
+                let alternate = if let splits::Event::Split(_, key, _) = event {
+                    self.splits.alternate(self.active, key, 0..self.tabs.len())
+                } else {
+                    None
+                };
+                if let Some(index) = self.splits.update(event, self.active, alternate) {
+                    let select = self.update(Message::Select(index), store, backend);
+                    return Task::batch([select, operation::focus(INPUT_ID)]);
+                }
+                return Task::none();
+            }
+            Message::InPane(pane, inner) => {
+                self.focus_pane(pane);
+                return self.update(*inner, store, backend);
+            }
+            Message::BackgroundScroll(index, offset) => {
+                self.tabs[index].scroll = offset;
+                return Task::none();
+            }
+            _ => {}
+        }
         if self.read_only {
             match &message {
                 Message::Action(action) if !action.is_edit() => {}
@@ -1112,18 +1277,20 @@ impl Editor {
                 self.hover.mark_copied(value.clone());
                 return iced::clipboard::write(value);
             }
-            Message::ImageVersions(image_ref, info) => {
+            Message::ImageVersions(cache_key, info) => {
                 let info = *info;
                 self.hover
-                    .on_image_versions(image_ref.clone(), info.clone());
+                    .on_image_versions(cache_key.clone(), info.clone());
                 if let Some(panel) = &mut self.tags_panel
-                    && panel.query.image_ref == image_ref
+                    && panel.query.cache_key() == cache_key
                 {
                     panel.set_info(info);
                 }
+                self.apply_image_watch_inlays();
                 return Task::none();
             }
             Message::OpenImageTags(query) => {
+                let query = *query;
                 self.hover.dismiss();
                 let tab = &self.tabs[self.active];
                 let original_scalar = tab
@@ -1131,13 +1298,18 @@ impl Editor {
                     .get(query.value_range.clone())
                     .unwrap_or_default()
                     .to_owned();
+                let cache_key = query.cache_key();
                 let local_tags = tags::collect_local_tags(store, backend, &query.image_ref);
-                let (info, fetch_task) = match self.hover.cached_image(&query.image_ref) {
+                let (info, fetch_task) = match self.hover.cached_image(&cache_key) {
                     Some(cached) => (cached, Task::none()),
                     None => (
                         dockyard_editor::ImageUpdateInfo::loading(&query.image_ref, ""),
-                        self.hover
-                            .fetch_image(query.image_ref.clone(), &self.providers),
+                        self.hover.fetch_image(
+                            cache_key,
+                            query.image_ref.clone(),
+                            query.local_context.clone(),
+                            &self.providers,
+                        ),
                     ),
                 };
                 self.tags_panel = Some(tags::TagsPanel::new(
@@ -1173,10 +1345,17 @@ impl Editor {
             }
             Message::ImageTagsRefresh => {
                 if let Some(panel) = &mut self.tags_panel {
-                    let key = panel.query.image_ref.clone();
-                    self.hover.invalidate_image(&key);
-                    panel.set_info(dockyard_editor::ImageUpdateInfo::loading(&key, ""));
-                    return self.hover.fetch_image(key, &self.providers);
+                    let cache_key = panel.query.cache_key();
+                    let image_ref = panel.query.image_ref.clone();
+                    let local_ctx = panel.query.local_context.clone();
+                    self.hover.invalidate_image(&cache_key);
+                    panel.set_info(dockyard_editor::ImageUpdateInfo::loading(&image_ref, ""));
+                    return self.hover.fetch_image(
+                        cache_key,
+                        image_ref,
+                        local_ctx,
+                        &self.providers,
+                    );
                 }
                 return Task::none();
             }
@@ -1261,6 +1440,9 @@ impl Editor {
         let old = tab.spans.clone();
         let cursor = tab.content.cursor();
         match message {
+            Message::Layout(_) | Message::InPane(..) | Message::BackgroundScroll(..) => {
+                unreachable!()
+            }
             Message::Server(event) => {
                 self.yaml.receive(event);
                 if self.active == 0 {
@@ -1448,10 +1630,50 @@ impl Editor {
         }
     }
 
+    fn focus_pane(&mut self, pane: Pane) {
+        if let Some(index) = self
+            .splits
+            .update(splits::Event::Focus(pane), self.active, None)
+        {
+            self.activate_file(index);
+        }
+    }
+
+    pub(crate) fn activate_file(&mut self, index: usize) {
+        self.yaml.dismiss();
+        self.dismiss_hover();
+        self.active = index;
+    }
+
     pub fn view(&self) -> Element<'_, Message> {
+        self.splits
+            .view(self.active, Message::Layout, |pane, index, focused| {
+                self.pane_view(pane, index, focused)
+                    .map(move |msg| match msg {
+                        Message::Layout(_)
+                        | Message::Inspect(_)
+                        | Message::Save
+                        | Message::BackgroundScroll(..)
+                        | Message::HoverNoop => msg,
+                        _ if focused => msg,
+                        _ => Message::InPane(pane, Box::new(msg)),
+                    })
+            })
+    }
+
+    pub(crate) fn pane_view(
+        &self,
+        pane: Pane,
+        selected: usize,
+        focused: bool,
+    ) -> Element<'_, Message> {
         let mut tabs = row![].height(T.sizes.panel_header).align_y(Center);
-        for (index, tab) in self.tabs.iter().enumerate().filter(|_| !self.read_only) {
-            let active = index == self.active;
+        for (index, tab) in self.tabs.iter().enumerate().filter(|(index, _)| {
+            !self.read_only
+                && !self.external_tabs
+                && self.splits.show_tab(*index, selected, self.active)
+        }) {
+            let active = index == selected;
             let basename = tab.name.rsplit('/').next().unwrap_or(&tab.name);
             let duplicate =
                 self.tabs.iter().enumerate().any(|(i, other)| {
@@ -1485,13 +1707,15 @@ impl Editor {
                 )
                 .padding([0., U * 3.])
                 .center_y(T.sizes.panel_header - U / 2.),
-                tab_underline(active)
+                tab_underline(active && focused)
             ]
             .width(Length::Shrink);
-            let select = button(label)
-                .padding(0)
-                .style(tab_style(active))
-                .on_press(Message::Select(index));
+            let select = splits::tab(
+                button(label).padding(0).style(tab_style(active)),
+                pane,
+                index,
+                Message::Layout,
+            );
             tabs = if basename != tab.name && !duplicate {
                 tabs.push(tooltip(
                     select,
@@ -1502,17 +1726,26 @@ impl Editor {
                 tabs.push(select)
             };
         }
-        let tab = &self.tabs[self.active];
+        let tab = &self.tabs[selected];
         let diagnostics = &tab.decorations.diagnostics;
         let diff_count = tab.decorations.diffs.len();
         let show_diff_btn = diff_count > 0 || tab.show_diff;
-        let show_resolved_btn = self.has_interpolations() || tab.show_resolved;
-        if !self.read_only {
-            tabs = tabs.push(Space::new().width(Fill));
-        }
-        let yaml =
-            !self.read_only && !self.external_tabs && self.active == 0 && self.yaml.started();
-        let completing = yaml && self.yaml.active();
+        let show_resolved_btn = (tab.syntax.language() == Language::Yaml
+            && dockyard_editor::has_interpolations(&tab.source))
+            || tab.show_resolved;
+        // In a narrow split the controls must not squeeze the file tabs out
+        // of the row. Scroll the whole row together in that case.
+        let mut tabs = if self.splits.multiple() {
+            tabs
+        } else {
+            let files = scrollable(tabs)
+                .direction(scrollable::Direction::Horizontal(Default::default()))
+                .width(Fill)
+                .height(T.sizes.panel_header);
+            row![files].height(T.sizes.panel_header).align_y(Center)
+        };
+        let yaml = !self.read_only && !self.external_tabs && selected == 0 && self.yaml.started();
+        let completing = focused && yaml && self.yaml.active();
         if yaml {
             tabs = tabs.push(self.yaml.control());
         }
@@ -1583,14 +1816,27 @@ impl Editor {
         let tabs: Element<'_, Message> = if self.external_tabs || self.read_only {
             // Remote files keep one outer stack tab row; never add a second bar here.
             Space::new().height(0).into()
+        } else if self.splits.multiple() {
+            column![
+                scrollable(tabs)
+                    .direction(scrollable::Direction::Horizontal(Default::default()))
+                    .width(Fill)
+                    .height(T.sizes.panel_header),
+                h_divider()
+            ]
+            .into()
         } else {
             column![tabs, h_divider()].into()
         };
         let read_only = self.read_only;
-        let hover_open = self.hover.is_open();
-        let hovered_range = self.hover.highlighted_range(self.active);
+        let hover_open = focused && self.hover.is_open();
+        let hovered_range = focused
+            .then(|| self.hover.highlighted_range(selected))
+            .flatten();
         let editor = responsive(move |size| {
-            tab.viewport.set(size);
+            if focused || selected != self.active {
+                tab.viewport.set(size);
+            }
             let columns = tab
                 .source
                 .lines()
@@ -1608,8 +1854,9 @@ impl Editor {
             let width = size.width.max(GUTTER + PAD * 2. + CELL * columns as f32);
             // The scrollable owns both axes. Paint annotations over the unwrapped
             // document so that text, hit testing and warnings scroll together.
-            let input = text_editor(&tab.content)
-                .id(INPUT_ID)
+            let input = text_editor(&tab.content);
+            let input = if focused { input.id(INPUT_ID) } else { input };
+            let input = input
                 .width(width)
                 .wrapping(text::Wrapping::None)
                 .padding(iced::Padding::new(PAD).left(GUTTER))
@@ -1643,7 +1890,7 @@ impl Editor {
                     })
                 })
                 .on_action(Message::Action);
-            let doc_key = (self.id, self.active);
+            let doc_key = (self.id, selected);
             let layer = canvas(overlay::Overlay {
                 doc_key,
                 source: &tab.source,
@@ -1658,14 +1905,26 @@ impl Editor {
                     horizontal: Default::default(),
                     vertical: Default::default(),
                 })
-                .id(SCROLL_ID)
                 .width(Fill)
                 .height(Fill)
-                .on_scroll(|v| Message::Scrolled(v.absolute_offset()));
+                .on_scroll(move |v| {
+                    if focused {
+                        Message::Scrolled(v.absolute_offset())
+                    } else {
+                        Message::BackgroundScroll(selected, v.absolute_offset())
+                    }
+                });
+            let scroll_view = if focused {
+                scroll_view.id(SCROLL_ID)
+            } else {
+                scroll_view
+            };
             // Always keep the same 2-child stack structure so Scrollable & Canvas preserve widget state.
-            let overlay_layer: Element<'_, Message> = if let Some(panel) = &self.tags_panel {
+            let overlay_layer: Element<'_, Message> = if !focused {
+                Space::new().into()
+            } else if let Some(panel) = &self.tags_panel {
                 panel.view(size, read_only)
-            } else if let Some(popup) = self.hover.view(self.active, size, tab.scroll, read_only) {
+            } else if let Some(popup) = self.hover.view(selected, size, tab.scroll, read_only) {
                 popup
             } else {
                 Space::new().width(0).height(0).into()
@@ -1797,12 +2056,22 @@ impl Editor {
             code_body
         };
         body = body.push(h_divider()).push(footer).height(Fill);
-        container(body)
-            .width(Length::FillPortion(2))
+        let body: Element<'_, Message> = container(body)
+            .width(Fill)
             .height(Fill)
             .clip(true)
             .style(|_| container::Style::default().background(color(T.bg.panel)))
-            .into()
+            .into();
+        if focused {
+            body
+        } else {
+            body.map(|msg| match msg {
+                Message::HoverAt { .. } | Message::HoverLeaveCode | Message::HoverDismiss => {
+                    Message::HoverNoop
+                }
+                other => other,
+            })
+        }
     }
 }
 
@@ -2146,6 +2415,7 @@ fn resolved_view<'a>(tab: &'a Tab, env: &'a dockyard_editor::EnvMap) -> Element<
         inlays: Vec::new(),
         diagnostics: Vec::new(),
         diffs: Vec::new(),
+        image_watches: Vec::new(),
     };
     let Some(cache) = &tab.resolved else {
         return container(
@@ -2606,6 +2876,7 @@ mod tests {
                     newer_versions: vec!["7.4.3".into(), "8.0.0".into()],
                     all_tags: Vec::new(),
                     closest_version: None,
+                    remote_tag: None,
                     note: None,
                 }),
             ),
@@ -2703,8 +2974,9 @@ mod tests {
             quote: None,
             editable: true,
             env_target: None,
+            local_context: None,
         };
-        let _ = editor.update(Message::OpenImageTags(query), &store, &backend);
+        let _ = editor.update(Message::OpenImageTags(Box::new(query)), &store, &backend);
         assert!(editor.tags_open());
         assert!(!editor.hover_open());
 
@@ -2745,6 +3017,7 @@ mod tests {
                         },
                     ],
                     closest_version: None,
+                    remote_tag: None,
                     note: None,
                 }),
             ),
@@ -2948,8 +3221,9 @@ mod tests {
                 line: 1,
                 whole_image: true,
             }),
+            local_context: None,
         };
-        let _ = editor.update(Message::OpenImageTags(query), &store, &backend);
+        let _ = editor.update(Message::OpenImageTags(Box::new(query)), &store, &backend);
         let _ = editor.update(
             Message::ImageVersions(
                 "ghcr.io/bookorbit/bookorbit:v1.3.1".into(),
@@ -2962,6 +3236,7 @@ mod tests {
                     newer_versions: vec!["v1.4.0".into()],
                     all_tags: Vec::new(),
                     closest_version: None,
+                    remote_tag: None,
                     note: None,
                 }),
             ),
@@ -3035,6 +3310,158 @@ mod tests {
             editor.tabs[1]
                 .source
                 .contains("API_IMAGE=shop/api:1.14.5 # comment")
+        );
+    }
+
+    #[test]
+    fn latest_image_watch_adds_status_inlay_without_clobbering_virtual_inlays() {
+        use dockyard_core::{BackendEvent, Health, ResourceSnapshot};
+        use dockyard_editor::{
+            ClosestVersion, ImageUpdateInfo, ImageUpdateStatus, InlayKind, RemoteTagStatus,
+            VersionMatchKind,
+        };
+
+        let store = Store::new(Default::default());
+        let backend = BackendId("docker:local".into());
+        let proj_id = ResourceId::new(&backend, ResourceKind::ComposeProject, "mystack");
+        let svc_id = ResourceId::new(&backend, ResourceKind::ComposeService, "mystack/web");
+        let cont_id = ResourceId::new(&backend, ResourceKind::Container, "c1");
+        store.apply(BackendEvent::Upsert(ResourceSnapshot {
+            id: proj_id.clone(),
+            parent: None,
+            name: "mystack".into(),
+            health: Health::Running,
+            labels: Default::default(),
+            detail: serde_json::json!({}),
+        }));
+        store.apply(BackendEvent::Upsert(ResourceSnapshot {
+            id: svc_id.clone(),
+            parent: Some(proj_id),
+            name: "web".into(),
+            health: Health::Running,
+            labels: Default::default(),
+            detail: serde_json::json!({"image": "nginx:latest"}),
+        }));
+        store.apply(BackendEvent::Upsert(ResourceSnapshot {
+            id: cont_id,
+            parent: Some(svc_id),
+            name: "mystack-web-1".into(),
+            health: Health::Running,
+            labels: Default::default(),
+            detail: serde_json::json!({
+                "image": "nginx:latest",
+                "image_digest": "sha256:old1234567890ab",
+            }),
+        }));
+
+        let compose = concat!(
+            "name: mystack\n",
+            "services:\n",
+            "  web:\n",
+            "    image: nginx:latest\n",
+            "  envapp:\n",
+            "    image: ${ENV_IMG}\n",
+        );
+        let dotenv = "ENV_IMG=nginx:latest\n";
+        let mut editor = Editor::compose_files(
+            vec![
+                ("compose.yaml".into(), compose.into()),
+                (".env".into(), dotenv.into()),
+            ],
+            vec![Arc::new(dockyard_compose::DemoServices)],
+        );
+        editor.refresh(&store, &backend);
+
+        assert_eq!(editor.tabs[0].decorations.image_watches.len(), 2);
+        let web_watch = &editor.tabs[0].decorations.image_watches[0];
+        let web_key = dockyard_editor::image_cache_key(
+            &web_watch.image_ref,
+            web_watch.local_context.as_ref(),
+        );
+        let env_watch = &editor.tabs[0].decorations.image_watches[1];
+        let env_key = dockyard_editor::image_cache_key(
+            &env_watch.image_ref,
+            env_watch.local_context.as_ref(),
+        );
+        let env_line = env_watch.line;
+
+        let _ = editor.update(
+            Message::ImageVersions(
+                web_key,
+                Box::new(ImageUpdateInfo {
+                    status: ImageUpdateStatus::UpdateAvailable,
+                    registry: "docker.io".into(),
+                    repository: "nginx".into(),
+                    current_tag: "latest".into(),
+                    recommended: Some("1.27.4".into()),
+                    newer_versions: vec!["1.27.4".into()],
+                    all_tags: Vec::new(),
+                    closest_version: Some(ClosestVersion {
+                        tag: "1.26.3".into(),
+                        kind: VersionMatchKind::BuildDate,
+                        reason: "Built 3d before running image".into(),
+                        previous: None,
+                        next: Some("1.27.4".into()),
+                        image_created: None,
+                        revision: None,
+                    }),
+                    remote_tag: Some(RemoteTagStatus {
+                        tag: "latest".into(),
+                        remote_digest: Some("sha256:new".into()),
+                        remote_updated: None,
+                        remote_version: Some("1.27.4".into()),
+                        update_available: Some(true),
+                    }),
+                    note: None,
+                }),
+            ),
+            &store,
+            &backend,
+        );
+        let _ = editor.update(
+            Message::ImageVersions(
+                env_key,
+                Box::new(ImageUpdateInfo {
+                    status: ImageUpdateStatus::UpToDate,
+                    registry: "docker.io".into(),
+                    repository: "nginx".into(),
+                    current_tag: "latest".into(),
+                    recommended: Some("1.27.4".into()),
+                    newer_versions: Vec::new(),
+                    all_tags: Vec::new(),
+                    closest_version: None,
+                    remote_tag: Some(RemoteTagStatus {
+                        tag: "latest".into(),
+                        remote_digest: Some("sha256:new".into()),
+                        remote_updated: None,
+                        remote_version: Some("1.27.4".into()),
+                        update_available: Some(false),
+                    }),
+                    note: None,
+                }),
+            ),
+            &store,
+            &backend,
+        );
+
+        assert!(editor.tabs[0].decorations.inlays.iter().any(|i| {
+            i.line == 3
+                && i.text == "~1.26.3 · update → 1.27.4"
+                && i.kind == InlayKind::Status(dockyard_core::HealthClass::Warn)
+        }));
+        assert!(editor.tabs[0].decorations.inlays.iter().any(|i| {
+            i.line == env_line
+                && i.text == "→ nginx:latest"
+                && i.kind == InlayKind::VirtualValue { unresolved: false }
+        }));
+        assert_eq!(
+            editor.tabs[0]
+                .decorations
+                .inlays
+                .iter()
+                .filter(|i| i.line == env_line)
+                .count(),
+            1
         );
     }
 }

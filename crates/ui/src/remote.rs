@@ -1,5 +1,6 @@
 //! SSH stack editors are separate from the local `--compose` workspace.
 //! They behave like preview tabs until pinned or edited: one replaceable tab, any number of pinned ones.
+use crate::editor::splits;
 use crate::{
     T, color, compose, editor, font_ui_medium, ghost_button_style, h_divider, link_button_style,
     shell::DockerActions, tooltip_box,
@@ -8,8 +9,10 @@ use dockyard_core::{
     Command, CommandEnvelope, CommandId, ComposeWrite, ConnState, ResourceId, ResourceKind, Store,
 };
 use dockyard_editor::Provider;
+use iced::widget::pane_grid::Pane;
+type FileKey = (CommandId, usize);
 use iced::{
-    Element, Fill, Length, Task,
+    Element, Fill, Task,
     widget::{button, column, container, row, scrollable, text, tooltip},
 };
 use std::sync::Arc;
@@ -27,6 +30,8 @@ const U: f32 = T.sizes.unit;
 
 #[derive(Clone, Debug)]
 pub(crate) enum Message {
+    Layout(splits::Event<FileKey>),
+    InPane(Pane, Box<Message>),
     Editor(CommandId, editor::Message),
     /// Activates a stack that has no files yet.
     Activate(usize),
@@ -42,6 +47,7 @@ pub(crate) struct Preview {
     provider: ProviderFor,
     production: bool,
     tabs: Vec<Project>,
+    splits: splits::Grid<FileKey>,
     active: Option<usize>,
     clock: u64,
     last_click: Option<(CommandId, std::time::Instant)>,
@@ -96,6 +102,7 @@ impl Preview {
             provider,
             production: false,
             tabs: vec![],
+            splits: Default::default(),
             active: None,
             clock: 0,
             last_click: None,
@@ -353,19 +360,46 @@ impl Preview {
         Some((msg, task.map(move |m| Message::Editor(request, m))))
     }
 
+    pub(crate) fn image_lookup_with_context(
+        &self,
+    ) -> Option<dockyard_editor::ImageContextLookupFn> {
+        self.current()
+            .and_then(|p| p.editor.as_ref())
+            .and_then(editor::Editor::image_lookup_with_context)
+    }
+
+    pub(crate) fn check_latest_images(&mut self) -> Task<Message> {
+        let Some(index) = self.active else {
+            return Task::none();
+        };
+        let Some(p) = self.tabs.get_mut(index) else {
+            return Task::none();
+        };
+        let Some(editor) = p.editor.as_mut() else {
+            return Task::none();
+        };
+        let request = p.request;
+        editor
+            .check_latest_images()
+            .map(move |m| Message::Editor(request, m))
+    }
+
     pub(crate) fn open_standalone_image_tags(
         &mut self,
         image_ref: String,
+        local_context: Option<dockyard_editor::LocalImageContext>,
         store: &Store,
     ) -> Option<Task<Message>> {
         let index = self.active?;
         let p = self.tabs.get_mut(index)?;
         let request = p.request;
         let backend = p.id.backend.clone();
-        let task = p
-            .editor
-            .as_mut()?
-            .open_standalone_image_tags(image_ref, store, &backend);
+        let task = p.editor.as_mut()?.open_standalone_image_tags(
+            image_ref,
+            local_context,
+            store,
+            &backend,
+        );
         Some(task.map(move |m| Message::Editor(request, m)))
     }
 
@@ -496,7 +530,9 @@ impl Preview {
         if index >= self.tabs.len() {
             return;
         }
-        store.forget_compose(self.tabs.remove(index).request);
+        let removed = self.tabs.remove(index).request;
+        self.splits.forget(|(id, _)| id == removed);
+        store.forget_compose(removed);
         match self.active {
             Some(a) if a == index => {
                 self.active = None;
@@ -521,6 +557,7 @@ impl Preview {
         p.version = version;
         p.stale = None;
         p.errors.clear();
+        self.splits.forget(|(id, _)| id == p.request);
         p.request = crate::next_command_id();
         store.watch_compose(p.request);
         p.unsent = false;
@@ -583,6 +620,7 @@ impl Preview {
             },
         };
         let index = if let Some(i) = self.tabs.iter().position(|p| !p.pinned) {
+            self.splits.forget(|(id, _)| id == self.tabs[i].request);
             store.forget_compose(self.tabs[i].request);
             self.tabs[i] = tab;
             i
@@ -680,8 +718,61 @@ impl Preview {
         focus
     }
 
+    fn current_file(&self) -> Option<FileKey> {
+        let p = self.current()?;
+        Some((
+            p.request,
+            p.editor.as_ref().map_or(0, editor::Editor::active_tab),
+        ))
+    }
+
+    fn layout_event(&mut self, event: splits::Event<FileKey>, store: &Store) -> Task<Message> {
+        let Some(current) = self.current_file() else {
+            return Task::none();
+        };
+        let alternate = if let splits::Event::Split(_, key, _) = event {
+            for project in &mut self.tabs {
+                if project.request == current.0 || project.request == key.0 {
+                    project.pinned = true;
+                }
+            }
+            let files = self
+                .tabs
+                .iter()
+                .flat_map(|p| (0..p.baselines.len()).map(move |i| (p.request, i)));
+            self.splits.alternate(current, key, files)
+        } else {
+            None
+        };
+        let Some((request, file)) = self.splits.update(event, current, alternate) else {
+            return Task::none();
+        };
+        let Some(i) = self.tabs.iter().position(|p| p.request == request) else {
+            return Task::none();
+        };
+        if matches!(event, splits::Event::Click) {
+            return self.update(Message::Tab(i, file), store).1;
+        }
+        self.activate(i);
+        if let Some(editor) = &mut self.tabs[i].editor {
+            editor.activate_file(file);
+            return Task::batch([
+                editor
+                    .scroll_to_active()
+                    .map(move |msg| Message::Editor(request, msg)),
+                iced::widget::operation::focus(editor::INPUT_ID),
+            ]);
+        }
+        Task::none()
+    }
+
     pub fn update(&mut self, msg: Message, store: &Store) -> (Option<ResourceId>, Task<Message>) {
         match msg {
+            Message::Layout(event) => return (None, self.layout_event(event, store)),
+            Message::InPane(pane, inner) => {
+                let _ = self.layout_event(splits::Event::Focus(pane), store);
+                return self.update(*inner, store);
+            }
             Message::Activate(i) => {
                 self.click(i);
                 if let Some(p) = self.tabs.get(i)
@@ -745,15 +836,28 @@ impl Preview {
 
     /// One tab per file of every stack, in stack order. A stack without files yet gets a
     /// single placeholder tab so it can still be activated and closed.
-    fn strip(&self, store: &Store) -> Element<'_, Message> {
+    fn strip(
+        &self,
+        store: &Store,
+        pane: Pane,
+        selected: FileKey,
+        focused: bool,
+    ) -> Element<'_, Message> {
         let mut tabs = row![].align_y(iced::Alignment::Center);
+        let focused_file = self.current_file().unwrap_or(selected);
         for (index, p) in self.tabs.iter().enumerate() {
-            let stack_active = self.active == Some(index);
+            let stack_active = selected.0 == p.request;
             let names = p.editor.as_ref().map(editor::Editor::tab_names);
             let names = names.unwrap_or_default();
-            let current = p.editor.as_ref().map_or(0, editor::Editor::active_tab);
+            let current = selected.1;
             let files = names.len().max(1);
             for file in 0..files {
+                if !self
+                    .splits
+                    .show_tab((p.request, file), selected, focused_file)
+                {
+                    continue;
+                }
                 let active = stack_active && file == current;
                 let name = names.get(file).map(|n| {
                     let base = n.rsplit('/').next().unwrap_or(n);
@@ -795,14 +899,14 @@ impl Preview {
                         .center_y(T.sizes.panel_header - U / 2.),
                 )
                 .padding(0)
-                .style(editor::tab_style(active))
-                .on_press(if name.is_some() {
-                    Message::Tab(index, file)
+                .style(editor::tab_style(active));
+                let select = if name.is_some() {
+                    splits::tab(select, pane, (p.request, file), Message::Layout)
                 } else {
-                    Message::Activate(index)
-                });
+                    select.on_press(Message::Activate(index)).into()
+                };
                 let select: Element<'_, Message> = if p.pinned {
-                    select.into()
+                    select
                 } else {
                     tooltip(
                         select,
@@ -831,7 +935,7 @@ impl Preview {
                 tabs = tabs.push(
                     container(column![
                         row![select, close].align_y(iced::Alignment::Center),
-                        editor::tab_underline(active)
+                        editor::tab_underline(active && focused)
                     ])
                     .style(move |_| {
                         container::Style::default().background(color(if active {
@@ -844,7 +948,7 @@ impl Preview {
             }
         }
         let mut controls = row![].spacing(U * 1.5).align_y(iced::Alignment::Center);
-        if let (Some(index), Some(p)) = (self.active, self.current()) {
+        if focused && let (Some(index), Some(p)) = (self.active, self.current()) {
             if let Some(editor) = &p.editor {
                 if editor.has_interpolations() || editor.showing_resolved() {
                     let showing_resolved = editor.showing_resolved();
@@ -939,24 +1043,61 @@ impl Preview {
                 tooltip::Position::Bottom,
             ));
         }
-        column![
+        let controls = container(controls).padding([0., U * 2.]);
+        let strip: Element<'_, Message> = if self.splits.multiple() {
+            scrollable(tabs.push(controls).height(T.sizes.panel_header))
+                .direction(scrollable::Direction::Horizontal(Default::default()))
+                .width(Fill)
+                .height(T.sizes.panel_header)
+                .into()
+        } else {
             row![
                 scrollable(tabs)
                     .direction(scrollable::Direction::Horizontal(Default::default()))
                     .width(Fill),
-                container(controls).padding([0., U * 2.])
+                controls
             ]
             .height(T.sizes.panel_header)
-            .align_y(iced::Alignment::Center),
-            h_divider(),
-        ]
-        .into()
+            .align_y(iced::Alignment::Center)
+            .into()
+        };
+        column![strip, h_divider()].into()
     }
 
     pub fn view(&self, store: &Store) -> Option<Element<'_, Message>> {
-        let p = self.current()?;
-        let mut panel = column![self.strip(store)]
-            .width(Length::FillPortion(2))
+        let current = self.current_file()?;
+        Some(
+            self.splits
+                .view(current, Message::Layout, |pane, key, focused| {
+                    let p = self
+                        .tabs
+                        .iter()
+                        .find(|p| p.request == key.0)
+                        .expect("split references an open stack");
+                    self.pane_view(store, p, pane, key, focused)
+                        .map(move |msg| match msg {
+                            Message::Layout(_)
+                            | Message::Editor(
+                                _,
+                                editor::Message::BackgroundScroll(..) | editor::Message::HoverNoop,
+                            ) => msg,
+                            _ if focused => msg,
+                            _ => Message::InPane(pane, Box::new(msg)),
+                        })
+                }),
+        )
+    }
+
+    fn pane_view<'a>(
+        &'a self,
+        store: &Store,
+        p: &'a Project,
+        pane: Pane,
+        key: FileKey,
+        focused: bool,
+    ) -> Element<'a, Message> {
+        let mut panel = column![self.strip(store, pane, key, focused)]
+            .width(Fill)
             .height(Fill);
         if let Some(stale) = &p.stale {
             panel = panel
@@ -1014,9 +1155,13 @@ impl Preview {
         }
         if let Some(editor) = &p.editor {
             let request = p.request;
-            panel = panel.push(editor.view().map(move |m| Message::Editor(request, m)));
+            panel = panel.push(
+                editor
+                    .pane_view(pane, key.1, focused)
+                    .map(move |m| Message::Editor(request, m)),
+            );
         }
-        Some(panel.into())
+        panel.into()
     }
 }
 
@@ -1284,6 +1429,50 @@ mod tests {
         assert_eq!(f.preview.tabs.len(), MAX_TABS);
         assert!(f.preview.tabs.iter().all(|p| p.id != ids[0]));
         assert_eq!(f.preview.current().unwrap().id, ids[10]);
+    }
+
+    #[test]
+    fn splits_keep_remote_stacks_pinned_and_route_edits_to_their_own_request() {
+        use iced::widget::{
+            pane_grid::Edge,
+            text_editor::{Action, Edit},
+        };
+        let mut f = fixture();
+        let other = f.add_project("other");
+        let _ = f.preview.select(&f.store, &f.project);
+        let first = f.rx.try_recv().unwrap().id;
+        f.answer(first);
+        f.send(Message::Pin(0));
+        let _ = f.preview.select(&f.store, &other);
+        let second = f.rx.try_recv().unwrap().id;
+        f.answer(second);
+        let left = f.preview.splits.focus;
+        f.send(Message::Layout(splits::Event::Split(
+            left,
+            (first, 0),
+            Edge::Right,
+        )));
+        assert_eq!(f.preview.current_file(), Some((first, 0)));
+        assert!(f.preview.tabs.iter().all(|p| p.pinned));
+        f.send(Message::InPane(
+            left,
+            Box::new(Message::Editor(
+                second,
+                editor::Message::Action(Action::Edit(Edit::Insert('x'))),
+            )),
+        ));
+        assert_eq!(f.preview.current_file(), Some((second, 0)));
+        assert!(f.preview.tabs[1].editor.as_ref().unwrap().active_dirty());
+        assert!(!f.preview.tabs[0].editor.as_ref().unwrap().active_dirty());
+        f.send(Message::Editor(second, editor::Message::Save));
+        let Command::WriteCompose(write) = f.rx.try_recv().unwrap().cmd else {
+            panic!("expected a save for the focused pane");
+        };
+        assert_eq!(write.project, other);
+        assert!(write.content.starts_with('x'));
+        f.send(Message::Close(0));
+        assert!(f.preview.view(&f.store).is_some());
+        assert_eq!(f.preview.current_file(), Some((second, 0)));
     }
 
     #[test]
@@ -1615,6 +1804,7 @@ mod tests {
                     newer_versions: vec!["7.4.3".into()],
                     all_tags: Vec::new(),
                     closest_version: None,
+                    remote_tag: None,
                     note: None,
                 }),
             ),

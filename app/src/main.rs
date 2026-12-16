@@ -138,6 +138,11 @@ fn run(options: options::Options) -> Result<()> {
         connections: booted.connection_host,
         stacks: Some(booted.stack_host),
         security: Some(booted.security_host),
+        image_lookup: Some(if options.fake {
+            dockyard_compose::registry::fake_lookup_with_context()
+        } else {
+            dockyard_compose::registry::live_lookup_with_context()
+        }),
     })
     .context("opening Dockyard")
 }

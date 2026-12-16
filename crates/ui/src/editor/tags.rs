@@ -229,7 +229,9 @@ impl TagsPanel {
             ImageUpdateStatus::Loading => ("Checking…", T.text.secondary),
             ImageUpdateStatus::UpToDate => ("Up to date", T.status.ok),
             ImageUpdateStatus::UpdateAvailable => {
-                if self.info.closest_version.is_some() {
+                if self.info.remote_tag.is_some() {
+                    ("Update available", T.status.warn)
+                } else if self.info.closest_version.is_some() {
                     ("Closest version", T.text.link_on_panel)
                 } else {
                     ("Update available", T.status.warn)
@@ -303,6 +305,8 @@ impl TagsPanel {
         {
             let label = if let Some(env_target) = &self.query.env_target {
                 format!("Update {} to {rec}", env_target.var_name)
+            } else if self.info.remote_tag.is_some() {
+                format!("Pin to {rec}")
             } else if self.info.closest_version.is_some() {
                 format!("Switch to {rec}")
             } else {
@@ -321,6 +325,35 @@ impl TagsPanel {
                     .color(color(T.text.muted)),
             );
         }
+        if let Some(rt) = &self.info.remote_tag {
+            let (rt_label, rt_bg, rt_fg) = match rt.update_available {
+                Some(true) => (
+                    match &rt.remote_version {
+                        Some(rv) => format!("Remote :{} → {rv}", rt.tag),
+                        None => format!("Newer :{} available", rt.tag),
+                    },
+                    T.bg.warn,
+                    T.text.warn_card_title,
+                ),
+                Some(false) => (
+                    match &rt.remote_version {
+                        Some(rv) => format!("Matches remote :{} ({rv})", rt.tag),
+                        None => format!("Matches remote :{}", rt.tag),
+                    },
+                    T.bg.ok,
+                    T.status.ok,
+                ),
+                None => (
+                    match &rt.remote_version {
+                        Some(rv) => format!("Remote :{} → {rv}", rt.tag),
+                        None => format!("Remote :{}", rt.tag),
+                    },
+                    T.bg.panel,
+                    T.text.secondary,
+                ),
+            };
+            summary_row = summary_row.push(pill_badge(&rt_label, rt_bg, rt_fg));
+        }
         if let Some(closest) = &self.info.closest_version {
             let (kind_label, kind_bg, kind_fg) = match closest.kind {
                 VersionMatchKind::ExactDigest => ("Exact match", T.bg.ok, T.status.ok),
@@ -336,18 +369,35 @@ impl TagsPanel {
             if let Some(next) = &closest.next {
                 detail.push_str(&format!(" · Next: {next}"));
             }
-            summary_row = summary_row.push(
-                row![
-                    pill_badge(kind_label, kind_bg, kind_fg),
-                    text(detail)
-                        .size(11.0)
-                        .color(color(T.text.muted))
-                        .wrapping(text::Wrapping::WordOrGlyph),
-                ]
-                .spacing(U)
-                .align_y(Alignment::Center),
-            );
+            if self.info.remote_tag.is_some() {
+                summary_row = summary_row.push(
+                    row![
+                        text("Running:").size(11.0).color(color(T.text.muted)),
+                        pill_badge(&closest.tag, T.bg.editor, T.text.primary),
+                        pill_badge(kind_label, kind_bg, kind_fg),
+                        text(detail)
+                            .size(11.0)
+                            .color(color(T.text.muted))
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    ]
+                    .spacing(U)
+                    .align_y(Alignment::Center),
+                );
+            } else {
+                summary_row = summary_row.push(
+                    row![
+                        pill_badge(kind_label, kind_bg, kind_fg),
+                        text(detail)
+                            .size(11.0)
+                            .color(color(T.text.muted))
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    ]
+                    .spacing(U)
+                    .align_y(Alignment::Center),
+                );
+            }
         } else if self.query.can_apply()
+            && self.info.remote_tag.is_none()
             && let Some(note) = &self.info.note
         {
             summary_row = summary_row.push(
@@ -665,6 +715,14 @@ impl TagsPanel {
                 TagCategory::Recommended => {
                     let badge = if self
                         .info
+                        .remote_tag
+                        .as_ref()
+                        .and_then(|rt| rt.remote_version.as_deref())
+                        == Some(entry.tag.as_str())
+                    {
+                        "Remote :latest"
+                    } else if self
+                        .info
                         .closest_version
                         .as_ref()
                         .is_some_and(|c| c.tag == entry.tag)
@@ -685,6 +743,17 @@ impl TagsPanel {
                     r = r.push(pill_badge("Channel", T.bg.panel, T.text.secondary));
                 }
                 TagCategory::Stable => {}
+            }
+            if self.info.remote_tag.is_some()
+                && let Some(closest) = &self.info.closest_version
+                && closest.tag == entry.tag
+            {
+                let label = if closest.kind == VersionMatchKind::BuildDate {
+                    "≈ Running"
+                } else {
+                    "Running"
+                };
+                r = r.push(pill_badge(label, T.bg.ok, T.status.ok));
             }
             if *is_local {
                 r = r.push(pill_badge("Local", T.bg.selection, T.text.secondary));
@@ -1025,6 +1094,7 @@ mod tests {
             quote: None,
             editable: true,
             env_target: None,
+            local_context: None,
         };
         let info = ImageUpdateInfo {
             status: ImageUpdateStatus::UpdateAvailable,
@@ -1084,6 +1154,7 @@ mod tests {
                 },
             ],
             closest_version: None,
+            remote_tag: None,
             note: None,
         };
         TagsPanel::new(0, query, "redis:7.4".into(), info, local_tags)
@@ -1158,5 +1229,88 @@ mod tests {
         assert!(tags.contains("7.4"));
         assert!(tags.contains("7.4.3"));
         assert!(tags.contains("latest"));
+    }
+
+    #[test]
+    fn renders_latest_tags_panel_with_running_closest_and_newer_filter() {
+        use dockyard_editor::{ClosestVersion, RemoteTagStatus};
+
+        let query = ImageQuery {
+            image_ref: "nginx:latest".into(),
+            value_range: 0..12,
+            quote: None,
+            editable: true,
+            env_target: None,
+            local_context: None,
+        };
+        let info = ImageUpdateInfo {
+            status: ImageUpdateStatus::UpdateAvailable,
+            registry: "docker.io".into(),
+            repository: "nginx".into(),
+            current_tag: "latest".into(),
+            recommended: Some("1.27.4".into()),
+            newer_versions: vec!["1.27.4".into(), "1.27.3".into()],
+            all_tags: vec![
+                ImageTagEntry {
+                    tag: "1.27.4".into(),
+                    category: TagCategory::Recommended,
+                    variant: None,
+                    major: Some(1),
+                    updated: None,
+                    size_bytes: None,
+                },
+                ImageTagEntry {
+                    tag: "1.27.3".into(),
+                    category: TagCategory::Newer,
+                    variant: None,
+                    major: Some(1),
+                    updated: None,
+                    size_bytes: None,
+                },
+                ImageTagEntry {
+                    tag: "1.26.3".into(),
+                    category: TagCategory::Stable,
+                    variant: None,
+                    major: Some(1),
+                    updated: None,
+                    size_bytes: None,
+                },
+                ImageTagEntry {
+                    tag: "latest".into(),
+                    category: TagCategory::Current,
+                    variant: None,
+                    major: None,
+                    updated: None,
+                    size_bytes: None,
+                },
+            ],
+            closest_version: Some(ClosestVersion {
+                tag: "1.26.3".into(),
+                kind: VersionMatchKind::BuildDate,
+                reason: "Built 3d before running image".into(),
+                previous: None,
+                next: Some("1.27.3".into()),
+                image_created: None,
+                revision: None,
+            }),
+            remote_tag: Some(RemoteTagStatus {
+                tag: "latest".into(),
+                remote_digest: Some("sha256:newlatest".into()),
+                remote_updated: None,
+                remote_version: Some("1.27.4".into()),
+                update_available: Some(true),
+            }),
+            note: None,
+        };
+        let mut panel = TagsPanel::new(0, query, "nginx:latest".into(), info, HashSet::new());
+        panel.category = CategoryFilter::Newer;
+        let newer: Vec<String> = panel
+            .filtered_entries()
+            .into_iter()
+            .map(|(e, _)| e.tag)
+            .collect();
+        assert_eq!(newer, ["1.27.4", "1.27.3"]);
+        panel.category = CategoryFilter::All;
+        let _element = panel.view(Size::new(900.0, 700.0), false);
     }
 }

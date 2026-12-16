@@ -8,6 +8,26 @@ but with Dockyard's own name and icon. Do not use JetBrains logos or trademarks.
 The sections below this summary describe the target design. Use the Phase 2 checklist in
 [WORKPLAN.md](WORKPLAN.md#phase-2-docker-usability-first) for implementation status.
 
+- Drag the divider beside the left panel, beside the Inspector or above the bottom panel
+  to resize it. Hovering highlights the divider and changes the cursor. Panel sizes are
+  remembered for the session and constrained by the available window space. In compact
+  mode the Inspector shares the editor area and has no separate divider.
+- Drag a Logs, Security, Problems, Host Terminal, Compose output or terminal tab by its name.
+  Drop on the left, right or top edge to dock it. Drop on either half of the bottom
+  panel to split it beside the other tools. To undo a split, drag its tab anywhere
+  onto the pane containing the main tab group or onto the bottom tab strip.
+  Drag outside the window to float the tab, or right-click the tab for placement actions.
+  Escape cancels the drag. Closing a floating window restores its previous position
+  when available. Moving a tool to an occupied edge returns the previous tool to the
+  bottom tabs. Positions last for the session.
+- On macOS, the native window controls share the toolbar row. Drag unused toolbar space
+  to move the window or double-click it to toggle maximization.
+- Right-click a local or SSH file tab and choose **Split Right** or **Split Down**.
+  Alternatively, drag the tab over a pane and release when the desired half is highlighted.
+  The top and bottom edges stack files vertically. The left and right sides put them side
+  by side. Repeat in any pane to nest splits, and drag the dividers to resize them.
+  Press Escape to cancel a drag. **Close Split** removes the pane and keeps the file,
+  unsaved changes and undo history available. Saving targets the focused file.
 - Choose an Engine at launch. The toolbar shows the endpoint. The left strip opens one left
   panel at a time: Services (Cmd/Ctrl+1), Images, Volumes and Networks each open their own
   titled panel with an active icon state. Clicking a different icon switches the single left
@@ -79,9 +99,14 @@ The sections below this summary describe the target design. Use the Phase 2 chec
   Exits older than 24 hours drop one severity step and show as "Exited 3 days ago". OOM and memory
   pressure cards link to the Compose `mem_limit` fix in the open editor tab.
 - The Problems panel (strip icon or the "Problems N" button in the Logs and terminal headers)
-  replaces the bottom output. It lists container findings of Warning or worse, errors first, then
+  opens in the bottom tab strip by default. It lists container findings of Warning or worse, errors first, then
   issues in the open Compose file. A row selects its container or jumps to the editor diagnostic.
   Logs returns to the output.
+- The **Host Terminal** bottom panel tab (left strip icon or `Cmd/Ctrl+8`, plus `Toggle Host Terminal`
+  in Search Everywhere) lazily starts an interactive PTY shell for the active host: a local login
+  shell for local engines (starting in the active local stack directory when present) or an `ssh -tt`
+  session for `ssh://` endpoints with a toolbar `Host` / `Local` toggle, `Clear`, and `Restart`/`Reconnect`
+  controls (or a simulated host shell in `--fake`).
 - The **Security** bottom panel tab (shield strip icon or `Cmd/Ctrl+5`, plus `Toggle Security`,
   `Scan active containers for vulnerabilities`, and `Scan <selection> for vulnerabilities` in
   Search Everywhere) performs on-demand, per-digest cached vulnerability scans over active
@@ -116,7 +141,7 @@ The sections below this summary describe the target design. Use the Phase 2 chec
   `Show in Compose`, `View live diff`, `Recreate <service>`, `Compose Up`/`Down` through
   confirmation, `Reload remote YAML`, `Expand`/`Collapse`, `Inspect` and `Copy …`). Arrow keys
   move, Enter activates, Esc or a click outside closes.
-- Cmd/Ctrl+1, 4, 5, 6 and 7 toggle Services, Logs, Security, Problems and the inspector. The Services
+- Cmd/Ctrl+1, 4, 5, 6, 7 and 8 toggle Services, Logs, Security, Problems, the inspector and the Host Terminal. The Services
   header adds All / Running / Issues status chips; the tree supports arrow-key navigation
   (Left/Right collapse and expand, Enter opens). Logs add an All / Warn / Error level filter;
   click a line to select it for Copy, double-click it (or Inspect) to open its container. Inspector fields can be
@@ -131,7 +156,13 @@ The sections below this summary describe the target design. Use the Phase 2 chec
   `Browse all N tags ↗` / `Browse tags…` in an image hover tooltip opens the modal Image Versions &
   Tags Overview panel (filterable by text, category, and variant; grouped by major track /
   Channels / Pre-release; merging local Docker tags; supporting `Refresh`, `Copy`, and one-click
-  `Use` tag updates with undo).
+  `Use` tag updates with undo). For `:latest` and implicit-latest images, Dockyard compares the
+  running container's local image digest against the remote `:latest` manifest and resolves the
+  running container's matching or closest release tag (via local co-tags, exact digest match, OCI
+  version labels, or build-date proximity), surfacing update availability and running-tag context
+  across Compose inline inlays, hover tooltips, the Tags modal (`Running` / `Remote :latest`
+  badges), the Container/Service Inspector `:latest` card (with `Pin to <tag>`, `Browse tags…`,
+  `Copy pull`, and `Refresh`), and Security update advice.
 - Compose diagnostics also flag host-port collisions (intra-file and against running containers),
   unpinned `:latest` or implicit-latest image tags, stale local image tags (`stale image` warning in
   the tree, inspector, Problems panel, and Compose editor when a running container uses an older

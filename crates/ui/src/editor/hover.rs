@@ -51,6 +51,7 @@ pub(super) struct HoverState {
     copied: Option<(String, Instant)>,
     image_cache: HashMap<String, (Instant, ImageUpdateInfo)>,
     image_in_flight: HashSet<String>,
+    image_failed: HashSet<String>,
 }
 
 impl HoverState {
@@ -200,18 +201,21 @@ impl HoverState {
         }
     }
 
-    pub fn on_image_versions(&mut self, image_ref: String, info: ImageUpdateInfo) {
-        self.image_in_flight.remove(&image_ref);
-        if info.status != ImageUpdateStatus::Unavailable {
+    pub fn on_image_versions(&mut self, cache_key: String, info: ImageUpdateInfo) {
+        self.image_in_flight.remove(&cache_key);
+        if info.status == ImageUpdateStatus::Unavailable {
+            self.image_failed.insert(cache_key.clone());
+        } else {
+            self.image_failed.remove(&cache_key);
             self.image_cache
-                .insert(image_ref.clone(), (Instant::now(), info.clone()));
+                .insert(cache_key.clone(), (Instant::now(), info.clone()));
         }
         if let Some(active) = &mut self.active
             && active
                 .info
                 .image_query
                 .as_ref()
-                .is_some_and(|q| q.image_ref == image_ref)
+                .is_some_and(|q| q.cache_key() == cache_key)
         {
             active.info.image_update = Some(info);
         }
@@ -239,7 +243,7 @@ impl HoverState {
                     .info
                     .image_query
                     .as_ref()
-                    .is_some_and(|old_q| old_q.image_ref == new_q.image_ref)
+                    .is_some_and(|old_q| old_q.cache_key() == new_q.cache_key())
             {
                 next.info.image_update = Some(prev);
             }
@@ -265,7 +269,7 @@ impl HoverState {
         let Some(query) = &info.image_query else {
             return;
         };
-        if let Some(cached) = self.cached_image(&query.image_ref) {
+        if let Some(cached) = self.cached_image(&query.cache_key()) {
             info.image_update = Some(cached);
         }
     }
@@ -277,51 +281,66 @@ impl HoverState {
             .map(|(_, info)| info.clone())
     }
 
-    pub fn invalidate_image(&mut self, key: &str) {
-        self.image_cache.remove(key);
+    pub fn is_failed(&self, key: &str) -> bool {
+        self.image_failed.contains(key)
     }
 
-    pub fn fetch_image(&mut self, key: String, providers: &[Arc<dyn Provider>]) -> Task<Message> {
-        if let Some(cached) = self.cached_image(&key) {
-            return Task::done(Message::ImageVersions(key, Box::new(cached)));
+    pub fn is_in_flight(&self, key: &str) -> bool {
+        self.image_in_flight.contains(key)
+    }
+
+    pub fn invalidate_image(&mut self, key: &str) {
+        self.image_cache.remove(key);
+        self.image_failed.remove(key);
+    }
+
+    pub fn fetch_image(
+        &mut self,
+        cache_key: String,
+        image_ref: String,
+        local_context: Option<dockyard_editor::LocalImageContext>,
+        providers: &[Arc<dyn Provider>],
+    ) -> Task<Message> {
+        if let Some(cached) = self.cached_image(&cache_key) {
+            return Task::done(Message::ImageVersions(cache_key, Box::new(cached)));
         }
-        let Some(lookup) = providers.iter().find_map(|p| p.image_lookup()) else {
+        let Some(lookup) = providers.iter().find_map(|p| p.image_lookup_with_context()) else {
             return Task::none();
         };
-        if !self.image_in_flight.insert(key.clone()) {
+        if !self.image_in_flight.insert(cache_key.clone()) {
             return Task::none();
         }
-        Task::perform(lookup(key.clone()), move |res| {
-            Message::ImageVersions(key, Box::new(res))
+        Task::perform(lookup(image_ref, local_context), move |res| {
+            Message::ImageVersions(cache_key, Box::new(res))
         })
     }
 
     fn maybe_fetch_image(&mut self, providers: &[Arc<dyn Provider>]) -> Task<Message> {
-        let Some(key) = self
+        let Some((cache_key, image_ref, local_context)) = self
             .active
             .as_ref()
             .and_then(|a| a.info.image_query.as_ref())
-            .map(|q| q.image_ref.clone())
+            .map(|q| (q.cache_key(), q.image_ref.clone(), q.local_context.clone()))
         else {
             return Task::none();
         };
-        if let Some(cached) = self.cached_image(&key) {
+        if let Some(cached) = self.cached_image(&cache_key) {
             if let Some(active) = &mut self.active {
                 active.info.image_update = Some(cached);
             }
             return Task::none();
         }
-        let Some(lookup) = providers.iter().find_map(|p| p.image_lookup()) else {
+        let Some(lookup) = providers.iter().find_map(|p| p.image_lookup_with_context()) else {
             return Task::none();
         };
         if let Some(active) = &mut self.active {
-            active.info.image_update = Some(ImageUpdateInfo::loading(&key, ""));
+            active.info.image_update = Some(ImageUpdateInfo::loading(&image_ref, ""));
         }
-        if !self.image_in_flight.insert(key.clone()) {
+        if !self.image_in_flight.insert(cache_key.clone()) {
             return Task::none();
         }
-        Task::perform(lookup(key.clone()), move |res| {
-            Message::ImageVersions(key, Box::new(res))
+        Task::perform(lookup(image_ref, local_context), move |res| {
+            Message::ImageVersions(cache_key, Box::new(res))
         })
     }
 
@@ -555,7 +574,9 @@ impl HoverState {
                 ImageUpdateStatus::Loading => ("Checking…", T.text.secondary),
                 ImageUpdateStatus::UpToDate => ("Up to date", T.status.ok),
                 ImageUpdateStatus::UpdateAvailable => {
-                    if update.closest_version.is_some() {
+                    if update.remote_tag.is_some() {
+                        ("Update available", T.status.warn)
+                    } else if update.closest_version.is_some() {
                         ("Closest version", T.text.link_on_panel)
                     } else {
                         ("Update available", T.status.warn)
@@ -590,28 +611,39 @@ impl HoverState {
                         ("Closest by date", T.bg.warn, T.text.warn_card_title)
                     }
                 };
-                let mut closest_box = column![
-                    row![
-                        container(text(kind_label).size(10.5).color(color(kind_fg)))
-                            .padding([U * 0.35, U * 1.25])
-                            .style(move |_| container::Style {
-                                background: Some(color(kind_bg).into()),
-                                border: iced::border::rounded(U),
-                                ..Default::default()
-                            }),
-                        text(closest.tag.clone())
-                            .size(T.fonts.ui_size)
-                            .font(font_code_medium())
-                            .color(color(T.text.primary)),
-                    ]
-                    .spacing(U * 1.25)
-                    .align_y(Alignment::Center),
-                    text(closest.reason.clone())
-                        .size(11.0)
-                        .color(color(T.text.secondary))
-                        .wrapping(text::Wrapping::WordOrGlyph),
-                ]
-                .spacing(U * 0.75);
+                let mut closest_box = column![].spacing(U * 0.75);
+                if update.remote_tag.is_some() {
+                    closest_box = closest_box.push(
+                        text("RUNNING CONTAINER")
+                            .size(10.0)
+                            .font(font_ui_medium())
+                            .color(color(T.text.muted)),
+                    );
+                }
+                closest_box = closest_box
+                    .push(
+                        row![
+                            container(text(kind_label).size(10.5).color(color(kind_fg)))
+                                .padding([U * 0.35, U * 1.25])
+                                .style(move |_| container::Style {
+                                    background: Some(color(kind_bg).into()),
+                                    border: iced::border::rounded(U),
+                                    ..Default::default()
+                                }),
+                            text(closest.tag.clone())
+                                .size(T.fonts.ui_size)
+                                .font(font_code_medium())
+                                .color(color(T.text.primary)),
+                        ]
+                        .spacing(U * 1.25)
+                        .align_y(Alignment::Center),
+                    )
+                    .push(
+                        text(closest.reason.clone())
+                            .size(11.0)
+                            .color(color(T.text.secondary))
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    );
 
                 let mut context_parts = Vec::new();
                 if let Some(prev) = &closest.previous {
@@ -649,6 +681,51 @@ impl HoverState {
                 );
             }
 
+            if let Some(rt) = &update.remote_tag {
+                let age = rt
+                    .remote_updated
+                    .as_deref()
+                    .and_then(|s| format_short_age(s, jiff::Timestamp::now()));
+                let remote_line = match rt.update_available {
+                    Some(true) => {
+                        let mut s = match &rt.remote_version {
+                            Some(rv) => format!("Remote :{} → {rv}", rt.tag),
+                            None => format!("Remote :{} has a newer image", rt.tag),
+                        };
+                        if let Some(a) = &age {
+                            s.push_str(&format!(" · updated {a}"));
+                        }
+                        Some((s, T.status.warn))
+                    }
+                    Some(false) => {
+                        let mut s = match &rt.remote_version {
+                            Some(rv) => format!("Matches remote :{} ({rv})", rt.tag),
+                            None => format!("Matches remote :{}", rt.tag),
+                        };
+                        if let Some(a) = &age {
+                            s.push_str(&format!(" · updated {a}"));
+                        }
+                        Some((s, T.status.ok))
+                    }
+                    None => rt.remote_version.as_ref().map(|rv| {
+                        let mut s = format!("Remote :{} → {rv}", rt.tag);
+                        if let Some(a) = &age {
+                            s.push_str(&format!(" · updated {a}"));
+                        }
+                        (s, T.text.secondary)
+                    }),
+                };
+                if let Some((line, tint)) = remote_line {
+                    reg_col = reg_col.push(
+                        text(line)
+                            .size(11.0)
+                            .font(font_code())
+                            .color(color(tint))
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    );
+                }
+            }
+
             if !read_only
                 && let Some(query) = &active.info.image_query
                 && query.can_apply()
@@ -673,6 +750,8 @@ impl HoverState {
                 if let Some(rec) = &update.recommended {
                     let action_label = if let Some(env_target) = &query.env_target {
                         format!("Update {} to {rec}", env_target.var_name)
+                    } else if update.remote_tag.is_some() {
+                        format!("Pin to {rec}")
                     } else if update.closest_version.is_some() {
                         format!("Switch to {rec}")
                     } else {
@@ -735,7 +814,7 @@ impl HoverState {
                     )
                     .padding([U * 0.75, U * 1.75])
                     .style(link_button_style(T.text.link_on_panel))
-                    .on_press(Message::OpenImageTags(query.clone())),
+                    .on_press(Message::OpenImageTags(Box::new(query.clone()))),
                 );
             }
 
@@ -993,10 +1072,27 @@ fn estimated_height(entry: &HoverEntry) -> f32 {
         } else {
             68.0
         };
+        if update.remote_tag.is_some() {
+            h += 24.0;
+        }
     } else if entry.info.image_query.is_some() {
         h += 68.0;
     }
-    h.min(420.0)
+    h.min(440.0)
+}
+
+fn format_short_age(ts: &str, now: jiff::Timestamp) -> Option<String> {
+    let at: jiff::Timestamp = ts.parse().ok()?;
+    let secs = now.duration_since(at).as_secs().max(0);
+    if secs < 3600 {
+        Some(format!("{}m ago", (secs / 60).max(1)))
+    } else if secs < 86_400 {
+        Some(format!("{}h ago", secs / 3600))
+    } else if secs < 30 * 86_400 {
+        Some(format!("{}d ago", secs / 86_400))
+    } else {
+        Some(format!("{}mo ago", secs / (30 * 86_400)))
+    }
 }
 
 fn position_popup(

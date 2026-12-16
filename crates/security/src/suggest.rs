@@ -14,6 +14,7 @@ pub fn suggest_update(
         quote: None,
         editable: false,
         env_target: None,
+        local_context: None,
     };
     let total = vulns.len();
     let fixable = vulns.iter().filter(|v| v.fixed_version.is_some()).count();
@@ -30,7 +31,29 @@ pub fn suggest_update(
             };
             let suggested_ref = query.unquoted_ref_for_tag(&suggested_tag);
             let major_tag = find_higher_major_tag(info, &suggested_tag);
-            let reason = if total > 0 && fixable > 0 {
+            let reason = if info.remote_tag.is_some() {
+                let running = info.closest_version.as_ref().map(|c| {
+                    if c.kind == dockyard_editor::VersionMatchKind::BuildDate {
+                        format!("~{}", c.tag)
+                    } else {
+                        c.tag.clone()
+                    }
+                });
+                match (running, total > 0 && fixable > 0) {
+                    (Some(run), true) => format!(
+                        "Newer :latest available (running {run} → {suggested_tag}; {fixable} of {total} vulnerabilities have upstream fixes)"
+                    ),
+                    (Some(run), false) => format!(
+                        "Newer :latest available (running {run} → {suggested_tag}); pin an explicit version"
+                    ),
+                    (None, true) => format!(
+                        "Newer :latest available (→ {suggested_tag}); {fixable} of {total} vulnerabilities have upstream fixes"
+                    ),
+                    (None, false) => format!(
+                        "Newer :latest available (→ {suggested_tag}); pin an explicit version"
+                    ),
+                }
+            } else if total > 0 && fixable > 0 {
                 format!(
                     "Newer tag on this track; {fixable} of {total} vulnerabilities have upstream fixes"
                 )
@@ -86,6 +109,26 @@ pub fn suggest_update(
             )
         }
         ImageUpdateStatus::UpToDate => {
+            if info.remote_tag.is_some()
+                && info.current_tag.eq_ignore_ascii_case("latest")
+                && let Some(tag) = info.recommended.clone()
+            {
+                let suggested_ref = query.unquoted_ref_for_tag(&tag);
+                let reason = format!(
+                    "Running container matches remote :latest ({tag}); pin for reproducible deploys"
+                );
+                return (
+                    Some(ImageUpdateSuggestion {
+                        current_ref: image_ref.to_owned(),
+                        current_tag: info.current_tag.clone(),
+                        suggested_tag: tag,
+                        suggested_ref,
+                        major_tag: None,
+                        reason,
+                    }),
+                    None,
+                );
+            }
             if let Some(major_tag) = find_any_newer_tag(info) {
                 let suggested_ref = query.unquoted_ref_for_tag(&major_tag);
                 let reason = if total > 0 {
@@ -210,6 +253,7 @@ mod tests {
                 },
             ],
             closest_version: None,
+            remote_tag: None,
             note: None,
         };
         let (suggestion, note) = suggest_update(
@@ -236,6 +280,7 @@ mod tests {
             newer_versions: vec!["2.4.1".into()],
             all_tags: Vec::new(),
             closest_version: None,
+            remote_tag: None,
             note: None,
         };
         let (suggestion, _) = suggest_update("localhost:5000/org/app:latest", &info, &[]);
@@ -255,10 +300,49 @@ mod tests {
             newer_versions: Vec::new(),
             all_tags: Vec::new(),
             closest_version: None,
+            remote_tag: None,
             note: None,
         };
         let (suggestion, note) = suggest_update("redis:7.4.3", &info, &[sample_vuln(None)]);
         assert!(suggestion.is_none());
         assert!(note.unwrap().contains("newest matching tag"));
+    }
+
+    #[test]
+    fn suggests_latest_update_with_running_closest_version_and_remote_tag() {
+        use dockyard_editor::{ClosestVersion, RemoteTagStatus, VersionMatchKind};
+
+        let info = ImageUpdateInfo {
+            status: ImageUpdateStatus::UpdateAvailable,
+            registry: "ghcr.io".into(),
+            repository: "org/app".into(),
+            current_tag: "latest".into(),
+            recommended: Some("v1.4.0".into()),
+            newer_versions: vec!["v1.4.0".into()],
+            all_tags: Vec::new(),
+            closest_version: Some(ClosestVersion {
+                tag: "v1.2.0".into(),
+                kind: VersionMatchKind::BuildDate,
+                reason: "Built 3d before running image".into(),
+                previous: None,
+                next: Some("v1.3.0".into()),
+                image_created: None,
+                revision: None,
+            }),
+            remote_tag: Some(RemoteTagStatus {
+                tag: "latest".into(),
+                remote_digest: Some("sha256:new".into()),
+                remote_updated: None,
+                remote_version: Some("v1.4.0".into()),
+                update_available: Some(true),
+            }),
+            note: None,
+        };
+        let (suggestion, _) = suggest_update("ghcr.io/org/app:latest", &info, &[]);
+        let s = suggestion.unwrap();
+        assert_eq!(s.suggested_tag, "v1.4.0");
+        assert_eq!(s.suggested_ref, "ghcr.io/org/app:v1.4.0");
+        assert!(s.reason.contains("~v1.2.0"));
+        assert!(s.reason.contains("v1.4.0"));
     }
 }

@@ -39,7 +39,9 @@ pub(crate) struct LiveSecurityHost {
 
 impl LiveSecurityHost {
     pub(crate) fn new(rt: tokio::runtime::Handle, store: Store) -> Arc<Self> {
-        let scanner = Arc::new(Scanner::new(dockyard_compose::registry::live_lookup()));
+        let scanner = Arc::new(Scanner::new_with_context(
+            dockyard_compose::registry::live_lookup_with_context(),
+        ));
         let probe = scanner.clone();
         rt.spawn(async move {
             let _ = probe.detect_scanners().await;
@@ -76,6 +78,12 @@ impl SecurityHost for LiveSecurityHost {
         let active = self.active.lock().unwrap().clone();
         let scanner = self.scanner.clone();
         Box::pin(async move {
+            let local_context = (target.container_id.kind
+                == dockyard_core::ResourceKind::Container)
+                .then(|| store.get(&target.container_id))
+                .flatten()
+                .map(|c| dockyard_ui::local_image_context_for_container(&store, &c))
+                .filter(|c| !c.is_empty());
             let is_remote_host = active.as_ref().is_some_and(|a| a.is_remote);
             let commands = active.map(|a| a.commands);
             let inspector: PackageInspectorFn = Arc::new(move |target_id: ResourceId| {
@@ -115,6 +123,7 @@ impl SecurityHost for LiveSecurityHost {
                 project_name: target.project_name.clone(),
                 image_ref: target.image_ref.clone(),
                 image_digest: target.image_digest.clone(),
+                local_context,
                 is_remote_host,
             };
 
@@ -284,7 +293,9 @@ impl FakeSecurityHost {
     pub(crate) fn new(rt: tokio::runtime::Handle) -> Arc<Self> {
         Arc::new(Self {
             rt,
-            scanner: FakeScanner::new(dockyard_compose::registry::fake_lookup()),
+            scanner: FakeScanner::new_with_context(
+                dockyard_compose::registry::fake_lookup_with_context(),
+            ),
         })
     }
 }
@@ -308,6 +319,7 @@ impl SecurityHost for FakeSecurityHost {
             project_name: target.project_name,
             image_ref: target.image_ref,
             image_digest: target.image_digest,
+            local_context: None,
             is_remote_host: false,
         };
         Box::pin(async move {

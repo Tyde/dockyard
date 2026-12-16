@@ -103,6 +103,41 @@ impl<'a> Context<'a> {
             .find(|v| v.name == docker_name)
     }
 
+    fn find_image_by_digest(&self, digest: &str) -> Option<ResourceSnapshot> {
+        let want = digest
+            .trim()
+            .strip_prefix("sha256:")
+            .map(str::to_ascii_lowercase)?;
+        if want.is_empty() {
+            return None;
+        }
+        self.doc
+            .store
+            .by_kind(self.doc.backend, ResourceKind::Image)
+            .into_iter()
+            .filter_map(|id| self.doc.store.get(&id))
+            .find(|img| {
+                let Some(have) = img
+                    .id
+                    .key
+                    .trim()
+                    .strip_prefix("sha256:")
+                    .map(str::to_ascii_lowercase)
+                else {
+                    return false;
+                };
+                if have == want {
+                    return true;
+                }
+                let (short, long) = if have.len() <= want.len() {
+                    (have, want.clone())
+                } else {
+                    (want.clone(), have)
+                };
+                short.len() >= 12 && long.starts_with(&short)
+            })
+    }
+
     fn find_image(&self, image_ref: &str) -> Option<ResourceSnapshot> {
         let normalized = normalize_image_for_match(image_ref);
         self.doc
@@ -590,9 +625,18 @@ fn hover_image(ctx: &Context<'_>, location: &YamlLocation, svc_name: &str) -> Ho
         },
     };
     let effective_image = resolved_image.as_deref().unwrap_or(&image_ref);
-    let local_img = (!query_ref.is_empty())
-        .then(|| ctx.find_image(&query_ref))
-        .flatten();
+    let local_img = deployed_digest
+        .as_deref()
+        .and_then(|d| ctx.find_image_by_digest(d))
+        .or_else(|| {
+            (!query_ref.is_empty())
+                .then(|| ctx.find_image(&query_ref))
+                .flatten()
+        });
+    let local_context = containers
+        .first()
+        .map(|c| dockyard_editor::local_image_context_for_container(ctx.doc.store, c))
+        .filter(|c| !c.is_empty());
 
     let mut sections = Vec::new();
     let mut fields = Vec::new();
@@ -752,6 +796,7 @@ fn hover_image(ctx: &Context<'_>, location: &YamlLocation, svc_name: &str) -> Ho
             quote,
             editable,
             env_target,
+            local_context,
         })
     } else {
         None
@@ -3185,5 +3230,75 @@ mod tests {
             })
         );
         assert_eq!(worker_q.env_value_for_tag("v1.3.1"), "v1.3.1");
+    }
+
+    #[test]
+    fn hover_image_populates_local_context_for_latest_service_container() {
+        let store = Store::new(Default::default());
+        let backend = dockyard_core::BackendId("docker:local".into());
+        let proj_id = ResourceId::new(&backend, ResourceKind::ComposeProject, "webstack");
+        let svc_id = ResourceId::new(&backend, ResourceKind::ComposeService, "webstack/web");
+        let cont_id = ResourceId::new(&backend, ResourceKind::Container, "c1");
+        let img_id = ResourceId::new(&backend, ResourceKind::Image, "sha256:old1234567890ab");
+
+        store.apply(dockyard_core::BackendEvent::Upsert(ResourceSnapshot {
+            id: proj_id.clone(),
+            parent: None,
+            name: "webstack".into(),
+            health: Health::Running,
+            labels: Default::default(),
+            detail: serde_json::json!({}),
+        }));
+        store.apply(dockyard_core::BackendEvent::Upsert(ResourceSnapshot {
+            id: svc_id.clone(),
+            parent: Some(proj_id),
+            name: "web".into(),
+            health: Health::Running,
+            labels: Default::default(),
+            detail: serde_json::json!({"image": "nginx:latest"}),
+        }));
+        store.apply(dockyard_core::BackendEvent::Upsert(ResourceSnapshot {
+            id: cont_id,
+            parent: Some(svc_id),
+            name: "webstack-web-1".into(),
+            health: Health::Running,
+            labels: Default::default(),
+            detail: serde_json::json!({
+                "image": "nginx:latest",
+                "image_digest": "sha256:old1234567890ab",
+            }),
+        }));
+        store.apply(dockyard_core::BackendEvent::Upsert(ResourceSnapshot {
+            id: img_id,
+            parent: None,
+            name: "nginx:1.26.3".into(),
+            health: Health::Unknown,
+            labels: Default::default(),
+            detail: serde_json::json!({
+                "repo_tags": ["nginx:1.26.3", "nginx:latest"],
+                "repo_digests": ["nginx@sha256:digest1263"],
+                "size_bytes": 42_000_000,
+            }),
+        }));
+
+        let source = "name: webstack\nservices:\n  web:\n    image: nginx:latest\n";
+        let env = dockyard_editor::EnvMap::default();
+        let mut syntax = dockyard_editor::Syntax::new(dockyard_editor::Language::Yaml);
+        syntax.highlight(source);
+        let mappings = syntax.mappings(source);
+        let doc = Document {
+            source,
+            mappings: &mappings,
+            env: &env,
+            store: &store,
+            backend: &backend,
+        };
+        let byte = source.find("nginx:latest").unwrap() + 1;
+        let loc = syntax.yaml_at(source, byte).unwrap();
+        let info = crate::Services::default().hover(&doc, &loc).unwrap();
+        let q = info.image_query.unwrap();
+        let ctx = q.local_context.unwrap();
+        assert_eq!(ctx.repo_digests, vec!["sha256:digest1263"]);
+        assert_eq!(ctx.local_tags, vec!["1.26.3"]);
     }
 }

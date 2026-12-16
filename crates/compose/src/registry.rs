@@ -1,8 +1,9 @@
 //! Container image reference parsing, version matching, and cached OCI/Docker Hub tag lookup.
 
 use dockyard_editor::{
-    ClosestVersion, ImageLookupFn, ImageTagEntry, ImageUpdateInfo, ImageUpdateStatus, TagCategory,
-    VersionMatchKind,
+    ClosestVersion, ImageContextLookupFn, ImageLookupFn, ImageTagEntry, ImageUpdateInfo,
+    ImageUpdateStatus, LocalImageContext, RemoteTagStatus, TagCategory, VersionMatchKind,
+    image_cache_key,
 };
 use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Empty, Limited};
@@ -290,6 +291,7 @@ fn evaluate_tags_with_closest(
             newer_versions,
             all_tags,
             closest_version: Some(cv),
+            remote_tag: None,
             note,
         };
     }
@@ -304,11 +306,12 @@ fn evaluate_tags_with_closest(
             newer_versions: Vec::new(),
             all_tags: build_all_tags(raw_tags, &parsed.tag, None, None),
             closest_version: None,
+            remote_tag: None,
             note: Some("Pinned by immutable digest.".into()),
         };
     }
 
-    if parsed.tag == "latest" {
+    if parsed.tag.eq_ignore_ascii_case("latest") {
         let mut by_track: BTreeMap<(u64, u64), (TagVersion, String)> = BTreeMap::new();
         for tag in &tags {
             let Some(ver) = parse_tag_version(tag) else {
@@ -345,6 +348,7 @@ fn evaluate_tags_with_closest(
             newer_versions,
             all_tags: build_all_tags(raw_tags, &parsed.tag, None, None),
             closest_version: None,
+            remote_tag: None,
             note: Some(match source_note {
                 Some(extra) => format!("{note} ({extra})"),
                 None => note.to_owned(),
@@ -362,6 +366,7 @@ fn evaluate_tags_with_closest(
             newer_versions: Vec::new(),
             all_tags: build_all_tags(raw_tags, &parsed.tag, None, None),
             closest_version: None,
+            remote_tag: None,
             note: Some(format!(
                 "Non-semver tag '{}'; automatic version comparison skipped.",
                 parsed.tag
@@ -399,6 +404,7 @@ fn evaluate_tags_with_closest(
             newer_versions: Vec::new(),
             all_tags: build_all_tags(raw_tags, &parsed.tag, None, Some(&current_ver)),
             closest_version: None,
+            remote_tag: None,
             note: Some(match source_note {
                 Some(extra) => format!("Newest matching tag in registry ({extra})."),
                 None => "Matches newest matching tag seen in registry.".into(),
@@ -453,7 +459,162 @@ fn evaluate_tags_with_closest(
         newer_versions,
         all_tags,
         closest_version: None,
+        remote_tag: None,
         note: Some(note),
+    }
+}
+
+fn evaluate_latest(
+    parsed: &ParsedImage,
+    raw_tags: &[RawTag],
+    source_note: Option<String>,
+    closest: Option<ClosestVersion>,
+    remote_tag: RemoteTagStatus,
+) -> ImageUpdateInfo {
+    let registry = display_registry(parsed);
+    let tags: Vec<String> = raw_tags
+        .iter()
+        .filter(|t| !is_artifact_tag(&t.name))
+        .map(|t| t.name.clone())
+        .collect();
+
+    let status = match remote_tag.update_available {
+        Some(true) => ImageUpdateStatus::UpdateAvailable,
+        Some(false) => ImageUpdateStatus::UpToDate,
+        None => ImageUpdateStatus::MutableTag,
+    };
+
+    let newest_stable = canonical_stable_tags(raw_tags)
+        .into_iter()
+        .next_back()
+        .map(|(_, t)| t);
+    let recommended = remote_tag
+        .remote_version
+        .clone()
+        .or(newest_stable)
+        .or_else(|| closest.as_ref().map(|c| c.tag.clone()));
+
+    let cv_ver = closest.as_ref().and_then(|c| parse_tag_version(&c.tag));
+    let mut newer_versions = Vec::new();
+    if let Some(cv_ver) = &cv_ver {
+        if let Some(rec) = &recommended {
+            newer_versions.push(rec.clone());
+        }
+        let mut by_track: BTreeMap<(u64, u64), (TagVersion, String)> = BTreeMap::new();
+        for tag in &tags {
+            let Some(ver) = parse_tag_version(tag) else {
+                continue;
+            };
+            if ver.is_prerelease || ver.suffix != cv_ver.suffix || ver.tuple() <= cv_ver.tuple() {
+                continue;
+            }
+            let key = ver.track();
+            match by_track.get(&key) {
+                Some((existing, _)) if existing.tuple() >= ver.tuple() => {}
+                _ => {
+                    by_track.insert(key, (ver, tag.clone()));
+                }
+            }
+        }
+        for (_, (_, tag)) in by_track.into_iter().rev() {
+            if newer_versions.len() >= 5 {
+                break;
+            }
+            if !newer_versions.contains(&tag) {
+                newer_versions.push(tag);
+            }
+        }
+        if let Some(cv) = &closest
+            && !newer_versions.contains(&cv.tag)
+            && newer_versions.len() < 5
+        {
+            newer_versions.push(cv.tag.clone());
+        }
+    } else {
+        let mut by_track: BTreeMap<(u64, u64), (TagVersion, String)> = BTreeMap::new();
+        for tag in &tags {
+            let Some(ver) = parse_tag_version(tag) else {
+                continue;
+            };
+            if ver.is_prerelease || !ver.suffix.is_empty() {
+                continue;
+            }
+            let key = ver.track();
+            match by_track.get(&key) {
+                Some((existing, _)) if existing.tuple() >= ver.tuple() => {}
+                _ => {
+                    by_track.insert(key, (ver, tag.clone()));
+                }
+            }
+        }
+        newer_versions = by_track
+            .into_values()
+            .rev()
+            .take(4)
+            .map(|(_, tag)| tag)
+            .collect();
+    }
+
+    let all_tags = build_all_tags(
+        raw_tags,
+        &parsed.tag,
+        recommended.as_deref(),
+        cv_ver.as_ref(),
+    );
+
+    let base_note = match remote_tag.update_available {
+        Some(true) => match (&closest, &remote_tag.remote_version) {
+            (Some(cv), Some(rv)) => format!(
+                "Newer :latest image available (running {} → remote :latest {rv}). Pin an explicit version tag for reproducible deploys.",
+                cv.tag
+            ),
+            (Some(cv), None) => format!(
+                "Newer :latest image available (running {}). Pull to update or pin a version tag.",
+                cv.tag
+            ),
+            (None, Some(rv)) => format!(
+                "Newer :latest image available (remote :latest → {rv}). Pin an explicit version tag."
+            ),
+            (None, None) => {
+                "Newer :latest image available in registry. Pull to update or pin a version tag."
+                    .to_owned()
+            }
+        },
+        Some(false) => match remote_tag
+            .remote_version
+            .as_ref()
+            .or_else(|| closest.as_ref().map(|c| &c.tag))
+        {
+            Some(tag) => format!(
+                "Running container matches remote :latest ({tag}). Pin this tag for reproducible deploys."
+            ),
+            None => "Running container matches remote :latest digest.".to_owned(),
+        },
+        None => {
+            if parsed.implicit_latest {
+                "No tag specified (defaults to mutable :latest). Pin an explicit version for reproducible deploys.".to_owned()
+            } else {
+                "Using mutable :latest tag. Pin an explicit version tag for reproducible deploys."
+                    .to_owned()
+            }
+        }
+    };
+    let note = Some(match source_note {
+        Some(extra) => format!("{base_note} ({extra})"),
+        None => base_note,
+    });
+
+    ImageUpdateInfo {
+        status,
+        registry,
+        repository: parsed.display_repo.clone(),
+        current_tag: parsed.tag.clone(),
+        recommended,
+        newer_versions,
+        all_tags,
+        closest_version: closest,
+        remote_tag: Some(remote_tag),
+        note,
     }
 }
 
@@ -535,7 +696,13 @@ fn build_all_tags(
 
 /// Offline deterministic tag catalog used in `--fake` / demo mode.
 pub fn fake_lookup() -> ImageLookupFn {
-    Arc::new(|image_ref| {
+    let ctx_lookup = fake_lookup_with_context();
+    Arc::new(move |image_ref| ctx_lookup(image_ref, None))
+}
+
+/// Offline deterministic tag catalog with optional running container context.
+pub fn fake_lookup_with_context() -> ImageContextLookupFn {
+    Arc::new(|image_ref, local_ctx| {
         Box::pin(async move {
             let Some(parsed) = parse_image_ref(&image_ref) else {
                 return ImageUpdateInfo {
@@ -547,6 +714,7 @@ pub fn fake_lookup() -> ImageLookupFn {
                     newer_versions: Vec::new(),
                     all_tags: Vec::new(),
                     closest_version: None,
+                    remote_tag: None,
                     note: Some("Could not parse image reference.".into()),
                 };
             };
@@ -617,8 +785,136 @@ pub fn fake_lookup() -> ImageLookupFn {
                     newer_versions: Vec::new(),
                     all_tags: Vec::new(),
                     closest_version: None,
+                    remote_tag: None,
                     note: Some("Simulated registry has no catalog entry for this image.".into()),
                 };
+            }
+            let local_ctx = local_ctx.filter(|c| !c.is_empty());
+            if parsed.tag.eq_ignore_ascii_case("latest") {
+                let canonical = canonical_stable_tags(&tags);
+                let newest_stable = canonical.last().map(|(_, t)| t.clone());
+                if let Some(ctx) = local_ctx.as_ref() {
+                    let is_up_to_date = ctx
+                        .repo_digests
+                        .iter()
+                        .any(|d| d.to_ascii_lowercase().ends_with("latest"))
+                        || newest_stable
+                            .as_ref()
+                            .is_some_and(|n| ctx.local_tags.iter().any(|t| t == n));
+                    if is_up_to_date && let Some(newest) = &newest_stable {
+                        let idx = canonical.len().saturating_sub(1);
+                        let closest = Some(build_closest_result(
+                            &canonical,
+                            idx,
+                            VersionMatchKind::ExactDigest,
+                            "Exact digest match for running container".into(),
+                            None,
+                            None,
+                            ctx.created
+                                .clone()
+                                .or_else(|| Some("2026-12-15T12:00:00Z".into())),
+                            ctx.revision.clone(),
+                        ));
+                        let remote_tag = RemoteTagStatus {
+                            tag: parsed.tag.clone(),
+                            remote_digest: Some("sha256:fake-latest".into()),
+                            remote_updated: Some("2026-12-15T12:00:00Z".into()),
+                            remote_version: Some(newest.clone()),
+                            update_available: Some(false),
+                        };
+                        return evaluate_latest(
+                            &parsed,
+                            &tags,
+                            Some("simulated registry".into()),
+                            closest,
+                            remote_tag,
+                        );
+                    }
+
+                    let matched = ctx
+                        .local_tags
+                        .iter()
+                        .filter_map(|lt| {
+                            canonical.iter().position(|(_, t)| t == lt).map(|idx| {
+                                (
+                                    idx,
+                                    VersionMatchKind::ExactDigest,
+                                    format!("Same local image is also tagged {lt}"),
+                                )
+                            })
+                        })
+                        .max_by_key(|(idx, _, _)| *idx)
+                        .or_else(|| {
+                            ctx.version_label.as_deref().and_then(|lbl| {
+                                find_label_in_stable(&canonical, lbl).map(|idx| {
+                                    (
+                                        idx,
+                                        VersionMatchKind::ImageLabel,
+                                        format!("Matches image version label ({lbl})"),
+                                    )
+                                })
+                            })
+                        })
+                        .or_else(|| {
+                            if canonical.is_empty() {
+                                None
+                            } else {
+                                let idx = if canonical.len() >= 2 {
+                                    (canonical.len() / 2).min(canonical.len() - 2)
+                                } else {
+                                    0
+                                };
+                                Some((
+                                    idx,
+                                    VersionMatchKind::BuildDate,
+                                    "Built 3d before remote :latest".into(),
+                                ))
+                            }
+                        });
+                    let closest = matched.map(|(idx, kind, reason)| {
+                        build_closest_result(
+                            &canonical,
+                            idx,
+                            kind,
+                            reason,
+                            None,
+                            None,
+                            ctx.created
+                                .clone()
+                                .or_else(|| Some("2026-12-10T12:00:00Z".into())),
+                            ctx.revision.clone(),
+                        )
+                    });
+                    let remote_tag = RemoteTagStatus {
+                        tag: parsed.tag.clone(),
+                        remote_digest: Some("sha256:fake-latest".into()),
+                        remote_updated: Some("2026-12-15T12:00:00Z".into()),
+                        remote_version: newest_stable,
+                        update_available: Some(true),
+                    };
+                    return evaluate_latest(
+                        &parsed,
+                        &tags,
+                        Some("simulated registry".into()),
+                        closest,
+                        remote_tag,
+                    );
+                }
+
+                let remote_tag = RemoteTagStatus {
+                    tag: parsed.tag.clone(),
+                    remote_digest: Some("sha256:fake-latest".into()),
+                    remote_updated: Some("2026-12-15T12:00:00Z".into()),
+                    remote_version: newest_stable,
+                    update_available: None,
+                };
+                return evaluate_latest(
+                    &parsed,
+                    &tags,
+                    Some("simulated registry".into()),
+                    None,
+                    remote_tag,
+                );
             }
             let closest = if needs_closest_version(&parsed) {
                 let canonical = canonical_stable_tags(&tags);
@@ -647,13 +943,18 @@ pub fn fake_lookup() -> ImageLookupFn {
 }
 
 pub fn live_lookup() -> ImageLookupFn {
+    let ctx_lookup = live_lookup_with_context();
+    Arc::new(move |image_ref| ctx_lookup(image_ref, None))
+}
+
+pub fn live_lookup_with_context() -> ImageContextLookupFn {
     static INSTANCE: OnceLock<Arc<LiveRegistry>> = OnceLock::new();
     let registry = INSTANCE
         .get_or_init(|| Arc::new(LiveRegistry::new()))
         .clone();
-    Arc::new(move |image_ref| {
+    Arc::new(move |image_ref, local_ctx| {
         let registry = registry.clone();
-        Box::pin(async move { registry.lookup(&image_ref).await })
+        Box::pin(async move { registry.lookup_with_context(&image_ref, local_ctx).await })
     })
 }
 
@@ -685,7 +986,11 @@ impl LiveRegistry {
         }
     }
 
-    async fn lookup(&self, image_ref: &str) -> ImageUpdateInfo {
+    async fn lookup_with_context(
+        &self,
+        image_ref: &str,
+        local_ctx: Option<LocalImageContext>,
+    ) -> ImageUpdateInfo {
         let Some(parsed) = parse_image_ref(image_ref) else {
             return ImageUpdateInfo {
                 status: ImageUpdateStatus::Unavailable,
@@ -696,30 +1001,42 @@ impl LiveRegistry {
                 newer_versions: Vec::new(),
                 all_tags: Vec::new(),
                 closest_version: None,
+                remote_tag: None,
                 note: Some("Interpolated or invalid image reference.".into()),
             };
         };
 
+        let local_ctx = local_ctx.filter(|c| !c.is_empty());
+        let is_latest = parsed.tag.eq_ignore_ascii_case("latest");
         let want_closest = needs_closest_version(&parsed);
-        if want_closest && let Some(cached) = self.cached_resolved(image_ref) {
+        let resolved_key = image_cache_key(image_ref, local_ctx.as_ref());
+        if (want_closest || is_latest)
+            && let Some(cached) = self.cached_resolved(&resolved_key)
+        {
             return cached;
         }
 
+        let major_prefix = parse_tag_version(&parsed.tag).map(|v| v.major).or_else(|| {
+            is_latest.then(|| {
+                local_ctx
+                    .as_ref()
+                    .and_then(|c| c.version_label.as_deref())
+                    .and_then(parse_tag_version)
+                    .map(|v| v.major)
+            })?
+        });
         let cache_key = format!(
             "{}/{}#{}",
             parsed.registry,
             parsed.repository,
-            parse_tag_version(&parsed.tag)
-                .map(|v| v.major.to_string())
-                .unwrap_or_default()
+            major_prefix.map(|m| m.to_string()).unwrap_or_default()
         );
         let mut oci_token: Option<String> = None;
         let tags = if let Some(cached) = self.cached_tags(&cache_key) {
             Ok(cached)
         } else {
-            let major_prefix = parse_tag_version(&parsed.tag).map(|v| v.major);
             let fetched = if parsed.registry == DOCKER_HUB_REGISTRY {
-                self.fetch_docker_hub(&parsed.repository, major_prefix)
+                self.fetch_docker_hub(&parsed.repository, major_prefix, is_latest)
                     .await
             } else {
                 fetch_oci_tags_with(
@@ -757,11 +1074,12 @@ impl LiveRegistry {
 
         match tags {
             Ok(tags) => {
-                let closest = if want_closest {
-                    resolve_closest_version_with(
+                if is_latest {
+                    let (closest, remote_tag) = resolve_latest_with(
                         "https",
                         &parsed,
                         &tags,
+                        local_ctx.as_ref(),
                         &mut oci_token,
                         |method, url, accept, bearer| async move {
                             send_request(
@@ -774,15 +1092,38 @@ impl LiveRegistry {
                             .await
                         },
                     )
-                    .await
+                    .await;
+                    let info = evaluate_latest(&parsed, &tags, None, closest, remote_tag);
+                    self.store_resolved(resolved_key, info.clone());
+                    info
                 } else {
-                    None
-                };
-                let info = evaluate_tags_with_closest(&parsed, &tags, None, closest);
-                if want_closest {
-                    self.store_resolved(image_ref.to_owned(), info.clone());
+                    let closest = if want_closest {
+                        resolve_closest_version_with(
+                            "https",
+                            &parsed,
+                            &tags,
+                            &mut oci_token,
+                            |method, url, accept, bearer| async move {
+                                send_request(
+                                    &self.client,
+                                    method,
+                                    &url,
+                                    accept.as_deref(),
+                                    bearer.as_deref(),
+                                )
+                                .await
+                            },
+                        )
+                        .await
+                    } else {
+                        None
+                    };
+                    let info = evaluate_tags_with_closest(&parsed, &tags, None, closest);
+                    if want_closest {
+                        self.store_resolved(resolved_key, info.clone());
+                    }
+                    info
                 }
-                info
             }
             Err(err) => ImageUpdateInfo {
                 status: ImageUpdateStatus::Unavailable,
@@ -793,6 +1134,7 @@ impl LiveRegistry {
                 newer_versions: Vec::new(),
                 all_tags: Vec::new(),
                 closest_version: None,
+                remote_tag: None,
                 note: Some(err),
             },
         }
@@ -836,6 +1178,7 @@ impl LiveRegistry {
         &self,
         repo: &str,
         major: Option<u64>,
+        include_latest: bool,
     ) -> Result<Vec<RawTag>, String> {
         #[derive(Deserialize)]
         struct HubPage {
@@ -893,6 +1236,20 @@ impl LiveRegistry {
                 Err(err) => last_err = Some(err),
             }
         }
+        if include_latest && !tags.iter().any(|t| t.name.eq_ignore_ascii_case("latest")) {
+            let latest_url = format!("https://hub.docker.com/v2/repositories/{repo}/tags/latest");
+            if let Ok(entry) = get_json::<HubTag>(&self.client, &latest_url, None).await
+                && seen.insert(entry.name.clone())
+            {
+                tags.push(RawTag {
+                    name: entry.name,
+                    updated: entry.last_updated,
+                    size_bytes: entry.full_size,
+                    digest: entry.digest,
+                    child_digests: entry.images.into_iter().filter_map(|i| i.digest).collect(),
+                });
+            }
+        }
         if tags.is_empty()
             && let Some(err) = last_err
         {
@@ -905,7 +1262,7 @@ impl LiveRegistry {
 fn needs_closest_version(parsed: &ParsedImage) -> bool {
     (parsed.tag.is_empty() && parsed.digest.is_some())
         || (!parsed.tag.is_empty()
-            && parsed.tag != "latest"
+            && !parsed.tag.eq_ignore_ascii_case("latest")
             && parse_tag_version(&parsed.tag).is_none())
 }
 
@@ -1272,6 +1629,7 @@ where
                 target_ts,
                 idx + 1 == stable.len() && best_after.is_none(),
                 idx == 0 && best_before.is_none(),
+                "this commit",
             );
             let prev_override = best_before
                 .map(|(i, _)| i)
@@ -1295,6 +1653,554 @@ where
     }
 
     None
+}
+
+async fn resolve_latest_with<F, Fut>(
+    scheme: &str,
+    parsed: &ParsedImage,
+    raw_tags: &[RawTag],
+    local_ctx: Option<&LocalImageContext>,
+    token: &mut Option<String>,
+    send: F,
+) -> (Option<ClosestVersion>, RemoteTagStatus)
+where
+    F: Fn(http::Method, String, Option<String>, Option<String>) -> Fut + Copy,
+    Fut: std::future::Future<Output = Result<(StatusCode, http::HeaderMap, Bytes), String>>,
+{
+    let stable = canonical_stable_tags(raw_tags);
+    let hub_has_digests = raw_tags
+        .iter()
+        .any(|r| r.digest.is_some() || !r.child_digests.is_empty());
+
+    let hub_latest = raw_tags.iter().find(|r| {
+        r.name.eq_ignore_ascii_case("latest") && (r.digest.is_some() || !r.child_digests.is_empty())
+    });
+
+    let mut remote_digests: Vec<String> = Vec::new();
+    let (remote_digest, remote_updated, remote_version_label) = if let Some(hl) = hub_latest {
+        if let Some(d) = &hl.digest {
+            push_unique_digest(&mut remote_digests, d);
+        }
+        for cd in &hl.child_digests {
+            push_unique_digest(&mut remote_digests, cd);
+        }
+        (
+            hl.digest
+                .as_ref()
+                .or_else(|| hl.child_digests.first())
+                .map(|d| d.to_ascii_lowercase()),
+            hl.updated.clone(),
+            None,
+        )
+    } else {
+        let meta = fetch_oci_manifest_meta_with(
+            scheme,
+            &parsed.registry,
+            &parsed.repository,
+            &parsed.tag,
+            token,
+            send,
+        )
+        .await
+        .ok();
+        if let Some(m) = &meta {
+            if let Some(d) = &m.digest {
+                push_unique_digest(&mut remote_digests, d);
+            }
+            for cd in &m.child_digests {
+                push_unique_digest(&mut remote_digests, cd);
+            }
+        }
+        (
+            meta.as_ref()
+                .and_then(|m| m.digest.as_ref())
+                .map(|d| d.to_ascii_lowercase()),
+            meta.as_ref().and_then(|m| m.created.clone()),
+            meta.as_ref().and_then(|m| m.version_label.clone()),
+        )
+    };
+
+    let mut local_digests: Vec<String> = Vec::new();
+    if let Some(ctx) = local_ctx {
+        for d in &ctx.repo_digests {
+            push_unique_digest(&mut local_digests, d);
+        }
+    }
+
+    let mut update_available = if !local_digests.is_empty() && !remote_digests.is_empty() {
+        let matches = local_digests
+            .iter()
+            .any(|ld| remote_digests.iter().any(|rd| rd == ld));
+        Some(!matches)
+    } else {
+        None
+    };
+
+    let mut remote_idx: Option<usize> =
+        match_hub_digest_in_stable(&remote_digests, raw_tags, &stable).or_else(|| {
+            remote_version_label
+                .as_deref()
+                .and_then(|lbl| find_label_in_stable(&stable, lbl))
+        });
+
+    let mut running_closest: Option<ClosestVersion> = None;
+    let mut local_label_match: Option<(usize, String)> = None;
+    let mut effective_created = local_ctx.and_then(|c| c.created.clone());
+    let mut effective_revision = local_ctx.and_then(|c| c.revision.clone());
+
+    if let Some(ctx) = local_ctx
+        && !stable.is_empty()
+    {
+        // Signal 0: Another local semver tag on the same local image ID.
+        if let Some((idx, tag)) = ctx
+            .local_tags
+            .iter()
+            .filter_map(|lt| {
+                find_label_in_stable(&stable, lt).map(|idx| (idx, stable[idx].1.clone()))
+            })
+            .max_by_key(|(idx, _)| *idx)
+        {
+            running_closest = Some(build_closest_result(
+                &stable,
+                idx,
+                VersionMatchKind::ExactDigest,
+                format!("Same local image is also tagged {tag}"),
+                None,
+                None,
+                effective_created.clone(),
+                effective_revision.clone(),
+            ));
+        }
+
+        // Signal 1a: Docker Hub in-memory digest match for running container.
+        if running_closest.is_none()
+            && !local_digests.is_empty()
+            && let Some(idx) = match_hub_digest_in_stable(&local_digests, raw_tags, &stable)
+        {
+            running_closest = Some(build_closest_result(
+                &stable,
+                idx,
+                VersionMatchKind::ExactDigest,
+                "Exact digest match for running container".into(),
+                None,
+                None,
+                effective_created.clone(),
+                effective_revision.clone(),
+            ));
+        }
+
+        // Signal 2: OCI version label on container/image.
+        local_label_match = ctx
+            .version_label
+            .as_deref()
+            .and_then(|lbl| find_label_in_stable(&stable, lbl).map(|idx| (idx, lbl.to_owned())));
+        if running_closest.is_none()
+            && let Some((lbl_idx, _)) = &local_label_match
+            && !local_digests.is_empty()
+            && !hub_has_digests
+            && let Ok(probe) = fetch_oci_manifest_meta_with(
+                scheme,
+                &parsed.registry,
+                &parsed.repository,
+                &stable[*lbl_idx].1,
+                token,
+                send,
+            )
+            .await
+            && meta_matches_any_digest(&probe, &local_digests)
+        {
+            running_closest = Some(build_closest_result(
+                &stable,
+                *lbl_idx,
+                VersionMatchKind::ExactDigest,
+                "Exact digest match for running container".into(),
+                None,
+                None,
+                effective_created.clone().or(probe.created),
+                effective_revision.clone().or(probe.revision),
+            ));
+        }
+    }
+
+    // Signal 1b: Batched OCI HEAD probes checking both running container and remote :latest digests.
+    let need_running_head =
+        running_closest.is_none() && local_ctx.is_some() && !local_digests.is_empty();
+    let need_remote_head = remote_idx.is_none() && !remote_digests.is_empty();
+    if !hub_has_digests && !stable.is_empty() && (need_running_head || need_remote_head) {
+        let probe_indices: Vec<usize> = (0..stable.len()).rev().take(12).collect();
+        if token.is_none()
+            && let Some(&first_idx) = probe_indices.first()
+            && let Ok(Some(head_dig)) = head_oci_digest_with(
+                scheme,
+                &parsed.registry,
+                &parsed.repository,
+                &stable[first_idx].1,
+                token,
+                send,
+            )
+            .await
+        {
+            let hd = head_dig.to_ascii_lowercase();
+            if running_closest.is_none() && local_digests.iter().any(|d| d == &hd) {
+                running_closest = Some(build_closest_result(
+                    &stable,
+                    first_idx,
+                    VersionMatchKind::ExactDigest,
+                    "Exact digest match for running container".into(),
+                    None,
+                    None,
+                    effective_created.clone(),
+                    effective_revision.clone(),
+                ));
+            }
+            if remote_idx.is_none() && remote_digests.iter().any(|d| d == &hd) {
+                remote_idx = Some(first_idx);
+            }
+        }
+
+        let still_need_running =
+            running_closest.is_none() && local_ctx.is_some() && !local_digests.is_empty();
+        let still_need_remote = remote_idx.is_none() && !remote_digests.is_empty();
+        if still_need_running || still_need_remote {
+            let start = if token.is_some() { 0 } else { 1 };
+            let remaining = &probe_indices[start.min(probe_indices.len())..];
+            let tok_snapshot = token.clone();
+            for chunk in remaining.chunks(4) {
+                let d0 = head_oci_digest_ro(
+                    scheme,
+                    &parsed.registry,
+                    &parsed.repository,
+                    &stable[chunk[0]].1,
+                    tok_snapshot.as_deref(),
+                    send,
+                );
+                let d1 = async {
+                    if chunk.len() > 1 {
+                        head_oci_digest_ro(
+                            scheme,
+                            &parsed.registry,
+                            &parsed.repository,
+                            &stable[chunk[1]].1,
+                            tok_snapshot.as_deref(),
+                            send,
+                        )
+                        .await
+                    } else {
+                        None
+                    }
+                };
+                let d2 = async {
+                    if chunk.len() > 2 {
+                        head_oci_digest_ro(
+                            scheme,
+                            &parsed.registry,
+                            &parsed.repository,
+                            &stable[chunk[2]].1,
+                            tok_snapshot.as_deref(),
+                            send,
+                        )
+                        .await
+                    } else {
+                        None
+                    }
+                };
+                let d3 = async {
+                    if chunk.len() > 3 {
+                        head_oci_digest_ro(
+                            scheme,
+                            &parsed.registry,
+                            &parsed.repository,
+                            &stable[chunk[3]].1,
+                            tok_snapshot.as_deref(),
+                            send,
+                        )
+                        .await
+                    } else {
+                        None
+                    }
+                };
+                let (r0, r1, r2, r3) = tokio::join!(d0, d1, d2, d3);
+                for (pos, res) in [r0, r1, r2, r3].into_iter().enumerate() {
+                    if pos >= chunk.len() {
+                        continue;
+                    }
+                    let Some(hd) = res.map(|s| s.to_ascii_lowercase()) else {
+                        continue;
+                    };
+                    let idx = chunk[pos];
+                    if running_closest.is_none()
+                        && local_ctx.is_some()
+                        && local_digests.iter().any(|d| d == &hd)
+                    {
+                        running_closest = Some(build_closest_result(
+                            &stable,
+                            idx,
+                            VersionMatchKind::ExactDigest,
+                            "Exact digest match for running container".into(),
+                            None,
+                            None,
+                            effective_created.clone(),
+                            effective_revision.clone(),
+                        ));
+                    }
+                    if remote_idx.is_none() && remote_digests.iter().any(|d| d == &hd) {
+                        remote_idx = Some(idx);
+                    }
+                }
+                let done_running =
+                    running_closest.is_some() || local_ctx.is_none() || local_digests.is_empty();
+                let done_remote = remote_idx.is_some() || remote_digests.is_empty();
+                if done_running && done_remote {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Fallback: fetch OCI manifest metadata for running container digest if created/label missing.
+    if running_closest.is_none()
+        && local_ctx.is_some()
+        && effective_created.is_none()
+        && local_label_match.is_none()
+        && let Some(first_local) = local_digests.first()
+        && let Ok(meta) = fetch_oci_manifest_meta_with(
+            scheme,
+            &parsed.registry,
+            &parsed.repository,
+            first_local,
+            token,
+            send,
+        )
+        .await
+    {
+        if effective_created.is_none() {
+            effective_created = meta.created;
+        }
+        if effective_revision.is_none() {
+            effective_revision = meta.revision;
+        }
+        if let Some(lbl) = meta.version_label.as_deref()
+            && let Some(idx) = find_label_in_stable(&stable, lbl)
+        {
+            local_label_match = Some((idx, lbl.to_owned()));
+        }
+    }
+
+    // Signal 3: Build-date proximity for running container.
+    if running_closest.is_none() && local_ctx.is_some() && !stable.is_empty() {
+        let target_ts = effective_created
+            .as_deref()
+            .and_then(|s| s.parse::<jiff::Timestamp>().ok());
+        let mut best_before: Option<(usize, jiff::Timestamp)> = None;
+        let mut best_after: Option<(usize, jiff::Timestamp)> = None;
+
+        if let Some(target_ts) = target_ts {
+            let mut hub_timestamps: Vec<(usize, jiff::Timestamp)> = Vec::new();
+            for (idx, (_, tag_name)) in stable.iter().enumerate() {
+                if let Some(ts) = raw_tags
+                    .iter()
+                    .find(|r| r.name == *tag_name)
+                    .and_then(|r| r.updated.as_deref())
+                    .and_then(|u| u.parse::<jiff::Timestamp>().ok())
+                {
+                    hub_timestamps.push((idx, ts));
+                }
+            }
+            if !hub_timestamps.is_empty() {
+                for (idx, ts) in hub_timestamps {
+                    if ts <= target_ts {
+                        if best_before.is_none_or(|(_, prev)| ts >= prev) {
+                            best_before = Some((idx, ts));
+                        }
+                    } else if best_after.is_none_or(|(_, prev)| ts <= prev) {
+                        best_after = Some((idx, ts));
+                    }
+                }
+            } else {
+                let mut lo = 0usize;
+                let mut hi = stable.len();
+                let mut probes = 0usize;
+                while lo < hi && probes < 8 {
+                    let mid = lo + (hi - lo) / 2;
+                    probes += 1;
+                    let Ok(meta) = fetch_oci_manifest_meta_with(
+                        scheme,
+                        &parsed.registry,
+                        &parsed.repository,
+                        &stable[mid].1,
+                        token,
+                        send,
+                    )
+                    .await
+                    else {
+                        break;
+                    };
+                    if !local_digests.is_empty() && meta_matches_any_digest(&meta, &local_digests) {
+                        running_closest = Some(build_closest_result(
+                            &stable,
+                            mid,
+                            VersionMatchKind::ExactDigest,
+                            "Exact digest match for running container".into(),
+                            None,
+                            None,
+                            effective_created.clone().or(meta.created),
+                            effective_revision.clone().or(meta.revision),
+                        ));
+                        break;
+                    }
+                    let Some(mid_ts) = meta
+                        .created
+                        .as_deref()
+                        .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+                    else {
+                        break;
+                    };
+                    if mid_ts <= target_ts {
+                        best_before = Some((mid, mid_ts));
+                        lo = mid + 1;
+                    } else {
+                        best_after = Some((mid, mid_ts));
+                        hi = mid;
+                    }
+                }
+            }
+        }
+
+        if running_closest.is_none()
+            && let Some((idx, label)) = local_label_match
+        {
+            let prev_override = best_before
+                .map(|(i, _)| i)
+                .filter(|&i| i != idx)
+                .map(|i| stable[i].1.clone());
+            let next_override = best_after
+                .map(|(i, _)| i)
+                .filter(|&i| i != idx)
+                .map(|i| stable[i].1.clone());
+            running_closest = Some(build_closest_result(
+                &stable,
+                idx,
+                VersionMatchKind::ImageLabel,
+                format!("Matches image version label ({label})"),
+                prev_override,
+                next_override,
+                effective_created,
+                effective_revision,
+            ));
+        } else if running_closest.is_none()
+            && let Some(target_ts) = target_ts
+        {
+            let chosen = match (best_before, best_after) {
+                (Some((bi, bts)), Some((ai, ats))) => {
+                    let d_before = target_ts.as_second().saturating_sub(bts.as_second()).abs();
+                    let d_after = ats.as_second().saturating_sub(target_ts.as_second()).abs();
+                    if d_before <= d_after {
+                        Some((bi, bts))
+                    } else {
+                        Some((ai, ats))
+                    }
+                }
+                (Some((bi, bts)), None) => Some((bi, bts)),
+                (None, Some((ai, ats))) => Some((ai, ats)),
+                (None, None) => None,
+            };
+            if let Some((idx, tag_ts)) = chosen {
+                let reason = format_date_proximity(
+                    tag_ts,
+                    target_ts,
+                    idx + 1 == stable.len() && best_after.is_none(),
+                    idx == 0 && best_before.is_none(),
+                    "running image",
+                );
+                let prev_override = best_before
+                    .map(|(i, _)| i)
+                    .filter(|&i| i != idx)
+                    .map(|i| stable[i].1.clone());
+                let next_override = best_after
+                    .map(|(i, _)| i)
+                    .filter(|&i| i != idx)
+                    .map(|i| stable[i].1.clone());
+                running_closest = Some(build_closest_result(
+                    &stable,
+                    idx,
+                    VersionMatchKind::BuildDate,
+                    reason,
+                    prev_override,
+                    next_override,
+                    effective_created,
+                    effective_revision,
+                ));
+            }
+        }
+    }
+
+    let mut remote_version = remote_idx.map(|i| stable[i].1.clone());
+    if update_available == Some(false)
+        && remote_version.is_none()
+        && let Some(cv) = &running_closest
+    {
+        remote_version = Some(cv.tag.clone());
+    }
+    if update_available.is_none()
+        && local_ctx.is_some()
+        && let (Some(cv), Some(rv)) = (&running_closest, &remote_version)
+        && let (Some(cv_ver), Some(rv_ver)) = (parse_tag_version(&cv.tag), parse_tag_version(rv))
+        && rv_ver.tuple() > cv_ver.tuple()
+    {
+        update_available = Some(true);
+    }
+
+    let remote_tag = RemoteTagStatus {
+        tag: parsed.tag.clone(),
+        remote_digest,
+        remote_updated,
+        remote_version,
+        update_available,
+    };
+    (running_closest, remote_tag)
+}
+
+fn push_unique_digest(out: &mut Vec<String>, digest: &str) {
+    let norm = digest.trim().to_ascii_lowercase();
+    if !norm.is_empty() && !out.iter().any(|d| d == &norm) {
+        out.push(norm);
+    }
+}
+
+fn match_hub_digest_in_stable(
+    digests: &[String],
+    raw_tags: &[RawTag],
+    stable: &[(TagVersion, String)],
+) -> Option<usize> {
+    if digests.is_empty() {
+        return None;
+    }
+    let mut matched = None;
+    for (idx, (_, tag_name)) in stable.iter().enumerate() {
+        if raw_tags.iter().any(|r| {
+            r.name == *tag_name
+                && (r
+                    .digest
+                    .as_deref()
+                    .is_some_and(|d| digests.iter().any(|td| td.eq_ignore_ascii_case(d)))
+                    || r.child_digests
+                        .iter()
+                        .any(|cd| digests.iter().any(|td| td.eq_ignore_ascii_case(cd))))
+        }) {
+            matched = Some(idx);
+        }
+    }
+    matched
+}
+
+fn meta_matches_any_digest(meta: &OciManifestMeta, digests: &[String]) -> bool {
+    meta.digest
+        .as_deref()
+        .is_some_and(|d| digests.iter().any(|td| td.eq_ignore_ascii_case(d)))
+        || meta
+            .child_digests
+            .iter()
+            .any(|cd| digests.iter().any(|td| td.eq_ignore_ascii_case(cd)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1344,6 +2250,7 @@ fn format_date_proximity(
     target_ts: jiff::Timestamp,
     is_newest_edge: bool,
     is_earliest_edge: bool,
+    subject: &str,
 ) -> String {
     let diff = tag_ts.as_second() - target_ts.as_second();
     let abs = diff.abs();
@@ -1357,16 +2264,16 @@ fn format_date_proximity(
     };
     let dir = if abs < 3600 {
         return if is_newest_edge {
-            "Newest release · built within 1h of this commit".into()
+            format!("Newest release · built within 1h of {subject}")
         } else if is_earliest_edge {
-            "Earliest release · built within 1h of this commit".into()
+            format!("Earliest release · built within 1h of {subject}")
         } else {
-            "Built within 1h of this commit".into()
+            format!("Built within 1h of {subject}")
         };
     } else if diff < 0 {
-        format!("{delta} before this commit")
+        format!("{delta} before {subject}")
     } else {
-        format!("{delta} after this commit")
+        format!("{delta} after {subject}")
     };
     if is_newest_edge {
         format!("Newest release · built {dir}")
@@ -2242,5 +3149,244 @@ mod tests {
         .unwrap();
         assert_eq!(hub_match.tag, "1.1.0");
         assert_eq!(hub_match.kind, VersionMatchKind::ExactDigest);
+    }
+
+    #[tokio::test]
+    async fn resolves_latest_update_and_running_tag_across_hub_oci_and_local_signals() {
+        let parsed = parse_image_ref("nginx:latest").unwrap();
+
+        // 1. Docker Hub in-memory: running digest matches 1.26.3, remote :latest points to 1.27.4.
+        let hub_tags = vec![
+            RawTag {
+                name: "1.26.3".into(),
+                updated: Some("2026-10-01T00:00:00Z".into()),
+                digest: Some("sha256:hub_1263".into()),
+                ..Default::default()
+            },
+            RawTag {
+                name: "1.27.3".into(),
+                updated: Some("2026-11-15T00:00:00Z".into()),
+                digest: Some("sha256:hub_1273".into()),
+                ..Default::default()
+            },
+            RawTag {
+                name: "1.27.4".into(),
+                updated: Some("2026-12-10T00:00:00Z".into()),
+                digest: Some("sha256:hub_index_1274".into()),
+                child_digests: vec!["sha256:hub_amd64_1274".into()],
+                ..Default::default()
+            },
+            RawTag {
+                name: "latest".into(),
+                updated: Some("2026-12-10T00:05:00Z".into()),
+                digest: Some("sha256:hub_index_1274".into()),
+                child_digests: vec!["sha256:hub_amd64_1274".into()],
+                ..Default::default()
+            },
+        ];
+
+        let outdated_ctx = LocalImageContext {
+            repo_digests: vec!["sha256:hub_1263".into()],
+            ..Default::default()
+        };
+        let mut none_tok = None;
+        let (cv, rt) = resolve_latest_with(
+            "https",
+            &parsed,
+            &hub_tags,
+            Some(&outdated_ctx),
+            &mut none_tok,
+            |_, _, _, _| async { unreachable!("hub digest match avoids HTTP") },
+        )
+        .await;
+        assert_eq!(rt.update_available, Some(true));
+        assert_eq!(rt.remote_version.as_deref(), Some("1.27.4"));
+        let cv = cv.unwrap();
+        assert_eq!(cv.tag, "1.26.3");
+        assert_eq!(cv.kind, VersionMatchKind::ExactDigest);
+        let info = evaluate_latest(&parsed, &hub_tags, None, Some(cv), rt);
+        assert_eq!(info.status, ImageUpdateStatus::UpdateAvailable);
+        assert_eq!(info.recommended.as_deref(), Some("1.27.4"));
+        assert!(
+            info.all_tags
+                .iter()
+                .any(|t| t.tag == "1.27.3" && t.category == TagCategory::Newer)
+        );
+
+        // 2. Docker Hub in-memory: running child digest matches remote :latest -> UpToDate.
+        let current_ctx = LocalImageContext {
+            repo_digests: vec!["sha256:hub_amd64_1274".into()],
+            ..Default::default()
+        };
+        let (cv2, rt2) = resolve_latest_with(
+            "https",
+            &parsed,
+            &hub_tags,
+            Some(&current_ctx),
+            &mut none_tok,
+            |_, _, _, _| async { unreachable!("hub digest match avoids HTTP") },
+        )
+        .await;
+        assert_eq!(rt2.update_available, Some(false));
+        assert_eq!(rt2.remote_version.as_deref(), Some("1.27.4"));
+        assert_eq!(cv2.as_ref().unwrap().tag, "1.27.4");
+        let info2 = evaluate_latest(&parsed, &hub_tags, None, cv2, rt2);
+        assert_eq!(info2.status, ImageUpdateStatus::UpToDate);
+
+        // 3. Signal 0: same local image also carries semver co-tag.
+        let cotag_ctx = LocalImageContext {
+            repo_digests: vec!["sha256:unknown_hub".into()],
+            local_tags: vec!["1.27.3".into()],
+            ..Default::default()
+        };
+        let (cv3, rt3) = resolve_latest_with(
+            "https",
+            &parsed,
+            &hub_tags,
+            Some(&cotag_ctx),
+            &mut none_tok,
+            |_, _, _, _| async { unreachable!("local co-tag resolves without extra HTTP") },
+        )
+        .await;
+        assert_eq!(rt3.update_available, Some(true));
+        assert_eq!(cv3.as_ref().unwrap().tag, "1.27.3");
+        assert_eq!(cv3.as_ref().unwrap().kind, VersionMatchKind::ExactDigest);
+        assert!(cv3.as_ref().unwrap().reason.contains("1.27.3"));
+
+        // 4. OCI mock: HEAD batch matches both running digest and remote :latest digest.
+        let oci_parsed = parse_image_ref("ghcr.io/org/app:latest").unwrap();
+        let oci_tags: Vec<RawTag> = ["v1.0.0", "v1.1.0", "v1.2.0", "latest"]
+            .into_iter()
+            .map(|name| RawTag {
+                name: name.into(),
+                ..Default::default()
+            })
+            .collect();
+        let oci_ctx = LocalImageContext {
+            repo_digests: vec!["sha256:oci_110".into()],
+            ..Default::default()
+        };
+        let mut tok = Some("tok".into());
+        let (cv4, rt4) = resolve_latest_with(
+            "https",
+            &oci_parsed,
+            &oci_tags,
+            Some(&oci_ctx),
+            &mut tok,
+            |method, url, _, _| async move {
+                let json = |val: serde_json::Value, digest: Option<&str>| {
+                    let mut h = http::HeaderMap::new();
+                    if let Some(d) = digest {
+                        h.insert("docker-content-digest", d.parse().unwrap());
+                    }
+                    Ok((
+                        StatusCode::OK,
+                        h,
+                        Bytes::from(serde_json::to_vec(&val).unwrap()),
+                    ))
+                };
+                if url.ends_with("/manifests/latest") {
+                    return json(
+                        serde_json::json!({"config": {"digest": "sha256:cfg_latest"}}),
+                        Some("sha256:oci_120"),
+                    );
+                }
+                if url.ends_with("/blobs/sha256:cfg_latest") {
+                    return json(serde_json::json!({"created": "2026-12-10T00:00:00Z"}), None);
+                }
+                if method == http::Method::HEAD {
+                    if url.ends_with("/manifests/v1.2.0") {
+                        return json(serde_json::json!({}), Some("sha256:oci_120"));
+                    }
+                    if url.ends_with("/manifests/v1.1.0") {
+                        return json(serde_json::json!({}), Some("sha256:oci_110"));
+                    }
+                }
+                json(serde_json::json!({}), Some("sha256:other"))
+            },
+        )
+        .await;
+        assert_eq!(rt4.update_available, Some(true));
+        assert_eq!(rt4.remote_version.as_deref(), Some("v1.2.0"));
+        assert_eq!(cv4.as_ref().unwrap().tag, "v1.1.0");
+        assert_eq!(cv4.as_ref().unwrap().kind, VersionMatchKind::ExactDigest);
+
+        // 5. OCI label + build-date binary search when digests don't match tags directly.
+        let date_ctx = LocalImageContext {
+            repo_digests: vec!["sha256:custom_build".into()],
+            created: Some("2026-12-05T10:00:00Z".into()),
+            ..Default::default()
+        };
+        let mut tok = Some("tok".into());
+        let (cv5, rt5) = resolve_latest_with(
+            "https",
+            &oci_parsed,
+            &oci_tags,
+            Some(&date_ctx),
+            &mut tok,
+            |method, url, _, _| async move {
+                let json = |val: serde_json::Value, digest: Option<&str>| {
+                    let mut h = http::HeaderMap::new();
+                    if let Some(d) = digest {
+                        h.insert("docker-content-digest", d.parse().unwrap());
+                    }
+                    Ok((
+                        StatusCode::OK,
+                        h,
+                        Bytes::from(serde_json::to_vec(&val).unwrap()),
+                    ))
+                };
+                if url.ends_with("/manifests/latest") {
+                    return json(
+                        serde_json::json!({"config": {"digest": "sha256:cfg_latest"}}),
+                        Some("sha256:oci_latest_custom"),
+                    );
+                }
+                if url.ends_with("/blobs/sha256:cfg_latest") {
+                    return json(serde_json::json!({"created": "2026-12-10T00:00:00Z"}), None);
+                }
+                if method == http::Method::HEAD {
+                    return json(serde_json::json!({}), Some("sha256:different"));
+                }
+                for (tag, cfg, date) in [
+                    ("v1.0.0", "sha256:c0", "2026-12-01T00:00:00Z"),
+                    ("v1.1.0", "sha256:c1", "2026-12-05T08:00:00Z"),
+                    ("v1.2.0", "sha256:c2", "2026-12-09T00:00:00Z"),
+                ] {
+                    if url.ends_with(&format!("/manifests/{tag}")) {
+                        return json(
+                            serde_json::json!({"config": {"digest": cfg}}),
+                            Some("sha256:tag_dig"),
+                        );
+                    }
+                    if url.ends_with(&format!("/blobs/{cfg}")) {
+                        return json(serde_json::json!({"created": date}), None);
+                    }
+                }
+                json(serde_json::json!({}), None)
+            },
+        )
+        .await;
+        assert_eq!(rt5.update_available, Some(true));
+        let cv5 = cv5.unwrap();
+        assert_eq!(cv5.tag, "v1.1.0");
+        assert_eq!(cv5.kind, VersionMatchKind::BuildDate);
+        assert!(cv5.reason.contains("running image"));
+
+        // 6. Without local context, status stays MutableTag with update_available = None.
+        let (cv6, rt6) = resolve_latest_with(
+            "https",
+            &parsed,
+            &hub_tags,
+            None,
+            &mut none_tok,
+            |_, _, _, _| async { unreachable!("hub latest in-memory") },
+        )
+        .await;
+        assert!(cv6.is_none());
+        assert_eq!(rt6.update_available, None);
+        assert_eq!(rt6.remote_version.as_deref(), Some("1.27.4"));
+        let info6 = evaluate_latest(&parsed, &hub_tags, None, cv6, rt6);
+        assert_eq!(info6.status, ImageUpdateStatus::MutableTag);
     }
 }

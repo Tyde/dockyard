@@ -34,6 +34,7 @@ pub(crate) enum QuickAction {
     ToggleLogs,
     ToggleSecurity,
     ToggleProblems,
+    ToggleHostTerminal,
     ScanVulnerabilities,
     ScanSelected,
     ShowComposeOutput,
@@ -317,6 +318,11 @@ impl Palette {
                 "Toggle Problems",
                 "Show or hide Problems panel",
                 QuickAction::ToggleProblems,
+            ),
+            (
+                "Toggle Host Terminal",
+                "Show or hide Host Terminal panel",
+                QuickAction::ToggleHostTerminal,
             ),
         ];
         if ctx.can_scan_security {

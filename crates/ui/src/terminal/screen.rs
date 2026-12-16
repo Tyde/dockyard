@@ -12,10 +12,38 @@ use iced::{
     window,
 };
 
-const ROW: f32 = T.sizes.log_row;
-const CELL: f32 = T.fonts.code_size * 0.6;
+pub(crate) const ROW: f32 = T.sizes.log_row;
+pub(crate) const CELL: f32 = T.fonts.code_size * 0.6;
 
-fn key_bytes(key: Key<&str>, text: Option<&str>, mods: Modifiers, app: bool) -> Option<Vec<u8>> {
+pub(crate) fn is_paste_shortcut(key: Key<&str>, mods: Modifiers) -> bool {
+    let is_v = matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("v"));
+    if !is_v {
+        return false;
+    }
+    if cfg!(target_os = "macos") && mods.logo() && !mods.control() && !mods.alt() {
+        return true;
+    }
+    mods.control() && mods.shift() && !mods.alt() && !mods.logo()
+}
+
+pub(crate) fn format_paste(text: &str, bracketed: bool) -> Vec<u8> {
+    let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+    if !bracketed {
+        return normalized.into_bytes();
+    }
+    let mut out = Vec::with_capacity(normalized.len() + 12);
+    out.extend_from_slice(b"\x1b[200~");
+    out.extend_from_slice(normalized.as_bytes());
+    out.extend_from_slice(b"\x1b[201~");
+    out
+}
+
+pub(crate) fn key_bytes(
+    key: Key<&str>,
+    text: Option<&str>,
+    mods: Modifiers,
+    app: bool,
+) -> Option<Vec<u8>> {
     if mods.logo() {
         return None;
     }
@@ -113,6 +141,52 @@ fn ansi(c: Color) -> Rgba {
     }
 }
 
+pub(crate) fn draw_frame(
+    renderer: &iced::Renderer,
+    bounds: Rectangle,
+    cells: impl IntoIterator<Item = dockyard_terminal::Cell>,
+    cursor: Option<(u16, u16)>,
+    focused: bool,
+) -> Vec<canvas::Geometry> {
+    let mut frame = canvas::Frame::new(renderer, bounds.size());
+    let pos = |col: u16, row: u16| Point::new(col as f32 * CELL, row as f32 * ROW);
+    for cell in cells {
+        let p = pos(cell.col, cell.row);
+        let bg = ansi(cell.bg);
+        if bg != T.bg.editor {
+            frame.fill_rectangle(p, Size::new(CELL, ROW), color(bg));
+        }
+        if cell.ch == ' ' {
+            continue;
+        }
+        let mut fg = ansi(cell.fg);
+        if contrast_ratio(fg, bg) < 4.5 {
+            fg = if contrast_ratio(T.text.on_accent, bg) >= 4.5 {
+                T.text.on_accent
+            } else {
+                Rgba::rgb(0)
+            };
+        }
+        frame.fill_text(canvas::Text {
+            content: cell.ch.to_string(),
+            position: Point::new(p.x, p.y + ROW / 2.),
+            size: Pixels(T.fonts.code_size),
+            font: Font::with_name(T.fonts.code_family),
+            align_y: alignment::Vertical::Center,
+            color: color(fg),
+            ..Default::default()
+        });
+    }
+    if focused && let Some((x, y)) = cursor {
+        frame.fill_rectangle(
+            pos(x, y),
+            Size::new(T.sizes.unit / 2., ROW),
+            color(T.border.accent),
+        );
+    }
+    vec![frame.into_geometry()]
+}
+
 pub(super) struct Screen<'a>(pub(super) &'a Tab);
 impl canvas::Program<Message> for Screen<'_> {
     type State = Option<super::Id>;
@@ -180,47 +254,14 @@ impl canvas::Program<Message> for Screen<'_> {
         bounds: Rectangle,
         _: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let pos = |col: u16, row: u16| Point::new(col as f32 * CELL, row as f32 * ROW);
         let tab = self.0;
-        for cell in tab.terminal.cells() {
-            let p = pos(cell.col, cell.row);
-            let bg = ansi(cell.bg);
-            if bg != T.bg.editor {
-                frame.fill_rectangle(p, Size::new(CELL, ROW), color(bg));
-            }
-            if cell.ch == ' ' {
-                continue;
-            }
-            let mut fg = ansi(cell.fg);
-            if contrast_ratio(fg, bg) < 4.5 {
-                fg = if contrast_ratio(T.text.on_accent, bg) >= 4.5 {
-                    T.text.on_accent
-                } else {
-                    Rgba::rgb(0)
-                };
-            }
-            frame.fill_text(canvas::Text {
-                content: cell.ch.to_string(),
-                position: Point::new(p.x, p.y + ROW / 2.),
-                size: Pixels(T.fonts.code_size),
-                font: Font::with_name(T.fonts.code_family),
-                align_y: alignment::Vertical::Center,
-                color: color(fg),
-                ..Default::default()
-            });
-        }
-        if *focus == Some(tab.id)
-            && tab.ended.is_none()
-            && let Some((x, y)) = tab.terminal.cursor()
-        {
-            frame.fill_rectangle(
-                pos(x, y),
-                Size::new(T.sizes.unit / 2., ROW),
-                color(T.border.accent),
-            );
-        }
-        vec![frame.into_geometry()]
+        draw_frame(
+            renderer,
+            bounds,
+            tab.terminal.cells(),
+            tab.terminal.cursor(),
+            *focus == Some(tab.id) && tab.ended.is_none(),
+        )
     }
 }
 
@@ -244,6 +285,28 @@ mod tests {
         assert_eq!(
             key_bytes(Key::Character("v"), Some("v"), Modifiers::LOGO, false),
             None
+        );
+    }
+
+    #[test]
+    fn paste_shortcut_and_formatting() {
+        assert!(is_paste_shortcut(
+            Key::Character("v"),
+            Modifiers::CTRL | Modifiers::SHIFT
+        ));
+        assert!(is_paste_shortcut(
+            Key::Character("V"),
+            Modifiers::CTRL | Modifiers::SHIFT
+        ));
+        assert!(!is_paste_shortcut(Key::Character("v"), Modifiers::CTRL));
+        assert_eq!(
+            is_paste_shortcut(Key::Character("v"), Modifiers::LOGO),
+            cfg!(target_os = "macos")
+        );
+        assert_eq!(format_paste("a\r\nb\nc", false), b"a\rb\rc".to_vec());
+        assert_eq!(
+            format_paste("echo hi\n", true),
+            b"\x1b[200~echo hi\r\x1b[201~".to_vec()
         );
     }
 }

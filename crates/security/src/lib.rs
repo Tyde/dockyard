@@ -20,7 +20,7 @@ use dockyard_core::{
     ContainerPackageInventory, ContainerScanReport, ImageUpdateSuggestion, ResourceId, ScanSource,
     ScannerStatus, Vulnerability,
 };
-use dockyard_editor::ImageLookupFn;
+use dockyard_editor::{ImageContextLookupFn, ImageLookupFn, LocalImageContext};
 use parking_lot::RwLock;
 use tokio::sync::Notify;
 
@@ -40,6 +40,7 @@ pub struct ScanInput {
     pub project_name: Option<String>,
     pub image_ref: String,
     pub image_digest: Option<String>,
+    pub local_context: Option<LocalImageContext>,
     pub is_remote_host: bool,
 }
 
@@ -65,13 +66,17 @@ pub struct Scanner {
     detected: tokio::sync::OnceCell<DetectedScanners>,
     osv: OsvClient,
     sbom: SbomClient,
-    lookup: ImageLookupFn,
+    lookup: ImageContextLookupFn,
     cache: RwLock<HashMap<String, CachedScan>>,
     inflight: tokio::sync::Mutex<HashMap<String, Arc<Notify>>>,
 }
 
 impl Scanner {
     pub fn new(lookup: ImageLookupFn) -> Self {
+        Self::new_with_context(Arc::new(move |image_ref, _local_ctx| lookup(image_ref)))
+    }
+
+    pub fn new_with_context(lookup: ImageContextLookupFn) -> Self {
         Self {
             detected: tokio::sync::OnceCell::new(),
             osv: OsvClient::new(),
@@ -228,11 +233,11 @@ async fn run_hybrid_scan(
     detected: &DetectedScanners,
     osv: &OsvClient,
     sbom: &SbomClient,
-    lookup: &ImageLookupFn,
+    lookup: &ImageContextLookupFn,
     inspector: &PackageInspectorFn,
     input: &ScanInput,
 ) -> CachedScan {
-    let update_fut = (lookup)(input.image_ref.clone());
+    let update_fut = (lookup)(input.image_ref.clone(), input.local_context.clone());
     let scan_fut = async {
         if let Some((source, vulns)) =
             cli::scan_with_cli(detected, &input.image_ref, input.is_remote_host).await
@@ -321,6 +326,7 @@ mod tests {
                     newer_versions: Vec::new(),
                     all_tags: Vec::new(),
                     closest_version: None,
+                    remote_tag: None,
                     note: None,
                 }
             })
@@ -339,6 +345,7 @@ mod tests {
             project_name: None,
             image_ref: "nginx:1.27.3".into(),
             image_digest: Some("sha256:shared-digest".into()),
+            local_context: None,
             is_remote_host: false,
         }
     }

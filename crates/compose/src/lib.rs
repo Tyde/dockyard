@@ -11,8 +11,8 @@ pub use worker::{Session, TrackedFile, run};
 
 use dockyard_core::{Health, HealthClass, ResourceId, ResourceKind, Store};
 use dockyard_editor::{
-    Decorations, Diagnostic, DiffEntry, Document, Gutter, HoverInfo, ImageLookupFn, Inlay,
-    InlayKind, Provider, QuickFix, YamlLocation,
+    Decorations, Diagnostic, DiffEntry, Document, Gutter, HoverInfo, ImageContextLookupFn,
+    ImageLookupFn, ImageTagWatch, Inlay, InlayKind, Provider, QuickFix, YamlLocation,
 };
 use model::Project;
 
@@ -30,6 +30,10 @@ impl Provider for DemoServices {
 
     fn image_lookup(&self) -> Option<ImageLookupFn> {
         Some(registry::fake_lookup())
+    }
+
+    fn image_lookup_with_context(&self) -> Option<ImageContextLookupFn> {
+        Some(registry::fake_lookup_with_context())
     }
 }
 
@@ -243,6 +247,7 @@ impl Provider for Services {
         }
 
         provide_image_tag_diagnostics(doc, &model, output);
+        provide_image_watches(doc, &model, &service_ids, output);
         provide_port_collision_diagnostics(doc, &model, project_name, &service_ids, output);
         provide_healthcheck_diagnostics(doc, &model, &service_ids, output);
         provide_virtual_env_inlays(doc, &model, output);
@@ -262,6 +267,14 @@ impl Provider for Services {
             registry::fake_lookup()
         } else {
             registry::live_lookup()
+        })
+    }
+
+    fn image_lookup_with_context(&self) -> Option<ImageContextLookupFn> {
+        Some(if self.fake_registry {
+            registry::fake_lookup_with_context()
+        } else {
+            registry::live_lookup_with_context()
         })
     }
 }
@@ -408,6 +421,50 @@ fn provide_image_tag_diagnostics(doc: &Document<'_>, model: &Project, output: &m
             range,
             message,
             fix: None,
+        });
+    }
+}
+
+fn provide_image_watches(
+    doc: &Document<'_>,
+    model: &Project,
+    service_ids: &std::collections::HashMap<String, ResourceId>,
+    output: &mut Decorations,
+) {
+    for entry in &model.services {
+        let Some(range) = entry.image.clone() else {
+            continue;
+        };
+        let Some(raw) = doc.source.get(range.clone()) else {
+            continue;
+        };
+        let Some(resolved) = resolve_scalar(raw, doc.env) else {
+            continue;
+        };
+        if dockyard_diagnostics::compose::unpinned_image_tag(&resolved).is_none() {
+            continue;
+        }
+        let line = doc.source[..range.start]
+            .bytes()
+            .filter(|b| *b == b'\n')
+            .count();
+        let local_context = service_ids
+            .get(&entry.name)
+            .and_then(|sid| {
+                doc.store
+                    .children(sid)
+                    .into_iter()
+                    .filter(|id| id.kind == ResourceKind::Container)
+                    .filter_map(|id| doc.store.get(&id))
+                    .next()
+            })
+            .map(|c| dockyard_editor::local_image_context_for_container(doc.store, &c))
+            .filter(|ctx| !ctx.is_empty());
+        output.image_watches.push(ImageTagWatch {
+            line,
+            service: entry.name.clone(),
+            image_ref: resolved,
+            local_context,
         });
     }
 }
@@ -1440,5 +1497,84 @@ mod tests {
         assert!(out.inlays.iter().any(|i| i.text == "→ unset: MISSING_VAR"
             && i.kind == InlayKind::VirtualValue { unresolved: true }));
         assert!(!out.inlays.iter().any(|i| i.text.contains("supersecret")));
+    }
+
+    #[test]
+    fn populates_image_watches_for_explicit_and_implicit_latest_services() {
+        let store = Store::new(Default::default());
+        let backend = dockyard_core::BackendId("docker:local".into());
+        let proj_id = ResourceId::new(&backend, ResourceKind::ComposeProject, "mystack");
+        let svc_id = ResourceId::new(&backend, ResourceKind::ComposeService, "mystack/web");
+        let cont_id = ResourceId::new(&backend, ResourceKind::Container, "c1");
+        store.apply(dockyard_core::BackendEvent::Upsert(
+            dockyard_core::ResourceSnapshot {
+                id: proj_id.clone(),
+                parent: None,
+                name: "mystack".into(),
+                health: Health::Running,
+                labels: Default::default(),
+                detail: serde_json::json!({}),
+            },
+        ));
+        store.apply(dockyard_core::BackendEvent::Upsert(
+            dockyard_core::ResourceSnapshot {
+                id: svc_id.clone(),
+                parent: Some(proj_id),
+                name: "web".into(),
+                health: Health::Running,
+                labels: Default::default(),
+                detail: serde_json::json!({"image": "nginx:latest"}),
+            },
+        ));
+        store.apply(dockyard_core::BackendEvent::Upsert(
+            dockyard_core::ResourceSnapshot {
+                id: cont_id,
+                parent: Some(svc_id),
+                name: "mystack-web-1".into(),
+                health: Health::Running,
+                labels: Default::default(),
+                detail: serde_json::json!({
+                    "image": "nginx:latest",
+                    "image_digest": "sha256:abc123456789000",
+                }),
+            },
+        ));
+
+        let source = concat!(
+            "name: mystack\n",
+            "services:\n",
+            "  web:\n",
+            "    image: nginx:latest\n",
+            "  proxy:\n",
+            "    image: caddy\n",
+            "  db:\n",
+            "    image: postgres:16-alpine\n",
+        );
+        let env = dockyard_editor::EnvMap::default();
+        let mut syntax = dockyard_editor::Syntax::new(dockyard_editor::Language::Yaml);
+        syntax.highlight(source);
+        let mappings = syntax.mappings(source);
+        let doc = Document {
+            source,
+            mappings: &mappings,
+            env: &env,
+            store: &store,
+            backend: &backend,
+        };
+        let out = Decorations::collect(&doc, [&Services::default() as &dyn Provider]);
+        assert_eq!(out.image_watches.len(), 2);
+        assert_eq!(out.image_watches[0].service, "web");
+        assert_eq!(out.image_watches[0].image_ref, "nginx:latest");
+        assert_eq!(out.image_watches[0].line, 3);
+        assert_eq!(
+            out.image_watches[0]
+                .local_context
+                .as_ref()
+                .and_then(|c| c.image_id.as_deref()),
+            Some("sha256:abc123456789000")
+        );
+        assert_eq!(out.image_watches[1].service, "proxy");
+        assert_eq!(out.image_watches[1].image_ref, "caddy");
+        assert_eq!(out.image_watches[1].line, 5);
     }
 }

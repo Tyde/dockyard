@@ -641,6 +641,7 @@ impl Tree {
         selected: Option<&ResourceId>,
         allow_keyboard: bool,
         show_stack_actions: bool,
+        width: f32,
     ) -> Element<'_, Message> {
         use iced::widget::{Space, button, column, container, row, text, text_input, tooltip};
         let mut header_row = row![
@@ -765,7 +766,7 @@ impl Tree {
                 allow_keyboard,
             }
         ]
-        .width(T.sizes.tree_width)
+        .width(width)
         .height(Length::Fill)
         .into()
     }

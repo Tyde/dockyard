@@ -3,6 +3,7 @@
 use crate::{EnvMap, Mapping};
 use dockyard_core::{BackendId, HealthClass, ResourceId, Store};
 use std::ops::Range;
+use std::sync::Arc;
 
 pub struct Document<'a> {
     pub source: &'a str,
@@ -26,6 +27,20 @@ pub trait Provider: Send + Sync {
     fn image_lookup(&self) -> Option<crate::ImageLookupFn> {
         None
     }
+
+    fn image_lookup_with_context(&self) -> Option<crate::ImageContextLookupFn> {
+        self.image_lookup().map(|lookup| {
+            Arc::new(move |image_ref, _local_ctx| lookup(image_ref)) as crate::ImageContextLookupFn
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageTagWatch {
+    pub line: usize,
+    pub service: String,
+    pub image_ref: String,
+    pub local_context: Option<crate::LocalImageContext>,
 }
 
 #[derive(Default)]
@@ -34,6 +49,7 @@ pub struct Decorations {
     pub inlays: Vec<Inlay>,
     pub diagnostics: Vec<Diagnostic>,
     pub diffs: Vec<DiffEntry>,
+    pub image_watches: Vec<ImageTagWatch>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

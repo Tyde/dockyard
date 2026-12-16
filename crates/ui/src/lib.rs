@@ -3,8 +3,10 @@ mod compose;
 mod compose_output;
 mod connections;
 mod diagnostics;
+mod divider;
 mod editor;
 mod files;
+mod host_terminal;
 mod icons;
 mod inspector;
 mod lifecycle;
@@ -30,7 +32,7 @@ fn color(c: Rgba) -> iced::Color {
     iced::Color::from_rgba(r, g, b, a)
 }
 pub use connections::{ConnectionHost, SwitchedBackend};
-pub use dockyard_editor::Provider;
+pub use dockyard_editor::{Provider, local_image_context_for_container};
 pub use security::{ScanTarget, SecurityHost};
 pub use shell::{
     AppWorkspace, ComposeActions, DockerActions, LocalCompose, LocalFile, SaveFn, run, run_app,

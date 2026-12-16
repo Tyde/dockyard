@@ -933,7 +933,11 @@ impl Logs {
         bar.into()
     }
 
-    pub(crate) fn picker_view(&self, window: Size) -> Option<Element<'_, Message>> {
+    pub(crate) fn picker_view(
+        &self,
+        window: Size,
+        panel_height: f32,
+    ) -> Option<Element<'_, Message>> {
         if !self.is_picker_open() {
             return None;
         }
@@ -1167,7 +1171,10 @@ impl Logs {
         let card_width = 340.0_f32.min((window.width - 16.0).max(220.0));
         let edge = 8.0_f32;
         let anchor = self.picker_anchor.unwrap_or(Rectangle::new(
-            Point::new(u * 12.0, (window.height - T.sizes.logs_height).max(edge)),
+            Point::new(
+                u * 12.0,
+                (window.height - T.sizes.status_bar - panel_height).max(edge),
+            ),
             Size::new(140.0, 24.0),
         ));
         let left = anchor
@@ -2094,7 +2101,10 @@ mod tests {
             Some(Action::FocusPicker)
         );
         assert!(logs.is_picker_open());
-        assert!(logs.picker_view(Size::new(1440.0, 900.0)).is_some());
+        assert!(
+            logs.picker_view(Size::new(1440.0, 900.0), T.sizes.logs_height)
+                .is_some()
+        );
 
         // Filter by project group and container name tokens.
         logs.update(Message::PickerQuery("alpha post".into()));
