@@ -7,7 +7,10 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use bollard::{
-    Docker, errors::Error as BollardError, query_parameters::DownloadFromContainerOptionsBuilder,
+    Docker,
+    errors::Error as BollardError,
+    exec::{CreateExecOptions, StartExecOptions, StartExecResults},
+    query_parameters::DownloadFromContainerOptionsBuilder,
 };
 use dockyard_core::{
     BackendError, ContainerEntry, ContainerEntryKind, ContainerFile, ContainerFilesResponse,
@@ -24,6 +27,39 @@ const MAX_NAME_BYTES: usize = 255;
 const MAX_LINK_BYTES: usize = 4096;
 const MAX_METADATA_BYTES: u64 = 64 * 1024;
 const MAX_LISTING_STRING_BYTES: usize = 1024 * 1024;
+const MAX_EXEC_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Fixed read-only script used for running containers. The requested path is passed as
+/// positional argument `$1` and never interpolated into this script.
+const LIST_SCRIPT: &str = r#"LC_ALL=C
+export LC_ALL
+cd "$1" 2>/dev/null || exit 3
+count=0
+for p in * .[!.]* ..?*; do
+  f="./$p"
+  [ -e "$f" ] || [ -L "$f" ] || continue
+  count=$((count + 1))
+  if [ "$count" -gt 2001 ]; then break; fi
+  if [ -L "$f" ]; then
+    t=l
+    size=
+    link=$(readlink "$f" 2>/dev/null) || link=
+  elif [ -d "$f" ]; then
+    t=d
+    size=
+    link=
+  elif [ -f "$f" ]; then
+    t=f
+    link=
+    size=$(stat -c %s "$f" 2>/dev/null) || size=$(wc -c < "$f" 2>/dev/null) || size=
+  else
+    t=o
+    size=
+    link=
+  fi
+  printf '%s\000' "$t" "$size" "$link" "$p"
+done
+"#;
 
 pub(super) enum Operation {
     List,
@@ -34,6 +70,7 @@ pub(super) struct Request {
     container: String,
     path: String,
     operation: Operation,
+    running: bool,
 }
 
 impl Request {
@@ -48,20 +85,28 @@ impl Request {
                 "Container files are only available for containers".into(),
             ));
         }
-        if !inventory.contains_key(target) {
-            return Err(BackendError::NotFound(target.clone()));
-        }
+        let snapshot = inventory
+            .get(target)
+            .ok_or_else(|| BackendError::NotFound(target.clone()))?;
+        let running = snapshot
+            .detail
+            .get("running")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
         let path = normalize_path(path).map_err(BackendError::Failed)?;
         Ok(Self {
             container: target.key.clone(),
             path,
             operation,
+            running,
         })
     }
 
     pub async fn execute(self, docker: Docker) -> Result<ContainerFilesResponse, BackendError> {
         match self.operation {
-            Operation::List => list_directory(&docker, &self.container, &self.path).await,
+            Operation::List => {
+                list_container_directory(&docker, &self.container, &self.path, self.running).await
+            }
             Operation::Read => read_file(&docker, &self.container, &self.path).await,
         }
     }
@@ -101,23 +146,26 @@ pub(super) fn normalize_path(path: &str) -> Result<String, String> {
     }
 }
 
-async fn list_directory(
+async fn list_container_directory(
     docker: &Docker,
     container: &str,
     path: &str,
+    running: bool,
 ) -> Result<ContainerFilesResponse, BackendError> {
     let path = normalize_path(path).map_err(BackendError::Failed)?;
     let future = async {
-        let options = DownloadFromContainerOptionsBuilder::default()
-            .path(&path)
-            .build();
-        let stream = docker
-            .download_from_container(container, Some(options))
-            .map_err(|error| transport_message(&error, &path));
-        let listing = list_archive(stream, &path)
-            .await
-            .map_err(BackendError::Failed)?;
-        Ok(ContainerFilesResponse::Listing(listing))
+        if running {
+            match exec_list_directory(docker, container, &path).await? {
+                ExecListOutcome::Listing(listing) => Ok(ContainerFilesResponse::Listing(listing)),
+                ExecListOutcome::Fallback => Ok(ContainerFilesResponse::Listing(
+                    archive_listing(docker, container, &path).await?,
+                )),
+            }
+        } else {
+            Ok(ContainerFilesResponse::Listing(
+                archive_listing(docker, container, &path).await?,
+            ))
+        }
     };
     match tokio::time::timeout(OP_TIMEOUT, future).await {
         Ok(result) => result,
@@ -125,6 +173,197 @@ async fn list_directory(
             "Container directory request timed out: {path}"
         ))),
     }
+}
+
+async fn archive_listing(
+    docker: &Docker,
+    container: &str,
+    path: &str,
+) -> Result<ContainerListing, BackendError> {
+    let options = DownloadFromContainerOptionsBuilder::default()
+        .path(path)
+        .build();
+    let stream = docker
+        .download_from_container(container, Some(options))
+        .map_err(|error| transport_message(&error, path));
+    list_archive(stream, path)
+        .await
+        .map_err(BackendError::Failed)
+}
+
+enum ExecListOutcome {
+    Listing(ContainerListing),
+    Fallback,
+}
+
+async fn exec_list_directory(
+    docker: &Docker,
+    container: &str,
+    path: &str,
+) -> Result<ExecListOutcome, BackendError> {
+    let cmd = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        LIST_SCRIPT.to_owned(),
+        "sh".to_owned(),
+        path.to_owned(),
+    ];
+    let created = match docker
+        .create_exec(
+            container,
+            CreateExecOptions::<String> {
+                attach_stdin: Some(false),
+                attach_stdout: Some(true),
+                attach_stderr: Some(false),
+                tty: Some(false),
+                cmd: Some(cmd),
+                ..Default::default()
+            },
+        )
+        .await
+    {
+        Ok(created) => created,
+        Err(_) => return Ok(ExecListOutcome::Fallback),
+    };
+    let output = match docker
+        .start_exec(
+            &created.id,
+            Some(StartExecOptions {
+                tty: false,
+                ..Default::default()
+            }),
+        )
+        .await
+    {
+        Ok(StartExecResults::Attached { output, .. }) => output,
+        Ok(StartExecResults::Detached) | Err(_) => return Ok(ExecListOutcome::Fallback),
+    };
+    let mut bytes = Vec::new();
+    let mut output = output;
+    while let Some(chunk) = output.next().await {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(_) => return Ok(ExecListOutcome::Fallback),
+        };
+        let chunk = chunk.into_bytes();
+        if bytes.len().saturating_add(chunk.len()) > MAX_EXEC_OUTPUT_BYTES {
+            return Err(BackendError::Failed(
+                "Container directory listing output exceeded 16 MiB".into(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let inspected = match docker.inspect_exec(&created.id).await {
+        Ok(inspected) => inspected,
+        Err(_) => return Ok(ExecListOutcome::Fallback),
+    };
+    interpret_exec_result(&bytes, inspected.exit_code, path)
+}
+
+fn interpret_exec_result(
+    output: &[u8],
+    exit_code: Option<i64>,
+    path: &str,
+) -> Result<ExecListOutcome, BackendError> {
+    match exit_code {
+        Some(0) => {
+            let listing = parse_exec_listing(output, path).map_err(BackendError::Failed)?;
+            Ok(ExecListOutcome::Listing(listing))
+        }
+        Some(3) => Err(BackendError::Failed(format!(
+            "Path is not a directory, was not found, or cannot be read: {path}"
+        ))),
+        Some(125..=127) | None => Ok(ExecListOutcome::Fallback),
+        Some(code) => Err(BackendError::Failed(format!(
+            "Container directory listing failed with exit code {code}"
+        ))),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExecRecord {
+    name: String,
+    kind: ContainerEntryKind,
+    size: u64,
+    link: String,
+}
+
+fn parse_exec_listing(output: &[u8], requested: &str) -> Result<ContainerListing, String> {
+    let records = parse_exec_records(output)?;
+    let mut collector = ChildCollector::new();
+    for record in records {
+        collector.add(
+            requested,
+            &record.name,
+            record.kind,
+            record.size,
+            &record.link,
+        );
+    }
+    Ok(collector.finish(requested))
+}
+
+fn parse_exec_records(output: &[u8]) -> Result<Vec<ExecRecord>, String> {
+    if output.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some((&0, body)) = output.split_last() else {
+        return Err("Container directory listing has an incomplete record".into());
+    };
+    let fields: Vec<&[u8]> = body.split(|&byte| byte == 0).collect();
+    let (chunks, remainder) = fields.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return Err("Container directory listing has a malformed record".into());
+    }
+    let mut records = Vec::with_capacity(chunks.len());
+    for fields in chunks {
+        let kind = match fields[0] {
+            [b'd'] => ContainerEntryKind::Directory,
+            [b'l'] => ContainerEntryKind::Symlink,
+            [b'f'] => ContainerEntryKind::File,
+            [b'o'] => ContainerEntryKind::Other,
+            _ => return Err("Container directory listing has an invalid entry type".into()),
+        };
+        let size = parse_exec_size(fields[1])?;
+        let link = String::from_utf8_lossy(fields[2]).into_owned();
+        let name = String::from_utf8_lossy(fields[3]).into_owned();
+        if !valid_child_name(&name) {
+            return Err("Container directory listing has an invalid entry name".into());
+        }
+        records.push(ExecRecord {
+            name,
+            kind,
+            size,
+            link,
+        });
+    }
+    Ok(records)
+}
+
+fn parse_exec_size(field: &[u8]) -> Result<u64, String> {
+    let trimmed = trim_ascii_whitespace(field);
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    if !trimmed.iter().all(u8::is_ascii_digit) {
+        return Err("Container directory listing has an invalid entry size".into());
+    }
+    std::str::from_utf8(trimmed)
+        .map_err(|_| "Container directory listing has an invalid entry size".to_owned())?
+        .parse::<u64>()
+        .map_err(|_| "Container directory listing has an invalid entry size".to_owned())
+}
+
+fn trim_ascii_whitespace(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|byte| !byte.is_ascii_whitespace())
+        .map_or(start, |index| index + 1);
+    &bytes[start..end]
 }
 
 async fn read_file(
@@ -866,7 +1105,7 @@ where
 mod tests {
     use super::*;
     use futures_util::stream;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
     fn chunks(bytes: &[u8]) -> Vec<Result<Vec<u8>, String>> {
@@ -960,6 +1199,20 @@ mod tests {
             .unwrap();
     }
 
+    fn append_exec_record(output: &mut Vec<u8>, kind: &str, size: &str, link: &str, name: &str) {
+        for field in [kind, size, link, name] {
+            output.extend_from_slice(field.as_bytes());
+            output.push(0);
+        }
+    }
+
+    fn exec_log_frame(stream: u8, payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![stream, 0, 0, 0];
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
+
     fn sample_archive() -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
         append_dir(&mut builder, "app/");
@@ -1034,7 +1287,16 @@ mod tests {
             Request::new(&container, "../etc", Operation::Read, &inventory),
             Err(BackendError::Failed(_))
         ));
-        assert!(Request::new(&container, "/app//", Operation::List, &inventory).is_ok());
+        let request = Request::new(&container, "/app//", Operation::List, &inventory).unwrap();
+        assert!(!request.running);
+
+        let running_target = ResourceId::new(&backend, ResourceKind::Container, "running");
+        let mut running_snapshot = snapshot(running_target.clone());
+        running_snapshot.detail = serde_json::json!({"running": true});
+        let running_inventory = HashMap::from([(running_target.clone(), running_snapshot)]);
+        let request =
+            Request::new(&running_target, "/", Operation::List, &running_inventory).unwrap();
+        assert!(request.running);
     }
 
     #[tokio::test]
@@ -1677,6 +1939,166 @@ mod tests {
         }));
     }
 
+    #[test]
+    fn exec_record_parser_handles_kinds_odd_names_sizes_and_trailing_nul() {
+        let mut output = Vec::new();
+        append_exec_record(&mut output, "d", "", "", "src");
+        append_exec_record(
+            &mut output,
+            "l",
+            "",
+            "/link target\nwith newline",
+            "current",
+        );
+        append_exec_record(&mut output, "f", "  123\t\n", "", "file.txt");
+        append_exec_record(&mut output, "f", "", "", "empty");
+        append_exec_record(&mut output, "o", "", "", "..odd");
+        append_exec_record(&mut output, "f", " 7 ", "", "line\nbreak space.txt");
+        assert_eq!(output.last(), Some(&0));
+
+        let listing = parse_exec_listing(&output, "/app").unwrap();
+        assert_eq!(listing.path, "/app");
+        assert!(!listing.truncated);
+        let summary: Vec<_> = listing
+            .entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.name.as_str(),
+                    entry.kind,
+                    entry.path.as_str(),
+                    entry.size,
+                    entry.link_target.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("src", ContainerEntryKind::Directory, "/app/src", 0, None),
+                ("..odd", ContainerEntryKind::Other, "/app/..odd", 0, None),
+                (
+                    "current",
+                    ContainerEntryKind::Symlink,
+                    "/app/current",
+                    0,
+                    Some("/link target\nwith newline")
+                ),
+                ("empty", ContainerEntryKind::File, "/app/empty", 0, None),
+                (
+                    "file.txt",
+                    ContainerEntryKind::File,
+                    "/app/file.txt",
+                    123,
+                    None
+                ),
+                (
+                    "line\nbreak space.txt",
+                    ContainerEntryKind::File,
+                    "/app/line\nbreak space.txt",
+                    7,
+                    None
+                ),
+            ]
+        );
+
+        assert!(parse_exec_listing(b"", "/app").unwrap().entries.is_empty());
+        assert_eq!(parse_exec_size(b" 42\n").unwrap(), 42);
+        assert_eq!(parse_exec_size(b"\t ").unwrap(), 0);
+    }
+
+    #[test]
+    fn exec_record_parser_rejects_malformed_records() {
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("incomplete", b"d\0\0\0name".to_vec()),
+            ("short fields", b"d\0\0\0name\0\0".to_vec()),
+            ("only nul", b"\0".to_vec()),
+            ("invalid type", b"x\0\0\0name\0".to_vec()),
+            ("invalid size", b"f\0abc\0\0name\0".to_vec()),
+            ("negative size", b"f\0-1\0\0name\0".to_vec()),
+            ("empty name", b"d\0\0\0\0".to_vec()),
+            ("slash name", b"f\0\0\0a/b\0".to_vec()),
+            ("dotdot name", b"d\0\0\0..\0".to_vec()),
+            ("overlong name", {
+                let mut bytes = b"f\0\0\0".to_vec();
+                bytes.extend(std::iter::repeat_n(b'n', MAX_NAME_BYTES + 1));
+                bytes.push(0);
+                bytes
+            }),
+        ];
+        for (label, bytes) in cases {
+            let err = parse_exec_listing(&bytes, "/app").unwrap_err();
+            assert!(!err.is_empty(), "missing error for {label}");
+        }
+        let err = interpret_exec_result(b"d\0\0\0name", Some(0), "/app")
+            .err()
+            .unwrap();
+        assert!(matches!(err, BackendError::Failed(message) if message.contains("incomplete")));
+    }
+
+    #[test]
+    fn exec_listing_dedups_before_cap_and_marks_overflow() {
+        let mut output = Vec::new();
+        for index in 1..=MAX_ENTRIES {
+            append_exec_record(&mut output, "f", "1", "", &format!("file-{index:04}"));
+        }
+        append_exec_record(&mut output, "d", "", "", "file-0001");
+        let listing = parse_exec_listing(&output, "/app").unwrap();
+        assert_eq!(listing.entries.len(), MAX_ENTRIES);
+        assert!(!listing.truncated);
+        let first = listing
+            .entries
+            .iter()
+            .find(|entry| entry.name == "file-0001")
+            .unwrap();
+        assert_eq!(first.kind, ContainerEntryKind::File);
+        assert_eq!(first.size, 1);
+
+        let mut overflow = Vec::new();
+        for index in 1..=MAX_ENTRIES + 1 {
+            append_exec_record(&mut overflow, "f", "0", "", &format!("file-{index:04}"));
+        }
+        let listing = parse_exec_listing(&overflow, "/app").unwrap();
+        assert_eq!(listing.entries.len(), MAX_ENTRIES);
+        assert!(listing.truncated);
+    }
+
+    #[test]
+    fn exec_exit_codes_map_to_listing_errors_and_fallback() {
+        let ok = interpret_exec_result(b"", Some(0), "/app").unwrap();
+        assert!(matches!(ok, ExecListOutcome::Listing(listing) if listing.entries.is_empty()));
+        for code in [125, 126, 127] {
+            let outcome = interpret_exec_result(b"", Some(code), "/app").unwrap();
+            assert!(matches!(outcome, ExecListOutcome::Fallback));
+        }
+        assert!(matches!(
+            interpret_exec_result(b"", None, "/app").unwrap(),
+            ExecListOutcome::Fallback
+        ));
+        let err = interpret_exec_result(b"", Some(3), "/missing")
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, BackendError::Failed(message) if message.contains("directory") && message.contains("not found"))
+        );
+        let err = interpret_exec_result(b"", Some(2), "/app").err().unwrap();
+        assert!(matches!(err, BackendError::Failed(message) if message.contains("exit code 2")));
+    }
+
+    #[test]
+    fn fixed_listing_script_is_read_only_and_bounded() {
+        assert!(LIST_SCRIPT.contains("LC_ALL=C"));
+        assert!(LIST_SCRIPT.contains("cd \"$1\""));
+        assert!(LIST_SCRIPT.contains("for p in * .[!.]* ..?*;"));
+        assert!(LIST_SCRIPT.contains("-gt 2001"));
+        assert!(LIST_SCRIPT.contains("readlink"));
+        assert!(LIST_SCRIPT.contains("stat -c %s"));
+        assert!(LIST_SCRIPT.contains("wc -c"));
+        assert!(LIST_SCRIPT.contains("printf '%s\\000'"));
+        assert!(LIST_SCRIPT.contains("exit 3"));
+        assert!(!LIST_SCRIPT.contains("/app"));
+    }
+
     #[tokio::test]
     async fn container_file_debug_redacts_bytes() {
         let mut builder = tar::Builder::new(Vec::new());
@@ -1742,7 +2164,9 @@ mod tests {
             Docker::connect_with_http(&format!("http://{addr}"), 5, bollard::API_DEFAULT_VERSION)
                 .unwrap();
 
-        let listing = list_directory(&docker, "c1", "/app//").await.unwrap();
+        let listing = list_container_directory(&docker, "c1", "/app//", false)
+            .await
+            .unwrap();
         let ContainerFilesResponse::Listing(listing) = listing else {
             panic!("expected listing");
         };
@@ -1758,10 +2182,178 @@ mod tests {
         assert_eq!(file.path, "/app/README.md");
         assert_eq!(file.bytes, b"hello");
 
-        let err = list_directory(&docker, "c1", "/missing").await.unwrap_err();
+        let err = list_container_directory(&docker, "c1", "/missing", false)
+            .await
+            .unwrap_err();
         assert!(matches!(err, BackendError::Failed(message) if message.contains("not found")));
         let err = read_file(&docker, "c1", "/app/missing").await.unwrap_err();
         assert!(matches!(err, BackendError::Failed(message) if message.contains("not found")));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_standin_running_container_uses_exec_and_falls_back_to_archive() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mut payload = Vec::new();
+        append_exec_record(&mut payload, "d", "", "", "src");
+        append_exec_record(&mut payload, "f", " 5 \n", "", "hello.txt");
+        append_exec_record(&mut payload, "l", "", "/target", "link");
+        let mut frames = exec_log_frame(1, &payload[..payload.len() / 2]);
+        frames.extend(exec_log_frame(1, &payload[payload.len() / 2..]));
+
+        let mut builder = tar::Builder::new(Vec::new());
+        append_dir(&mut builder, "app/");
+        append_file(&mut builder, "app/fallback.txt", b"ok");
+        let archive = finish(builder);
+
+        let server = tokio::spawn(async move {
+            let mut created = 0u32;
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap() == 0 {
+                    continue;
+                }
+                let mut parts = line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let path = parts.next().unwrap_or("/").to_owned();
+                let mut content_len = 0usize;
+                let mut header = String::new();
+                while reader.read_line(&mut header).await.unwrap() > 0 && header != "\r\n" {
+                    if let Some((key, value)) = header.split_once(':')
+                        && key.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = value.trim().parse().unwrap_or(0);
+                    }
+                    header.clear();
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    reader.read_exact(&mut body).await.unwrap();
+                }
+
+                if method == "POST" && path.ends_with("/containers/c1/exec") {
+                    created += 1;
+                    let response = format!(r#"{{"Id":"exec-{created}"}}"#);
+                    let head = format!(
+                        "HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        response.len()
+                    );
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                } else if method == "POST" && path.ends_with("/exec/exec-1/start") {
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                    socket.write_all(&frames).await.unwrap();
+                    socket.shutdown().await.unwrap();
+                } else if method == "POST" && path.ends_with("/exec/exec-2/start") {
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                    socket.shutdown().await.unwrap();
+                } else if method == "GET" && path.ends_with("/exec/exec-1/json") {
+                    let response = r#"{"ID":"exec-1","Running":false,"ExitCode":0}"#;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        response.len()
+                    );
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                } else if method == "GET" && path.ends_with("/exec/exec-2/json") {
+                    let response = r#"{"ID":"exec-2","Running":false,"ExitCode":127}"#;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        response.len()
+                    );
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                } else if method == "GET"
+                    && path
+                        .split('?')
+                        .next()
+                        .is_some_and(|p| p.ends_with("/containers/c1/archive"))
+                {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/x-tar\r\nContent-Length: {}\r\n\r\n",
+                        archive.len()
+                    );
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                    socket.write_all(&archive).await.unwrap();
+                } else {
+                    panic!("unexpected request: {method} {path}");
+                }
+            }
+        });
+
+        let docker =
+            Docker::connect_with_http(&format!("http://{addr}"), 5, bollard::API_DEFAULT_VERSION)
+                .unwrap();
+        let backend = dockyard_core::BackendId("docker:local".into());
+        let container = ResourceId::new(&backend, ResourceKind::Container, "c1");
+        let snapshot = ResourceSnapshot {
+            id: container.clone(),
+            parent: None,
+            name: "c1".into(),
+            health: dockyard_core::Health::Running,
+            labels: Default::default(),
+            detail: serde_json::json!({"running": true}),
+        };
+        let inventory = HashMap::from([(container.clone(), snapshot)]);
+
+        let first = Request::new(&container, "/app//", Operation::List, &inventory)
+            .unwrap()
+            .execute(docker.clone())
+            .await
+            .unwrap();
+        let ContainerFilesResponse::Listing(first) = first else {
+            panic!("expected exec listing");
+        };
+        assert_eq!(first.path, "/app");
+        assert_eq!(
+            first
+                .entries
+                .iter()
+                .map(|entry| (
+                    entry.name.as_str(),
+                    entry.kind,
+                    entry.size,
+                    entry.link_target.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("src", ContainerEntryKind::Directory, 0, None),
+                ("hello.txt", ContainerEntryKind::File, 5, None),
+                ("link", ContainerEntryKind::Symlink, 0, Some("/target")),
+            ]
+        );
+
+        let second = Request::new(&container, "/app", Operation::List, &inventory)
+            .unwrap()
+            .execute(docker)
+            .await
+            .unwrap();
+        let ContainerFilesResponse::Listing(second) = second else {
+            panic!("expected fallback archive listing");
+        };
+        assert_eq!(
+            second
+                .entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["fallback.txt"]
+        );
 
         server.abort();
     }

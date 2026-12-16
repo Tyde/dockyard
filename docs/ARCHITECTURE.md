@@ -90,12 +90,16 @@ closes exec sessions and retries with exponential backoff from 1 to 30 seconds. 
 endpoint requires relaunching with corrected settings. The app follows each live container
 with a 200-line tail and resubscribes on reinsertion. Log filtering happens in the UI.
 
-Read-only container file browsing (`crates/docker/src/container_files.rs`) streams the Docker
-archive endpoint for a container path through Bollard `download_from_container` into an
-incremental tar parser, so only metadata for the requested directory or the first 4 MiB of a
-regular file is retained. Nothing is extracted or written to disk, and listing/file limits and
-path-safety checks are shared with the core contract above. `FakeBackend` serves a deterministic
-in-memory filesystem for the Files modal.
+Read-only container file browsing (`crates/docker/src/container_files.rs`) lists running-container
+directories through a bounded read-only exec of a fixed `/bin/sh` script (requested path passed
+only as a positional argument, NUL-framed entry metadata, 2001 emitted records and 16 MiB output
+cap), avoiding Docker's recursive archive download for large directories. Stopped containers and
+minimal images without a usable shell/exec fall back to streaming the Docker archive endpoint
+through Bollard `download_from_container` into an incremental tar parser. File reads always use
+that archive stream, so only metadata for the requested directory or the first 4 MiB of a regular
+file is retained. Nothing is extracted or written to disk, and listing/file limits and path-safety
+checks are shared with the core contract above. `FakeBackend` serves a deterministic in-memory
+filesystem for the Files modal.
 
 ### Compose
 
@@ -247,7 +251,11 @@ If the server is absent or exits, the editor keeps local highlighting and diagno
   File }` and lossless `BackendEvent::ContainerFiles(CommandId, ContainerFilesResponse)`. The
   store adds per-command opt-in inboxes `Store::{watch_container_files, take_container_files,
   forget_container_files}`; the response precedes `CommandDone`, no `StoreChange` is emitted, and
-  unwatched or forgotten responses are ignored. `DockerBackend` reads Docker’s archive endpoint
+  unwatched or forgotten responses are ignored. Directory listings for running containers use a
+  bounded read-only exec of a fixed `/bin/sh` script (path strictly positional, NUL-framed
+  type/size/link/name records, 2001-record bound, 16 MiB output cap) so large directories such as
+  `/` do not trigger Docker's recursive archive download; stopped containers, shell-less images
+  and exec failures fall back to Docker’s archive endpoint. File reads use that archive endpoint
   through Bollard `download_from_container` with an incremental streaming tar parser (USTAR, PAX
   and GNU long names, PAX size/path/linkpath, octal and base-256 sizes, checksum validation) that
   skips member payloads and padding without buffering file bodies. It accepts absolute paths only,
