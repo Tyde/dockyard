@@ -35,6 +35,7 @@ pub(crate) enum QuickAction {
     ToggleSecurity,
     ToggleProblems,
     ScanVulnerabilities,
+    ScanSelected,
     ShowComposeOutput,
     ComposeUp,
     ComposePull,
@@ -74,6 +75,7 @@ pub(crate) struct Context {
     pub can_diff: bool,
     pub has_compose_output: bool,
     pub can_scan_security: bool,
+    pub selected_scan_label: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -455,6 +457,18 @@ impl Palette {
                 target: Target::Action(action),
             });
         }
+        if ctx.can_scan_security
+            && let Some(label) = &ctx.selected_scan_label
+        {
+            all.push(Item {
+                kind_badge: "Action",
+                title: format!("Scan {label} for vulnerabilities"),
+                subtitle: "Check selected container, stack, or image for CVEs and updates"
+                    .to_owned(),
+                tint: T.text.link_on_panel,
+                target: Target::Action(QuickAction::ScanSelected),
+            });
+        }
 
         let tokens: Vec<String> = self
             .query
@@ -691,6 +705,7 @@ mod tests {
                 can_diff: true,
                 has_compose_output: false,
                 can_scan_security: true,
+                selected_scan_label: Some("redis".into()),
             },
         );
         assert!(palette.open);
@@ -700,6 +715,10 @@ mod tests {
                 .iter()
                 .any(|i| matches!(i.target, Target::Action(QuickAction::ScanVulnerabilities)))
         );
+        assert!(palette.items.iter().any(|i| {
+            matches!(i.target, Target::Action(QuickAction::ScanSelected))
+                && i.title.contains("Scan redis")
+        }));
         assert!(
             palette
                 .items

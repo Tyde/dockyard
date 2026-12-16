@@ -424,6 +424,8 @@ enum Message {
     Tool(Tool),
     Problems(problems::Message),
     Security(security::Message),
+    ScanSecurityTarget(ResourceId, bool),
+    ViewSecurityTarget(Option<ResourceId>),
     ShowLogsTab,
     ShowComposeOutputTab,
     CloseComposeOutputTab,
@@ -845,8 +847,16 @@ impl Shell {
                     .as_ref()
                     .is_some_and(remote::Preview::has_diff_context),
             has_compose_output: self.compose_output.has_run(),
-            can_scan_security: !security::collect_active_targets(&self.store, &self.backend)
-                .is_empty(),
+            can_scan_security: self.security.is_available()
+                && (!security::collect_active_targets(&self.store, &self.backend).is_empty()
+                    || self
+                        .selected
+                        .as_ref()
+                        .is_some_and(|id| security::scannable_label(&self.store, id).is_some())),
+            selected_scan_label: self
+                .selected
+                .as_ref()
+                .and_then(|id| security::scannable_label(&self.store, id)),
         }
     }
 
@@ -1093,14 +1103,15 @@ impl Shell {
                 search::QuickAction::ToggleSecurity => self.update(Message::Tool(Tool::Security)),
                 search::QuickAction::ToggleProblems => self.update(Message::Tool(Tool::Problems)),
                 search::QuickAction::ScanVulnerabilities => {
-                    self.show_logs = true;
-                    self.show_security = true;
-                    self.show_problems = false;
-                    self.show_compose_output = false;
-                    if let Some(tabs) = &mut self.terminals {
-                        tabs.show_logs();
-                    }
+                    self.open_security_panel();
                     self.update(Message::Security(security::Message::ScanAllActive))
+                }
+                search::QuickAction::ScanSelected => {
+                    if let Some(id) = self.selected.clone() {
+                        self.open_and_scan_resource(id, true)
+                    } else {
+                        Task::none()
+                    }
                 }
                 search::QuickAction::ShowComposeOutput => {
                     self.update(Message::ShowComposeOutputTab)
@@ -1318,6 +1329,14 @@ impl Shell {
                     enabled: true,
                     action: menu::ContextAction::ShowLogs(id.clone()),
                 });
+                raw.push(menu::Entry::Action {
+                    label: "Scan vulnerabilities".into(),
+                    hint: None,
+                    danger: false,
+                    enabled: self.security.is_available()
+                        && security::scannable_label(&self.store, &id).is_some(),
+                    action: menu::ContextAction::ScanSecurity(id.clone()),
+                });
                 if self.has_definition(&id) {
                     raw.push(menu::Entry::Action {
                         label: "Show in Compose".into(),
@@ -1371,6 +1390,14 @@ impl Shell {
                     enabled: true,
                     action: menu::ContextAction::ShowLogs(id.clone()),
                 });
+                raw.push(menu::Entry::Action {
+                    label: "Scan vulnerabilities".into(),
+                    hint: None,
+                    danger: false,
+                    enabled: self.security.is_available()
+                        && security::scannable_label(&self.store, &id).is_some(),
+                    action: menu::ContextAction::ScanSecurity(id.clone()),
+                });
                 if self.has_definition(&id) {
                     raw.push(menu::Entry::Action {
                         label: "Show in Compose".into(),
@@ -1423,6 +1450,14 @@ impl Shell {
                     danger: false,
                     enabled: true,
                     action: menu::ContextAction::ShowLogs(id.clone()),
+                });
+                raw.push(menu::Entry::Action {
+                    label: "Scan vulnerabilities".into(),
+                    hint: None,
+                    danger: false,
+                    enabled: self.security.is_available()
+                        && security::scannable_label(&self.store, &id).is_some(),
+                    action: menu::ContextAction::ScanSecurity(id.clone()),
                 });
                 if self.has_definition(&id) {
                     raw.push(menu::Entry::Action {
@@ -1538,6 +1573,16 @@ impl Shell {
                     enabled: true,
                     action: menu::ContextAction::Inspect(id.clone()),
                 });
+                if snap.id.kind == ResourceKind::Image {
+                    raw.push(menu::Entry::Action {
+                        label: "Scan vulnerabilities".into(),
+                        hint: None,
+                        danger: false,
+                        enabled: self.security.is_available()
+                            && security::scannable_label(&self.store, &id).is_some(),
+                        action: menu::ContextAction::ScanSecurity(id.clone()),
+                    });
+                }
                 raw.push(menu::Entry::Separator);
                 raw.push(menu::Entry::Action {
                     label: "Copy name".into(),
@@ -1596,6 +1641,7 @@ impl Shell {
                 self.show_compose_output = false;
                 Task::none()
             }
+            menu::ContextAction::ScanSecurity(id) => self.open_and_scan_resource(id, true),
             menu::ContextAction::ShowDefinition(id) => self.update(Message::ShowDefinition(id)),
             menu::ContextAction::ShowDiff(id) => self.update(Message::ShowDiff(Some(id))),
             menu::ContextAction::RecreateService(svc) => {
@@ -1634,6 +1680,23 @@ impl Shell {
                 self.update(Message::CopyField(label, value))
             }
         }
+    }
+
+    fn open_security_panel(&mut self) {
+        self.show_logs = true;
+        self.show_security = true;
+        self.show_problems = false;
+        self.show_compose_output = false;
+        if let Some(tabs) = &mut self.terminals {
+            tabs.show_logs();
+        }
+    }
+
+    fn open_and_scan_resource(&mut self, id: ResourceId, force: bool) -> Task<Message> {
+        self.open_security_panel();
+        self.update(Message::Security(security::Message::ScanResource(
+            id, force,
+        )))
     }
 
     fn save_compose(&mut self) {
@@ -2045,6 +2108,15 @@ impl Shell {
                 self.show_security = false;
                 self.show_logs = true;
                 self.show_compose_output = false;
+            }
+            Message::ScanSecurityTarget(id, force) => {
+                return self.open_and_scan_resource(id, force);
+            }
+            Message::ViewSecurityTarget(target_id) => {
+                self.open_security_panel();
+                if let Some(id) = target_id {
+                    let _ = self.update(Message::Security(security::Message::Select(id)));
+                }
             }
             Message::Security(msg) => {
                 let (action, report) = self.security.update(msg, &self.store, &self.backend);
@@ -3666,52 +3738,108 @@ impl Shell {
                     .unwrap_or_default();
                 let show_diff =
                     (!drift_notices.is_empty()).then(|| Message::ShowDiff(self.selected.clone()));
-                let inspector_security = self
-                    .selected
-                    .as_ref()
-                    .and_then(|id| (id.kind == ResourceKind::Container).then_some(id))
-                    .map(|id| {
+                let inspector_security = self.selected.as_ref().and_then(|id| match id.kind {
+                    ResourceKind::Container | ResourceKind::Image => {
+                        if security::collect_targets_for_resource(&self.store, id).is_empty() {
+                            return None;
+                        }
                         if self.security.is_scanning_id(id) {
-                            inspector::SecurityState::Scanning
+                            Some(inspector::SecurityState::Scanning)
                         } else if let Some(report) = self.security.report_for(id) {
-                            let on_apply = report
-                                .update
-                                .as_ref()
-                                .filter(|_| self.can_apply_security_update(report))
-                                .map(|u| {
-                                    Message::Security(security::Message::ApplyUpdate(
-                                        id.clone(),
-                                        u.suggested_tag.clone(),
-                                    ))
-                                });
+                            let on_apply = (id.kind == ResourceKind::Container)
+                                .then(|| {
+                                    report
+                                        .update
+                                        .as_ref()
+                                        .filter(|_| self.can_apply_security_update(report))
+                                        .map(|u| {
+                                            Message::Security(security::Message::ApplyUpdate(
+                                                id.clone(),
+                                                u.suggested_tag.clone(),
+                                            ))
+                                        })
+                                })
+                                .flatten();
                             let on_copy_pull = report.update.as_ref().map(|u| {
                                 Message::Security(security::Message::CopyText(format!(
                                     "docker pull {}",
                                     u.suggested_ref
                                 )))
                             });
-                            inspector::SecurityState::Scanned {
+                            Some(inspector::SecurityState::Scanned {
                                 report,
-                                on_view: Message::Tool(Tool::Security),
-                                on_rescan: Some(Message::Security(security::Message::ScanOne(
-                                    id.clone(),
-                                    true,
-                                ))),
+                                on_view: Message::ViewSecurityTarget(Some(id.clone())),
+                                on_rescan: self
+                                    .security
+                                    .is_available()
+                                    .then(|| Message::ScanSecurityTarget(id.clone(), true)),
                                 on_apply,
                                 on_copy_pull,
-                            }
+                            })
                         } else {
-                            let is_active = self
-                                .store
-                                .get(id)
-                                .is_some_and(|s| security::is_active_container(&s));
-                            inspector::SecurityState::NotScanned {
-                                on_scan: is_active.then(|| {
-                                    Message::Security(security::Message::ScanOne(id.clone(), false))
-                                }),
+                            Some(inspector::SecurityState::NotScanned {
+                                on_scan: self
+                                    .security
+                                    .is_available()
+                                    .then(|| Message::ScanSecurityTarget(id.clone(), false)),
+                            })
+                        }
+                    }
+                    ResourceKind::ComposeService | ResourceKind::ComposeProject => {
+                        let targets = security::collect_targets_for_resource(&self.store, id);
+                        if targets.is_empty() {
+                            return None;
+                        }
+                        if targets
+                            .iter()
+                            .any(|t| self.security.is_scanning_id(&t.container_id))
+                        {
+                            return Some(inspector::SecurityState::Scanning);
+                        }
+                        let mut scanned = 0usize;
+                        let mut counts = dockyard_core::VulnCounts::default();
+                        let mut updates = 0usize;
+                        let mut first_scanned = None;
+                        for t in &targets {
+                            if let Some(report) = self.security.report_for(&t.container_id) {
+                                if first_scanned.is_none() {
+                                    first_scanned = Some(t.container_id.clone());
+                                }
+                                scanned += 1;
+                                let c = report.counts();
+                                counts.critical += c.critical;
+                                counts.high += c.high;
+                                counts.medium += c.medium;
+                                counts.low += c.low;
+                                counts.unknown += c.unknown;
+                                if report.update.is_some() {
+                                    updates += 1;
+                                }
                             }
                         }
-                    });
+                        if scanned > 0 {
+                            Some(inspector::SecurityState::GroupScanned {
+                                scanned,
+                                total: targets.len(),
+                                counts,
+                                updates,
+                                on_view: Message::ViewSecurityTarget(first_scanned),
+                                on_rescan: self
+                                    .security
+                                    .is_available()
+                                    .then(|| Message::ScanSecurityTarget(id.clone(), true)),
+                            })
+                        } else {
+                            Some(inspector::SecurityState::NotScanned {
+                                on_scan: self
+                                    .security
+                                    .is_available()
+                                    .then(|| Message::ScanSecurityTarget(id.clone(), false)),
+                            })
+                        }
+                    }
+                    _ => None,
+                });
                 upper.push(inspector::view(
                     &self.store,
                     &self.diagnostics,
@@ -4115,6 +4243,14 @@ impl Shell {
             .direction(scrollable::Direction::Horizontal(Default::default()))
             .width(iced::Length::Shrink);
 
+        let selected_security_target = if security_active {
+            self.selected.as_ref().and_then(|id| {
+                security::scannable_label(&self.store, id).map(|label| (id.clone(), label))
+            })
+        } else {
+            None
+        };
+
         let right_controls: Element<'a, Message> = if problems_active {
             row![
                 Space::new().width(Fill),
@@ -4128,7 +4264,7 @@ impl Shell {
         } else if security_active {
             let active_count = security::collect_active_targets(&self.store, &self.backend).len();
             self.security
-                .toolbar_controls(active_count)
+                .toolbar_controls(active_count, selected_security_target.clone())
                 .map(Message::Security)
         } else if showing_shell
             && let Some((status, is_error)) = self
@@ -4176,6 +4312,7 @@ impl Shell {
                 .body_view(
                     &self.store,
                     &self.backend,
+                    selected_security_target,
                     &|report| self.can_apply_security_update(report),
                     &|id| self.container_service_and_project(id).is_some(),
                     can_browse_tags,
@@ -6473,6 +6610,150 @@ mod files_tests {
         assert!(!shell.show_security);
         assert!(shell.security.report_for(&postgres).is_none());
         assert_eq!(clears.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn selective_security_scans_work_from_context_menu_and_search_without_polluting_problems() {
+        use dockyard_core::{Backend, FakeBackend};
+
+        struct DummyHost;
+        impl security::SecurityHost for DummyHost {
+            fn status(&self) -> dockyard_core::ScannerStatus {
+                dockyard_core::ScannerStatus {
+                    available_clis: Vec::new(),
+                    builtin_osv: false,
+                    simulated: true,
+                }
+            }
+            fn scan_container(
+                &self,
+                target: security::ScanTarget,
+                _force: bool,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = dockyard_core::ContainerScanReport> + Send>,
+            > {
+                Box::pin(async move {
+                    dockyard_core::ContainerScanReport {
+                        container_id: target.container_id,
+                        container_name: target.container_name,
+                        service_name: target.service_name,
+                        project_name: target.project_name,
+                        image_ref: target.image_ref,
+                        image_digest: target.image_digest,
+                        scanned_at: jiff::Timestamp::UNIX_EPOCH,
+                        source: dockyard_core::ScanSource::Simulated,
+                        vulnerabilities: Vec::new(),
+                        update: None,
+                        note: None,
+                    }
+                })
+            }
+            fn clear_cache(&self) {}
+        }
+
+        let fake = FakeBackend::mockup(Default::default()).remove(0);
+        let store = Store::new(Default::default());
+        let backend = fake.id();
+        store.apply(BackendEvent::Connection(backend.clone(), connected()));
+        for r in &fake.data().resources {
+            store.apply(BackendEvent::Upsert(r.clone()));
+        }
+        let (tx, _rx) = mpsc::channel(4);
+        let (mut shell, _) = Shell::boot_with_connections(
+            store.clone(),
+            backend.clone(),
+            Some(Workspace::Examples(
+                vec![Arc::new(dockyard_compose::DemoServices)],
+                None,
+            )),
+            Some(DockerActions {
+                commands: tx,
+                endpoint: "Fixture".into(),
+                fake: true,
+            }),
+            None,
+            None,
+            None,
+            None,
+            Some(Arc::new(DummyHost)),
+        );
+        let _ = shell.update(Message::Refresh {
+            resources: true,
+            logs: false,
+            stats: false,
+        });
+
+        // 1. Stopped container (dev-stack-redis-1) can be scanned via context menu.
+        let redis = store
+            .by_kind(&backend, ResourceKind::Container)
+            .into_iter()
+            .find(|id| store.get(id).is_some_and(|s| s.name == "dev-stack-redis-1"))
+            .expect("dev-stack-redis-1 container");
+        shell.selected = Some(redis.clone());
+        assert_eq!(
+            shell.search_context().selected_scan_label.as_deref(),
+            Some("dev-stack-redis-1")
+        );
+        shell.open_context_menu(redis.clone(), Point::ORIGIN);
+        let _ = shell.activate_context_action(menu::ContextAction::ScanSecurity(redis.clone()));
+        assert!(shell.show_security);
+        assert!(shell.security.is_scanning_id(&redis));
+
+        // 2. Compose stack (dev-stack) can be scanned via QuickAction::ScanSelected.
+        let stack = store
+            .by_kind(&backend, ResourceKind::ComposeProject)
+            .into_iter()
+            .next()
+            .expect("dev-stack");
+        shell.selected = Some(stack.clone());
+        assert!(shell.search_context().selected_scan_label.is_some());
+        let _ =
+            shell.activate_search_target(search::Target::Action(search::QuickAction::ScanSelected));
+        assert!(shell.show_security);
+        let stack_targets = security::collect_targets_for_resource(&store, &stack);
+        assert!(!stack_targets.is_empty());
+
+        // 3. Standalone image can be scanned selectively and never pollutes Problems.
+        let image = store
+            .by_kind(&backend, ResourceKind::Image)
+            .into_iter()
+            .find(|id| store.get(id).is_some_and(|s| s.name.contains("postgres")))
+            .expect("postgres image");
+        let _ = shell.update(Message::ScanSecurityTarget(image.clone(), true));
+        assert!(shell.security.is_scanning_id(&image));
+        let img_report = dockyard_core::ContainerScanReport {
+            container_id: image.clone(),
+            container_name: "postgres:16-alpine".into(),
+            service_name: None,
+            project_name: None,
+            image_ref: "postgres:16-alpine".into(),
+            image_digest: None,
+            scanned_at: jiff::Timestamp::UNIX_EPOCH,
+            source: dockyard_core::ScanSource::Simulated,
+            vulnerabilities: vec![dockyard_core::Vulnerability {
+                id: "CVE-2025-9999".into(),
+                aliases: Vec::new(),
+                severity: dockyard_core::VulnSeverity::Critical,
+                cvss: None,
+                package: "openssl".into(),
+                installed_version: "1.0".into(),
+                fixed_version: Some("1.1".into()),
+                summary: "critical".into(),
+                url: None,
+            }],
+            update: None,
+            note: None,
+        };
+        let _ = shell.update(Message::Security(security::Message::ReportReady(
+            0,
+            Box::new(img_report),
+        )));
+        assert!(shell.security.report_for(&image).is_some());
+        assert!(
+            !shell.problem_rows().iter().any(
+                |r| r.short.contains("CVE-2025-9999") || r.label.contains("postgres:16-alpine")
+            )
+        );
     }
 
     #[test]

@@ -82,15 +82,21 @@ The sections below this summary describe the target design. Use the Phase 2 chec
   replaces the bottom output. It lists container findings of Warning or worse, errors first, then
   issues in the open Compose file. A row selects its container or jumps to the editor diagnostic.
   Logs returns to the output.
-- The **Security** bottom panel tab (shield strip icon or `Cmd/Ctrl+5`, plus `Toggle Security` and
-  `Scan active containers for vulnerabilities` in Search Everywhere) performs on-demand, per-digest
-  cached vulnerability scans over active containers using a hybrid scanner (optional `trivy` / `grype` /
+- The **Security** bottom panel tab (shield strip icon or `Cmd/Ctrl+5`, plus `Toggle Security`,
+  `Scan active containers for vulnerabilities`, and `Scan <selection> for vulnerabilities` in
+  Search Everywhere) performs on-demand, per-digest cached vulnerability scans over active
+  containers or selective targets (any individual running/stopped container, Compose service,
+  Compose stack/project, or standalone image) using a hybrid scanner (optional `trivy` / `grype` /
   `docker scout` CLIs when installed on `PATH`, falling back to built-in read-only container OS
-  package / OCI SBOM inspection + OSV.dev, or deterministic simulation in `--fake`). Results populate
-  a master-detail CVE view with severity filters (`All`, `Crit/High`, `Fixable`, `Updates`), update
-  suggestions (`Apply in Compose` with undo when a matching writable Compose tab is open,
-  `Open in Compose`, `Browse tags…`, and `Copy pull`), a **Security** card in the Container
-  Inspector, and `FindingKind::Vulnerabilities` rows in Problems (for Medium/High/Critical findings).
+  package / OCI SBOM inspection + OSV.dev, or deterministic simulation in `--fake`). Selective
+  scans can be triggered from tree context menus (`Scan vulnerabilities`), the Inspector **Security**
+  card (`Container`, `ComposeService`, `ComposeProject`, and `Image`), Search Everywhere (`⌘K`), or
+  the Security toolbar/empty state (`Scan <selection>`). Results populate a master-detail CVE view
+  with severity filters (`All`, `Crit/High`, `Fixable`, `Updates`), update suggestions
+  (`Apply in Compose` with undo when a matching writable Compose tab is open, `Open in Compose`,
+  `Browse tags…`, and `Copy pull`), a **Security** card in the Inspector, and
+  `FindingKind::Vulnerabilities` rows in Problems (container findings Medium/High/Critical;
+  standalone image reports stay in the Security tab).
 - Search Everywhere (Cmd/Ctrl+K or the toolbar magnifier) opens a centred palette over the
   window. It lists problems first, then containers, services, projects, images, volumes and
   networks, open editor tabs and the actions that currently apply (toggle panels, show all logs,
@@ -106,10 +112,10 @@ The sections below this summary describe the target design. Use the Phase 2 chec
   `- live` / `+ file` view with line jumps and `Use deployed` revert buttons.
 - Right-clicking a container, Compose service, Compose project, image, volume or network in
   its left panel opens a clamped context menu with state-appropriate actions (`Exec shell`,
-  `Start`/`Restart`/`Stop` routed through inspector confirmation, `Show logs`, `Show in Compose`,
-  `View live diff`, `Recreate <service>`, `Compose Up`/`Down` through confirmation, `Reload remote YAML`,
-  `Expand`/`Collapse`, `Inspect` and `Copy …`). Arrow keys move, Enter activates, Esc or a click
-  outside closes.
+  `Start`/`Restart`/`Stop` routed through inspector confirmation, `Show logs`, `Scan vulnerabilities`,
+  `Show in Compose`, `View live diff`, `Recreate <service>`, `Compose Up`/`Down` through
+  confirmation, `Reload remote YAML`, `Expand`/`Collapse`, `Inspect` and `Copy …`). Arrow keys
+  move, Enter activates, Esc or a click outside closes.
 - Cmd/Ctrl+1, 4, 5, 6 and 7 toggle Services, Logs, Security, Problems and the inspector. The Services
   header adds All / Running / Issues status chips; the tree supports arrow-key navigation
   (Left/Right collapse and expand, Enter opens). Logs add an All / Warn / Error level filter;

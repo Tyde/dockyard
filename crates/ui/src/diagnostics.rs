@@ -20,6 +20,9 @@ pub(crate) struct Diagnostics {
 
 impl Diagnostics {
     pub(crate) fn set_security_report(&mut self, report: &ContainerScanReport) {
+        if report.container_id.kind != ResourceKind::Container {
+            return;
+        }
         match vulnerability_finding(report) {
             Some(finding) => {
                 self.security_findings
@@ -341,6 +344,13 @@ mod tests {
         // worst_elsewhere ignores Vulnerabilities (even Critical) on postgres when redis/worker are excluded.
         let redis = container(&store, &backend, "redis-1");
         assert!(diagnostics.worst_elsewhere(&store, Some(&redis)).unwrap().0 == worker);
+
+        // Non-container (e.g., Image) scan reports never enter Diagnostics or Problems.
+        let image_id = ResourceId::new(&backend, ResourceKind::Image, "sha256:abc");
+        diagnostics.set_security_report(&make_report(image_id.clone(), VulnSeverity::Critical));
+        diagnostics.refresh(&store, &backend, now);
+        assert!(diagnostics.for_resource(&image_id).is_empty());
+
         diagnostics.clear_security();
         diagnostics.refresh(&store, &backend, now);
         assert!(

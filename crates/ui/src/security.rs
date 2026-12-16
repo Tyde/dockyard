@@ -54,6 +54,7 @@ pub(crate) enum Filter {
 pub(crate) enum Message {
     ScanAllActive,
     ScanOne(ResourceId, bool),
+    ScanResource(ResourceId, bool),
     ReportReady(u64, Box<ContainerScanReport>),
     Select(ResourceId),
     Filter(Filter),
@@ -127,10 +128,11 @@ impl Panel {
     }
 
     pub(crate) fn prune(&mut self, store: &Store, backend: &BackendId) {
-        let present: HashSet<ResourceId> = store
+        let mut present: HashSet<ResourceId> = store
             .by_kind(backend, ResourceKind::Container)
             .into_iter()
             .collect();
+        present.extend(store.by_kind(backend, ResourceKind::Image));
         self.reports.retain(|id, _| present.contains(id));
         self.scanning.retain(|id| present.contains(id));
         self.queued
@@ -152,6 +154,10 @@ impl Panel {
 
     pub(crate) fn is_scanning(&self) -> bool {
         !self.scanning.is_empty() || !self.queued.is_empty()
+    }
+
+    pub(crate) fn is_available(&self) -> bool {
+        self.host.is_some()
     }
 
     pub(crate) fn scanner_label(&self) -> String {
@@ -229,13 +235,29 @@ impl Panel {
             }
             Message::ScanOne(id, force) => {
                 self.notice = None;
-                let Some(target) = target_for_container(store, &id) else {
+                let Some(target) = target_for_single_resource(store, &id) else {
                     return (Action::None, None);
                 };
                 if self.selected.is_none() {
                     self.selected = Some(id);
                 }
                 let task = self.enqueue_batch(vec![target], force);
+                (Action::Task(task), None)
+            }
+            Message::ScanResource(id, force) => {
+                self.notice = None;
+                let targets = collect_targets_for_resource(store, &id);
+                if targets.is_empty() {
+                    self.set_notice(
+                        "No scannable containers or image tags for this resource.",
+                        false,
+                    );
+                    return (Action::None, None);
+                }
+                if let Some(first) = targets.first() {
+                    self.selected = Some(first.container_id.clone());
+                }
+                let task = self.enqueue_batch(targets, force);
                 (Action::Task(task), None)
             }
             Message::ReportReady(epoch, report) => {
@@ -324,7 +346,11 @@ impl Panel {
         Task::batch(tasks)
     }
 
-    pub(crate) fn toolbar_controls<'a>(&'a self, active_count: usize) -> Element<'a, Message> {
+    pub(crate) fn toolbar_controls<'a>(
+        &'a self,
+        active_count: usize,
+        selected_target: Option<(ResourceId, String)>,
+    ) -> Element<'a, Message> {
         let chip = |label: &'static str, f: Filter| {
             let active = self.filter == f;
             button(text(label).size(T.fonts.log_size).color(color(if active {
@@ -359,7 +385,16 @@ impl Panel {
         .style(primary_button_style)
         .on_press_maybe(can_scan.then_some(Message::ScanAllActive));
 
-        row![
+        let selected_btn = selected_target.and_then(|(id, label)| {
+            (self.host.is_some() && !self.is_scanning()).then(|| {
+                button(text(format!("Scan {label}")).size(T.fonts.log_size))
+                    .padding([U, U * 2.])
+                    .style(secondary_button_style)
+                    .on_press(Message::ScanResource(id, true))
+            })
+        });
+
+        let mut bar = row![
             chip("All", Filter::All),
             chip("Crit/High", Filter::CriticalHigh),
             chip("Fixable", Filter::Fixable),
@@ -376,18 +411,21 @@ impl Panel {
                 border: iced::border::rounded(U),
                 ..Default::default()
             }),
-            scan_btn,
         ]
         .spacing(U * 1.5)
         .align_y(Center)
-        .width(Fill)
-        .into()
+        .width(Fill);
+        if let Some(btn) = selected_btn {
+            bar = bar.push(btn);
+        }
+        bar.push(scan_btn).into()
     }
 
     pub(crate) fn body_view<'a>(
         &'a self,
         store: &Store,
         backend: &BackendId,
+        selected_target: Option<(ResourceId, String)>,
         can_apply_compose: &impl Fn(&ContainerScanReport) -> bool,
         has_compose_service: &impl Fn(&ResourceId) -> bool,
         can_browse_tags: bool,
@@ -395,7 +433,14 @@ impl Panel {
         let active_targets = collect_active_targets(store, backend);
         if self.reports.is_empty() && !self.is_scanning() {
             let subtitle = if active_targets.is_empty() {
-                "No active containers on the current Docker host.".to_owned()
+                if selected_target.is_some() {
+                    format!(
+                        "No active containers · Selected target ready · Scanner: {}",
+                        self.scanner_label()
+                    )
+                } else {
+                    "No active containers on the current Docker host.".to_owned()
+                }
             } else {
                 format!(
                     "{} active container{} ready · Scanner: {}",
@@ -404,9 +449,8 @@ impl Panel {
                     self.scanner_label()
                 )
             };
-            let mut empty =
-                column![
-                text("Scan active containers for known vulnerabilities and available image updates")
+            let mut empty = column![
+                text("Scan containers, stacks, or images for known vulnerabilities and available updates")
                     .size(T.fonts.ui_size)
                     .font(font_ui_medium())
                     .color(color(T.text.primary)),
@@ -414,8 +458,8 @@ impl Panel {
                     .size(T.fonts.log_size)
                     .color(color(T.text.muted)),
             ]
-                .spacing(U * 1.5)
-                .align_x(Center);
+            .spacing(U * 1.5)
+            .align_x(Center);
             if let Some((notice, is_err)) = &self.notice {
                 empty = empty.push(text(notice.clone()).size(T.fonts.log_size).color(color(
                     if *is_err {
@@ -425,17 +469,41 @@ impl Panel {
                     },
                 )));
             }
-            if !active_targets.is_empty() && self.host.is_some() {
-                empty = empty.push(
-                    button(
-                        text("Scan active containers")
+            if self.host.is_some() {
+                let mut actions = row![].spacing(U * 1.5).align_y(Center);
+                let mut has_action = false;
+                if !active_targets.is_empty() {
+                    has_action = true;
+                    actions = actions.push(
+                        button(
+                            text("Scan active containers")
+                                .size(T.fonts.log_size)
+                                .font(font_ui_medium()),
+                        )
+                        .padding([U * 1.25, U * 3.])
+                        .style(primary_button_style)
+                        .on_press(Message::ScanAllActive),
+                    );
+                }
+                if let Some((sel_id, sel_label)) = selected_target {
+                    has_action = true;
+                    let btn = button(
+                        text(format!("Scan {sel_label}"))
                             .size(T.fonts.log_size)
                             .font(font_ui_medium()),
                     )
                     .padding([U * 1.25, U * 3.])
-                    .style(primary_button_style)
-                    .on_press(Message::ScanAllActive),
-                );
+                    .style(if active_targets.is_empty() {
+                        primary_button_style
+                    } else {
+                        secondary_button_style
+                    })
+                    .on_press(Message::ScanResource(sel_id, true));
+                    actions = actions.push(btn);
+                }
+                if has_action {
+                    empty = empty.push(actions);
+                }
             }
             return container(empty)
                 .center(Fill)
@@ -443,7 +511,7 @@ impl Panel {
                 .into();
         }
 
-        let sorted_rows = self.sorted_filtered_rows(&active_targets);
+        let sorted_rows = self.sorted_filtered_rows(store);
         let selected_id = self
             .selected
             .as_ref()
@@ -502,7 +570,7 @@ impl Panel {
         .into()
     }
 
-    fn sorted_filtered_rows<'a>(&'a self, active_targets: &[ScanTarget]) -> Vec<RowEntry<'a>> {
+    fn sorted_filtered_rows<'a>(&'a self, store: &Store) -> Vec<RowEntry<'a>> {
         let mut rows = Vec::new();
         let mut seen = HashSet::new();
         for report in self.reports.values() {
@@ -512,10 +580,11 @@ impl Panel {
             }
         }
         if self.filter == Filter::All {
-            for target in active_targets {
-                if !seen.contains(&target.container_id) && self.is_scanning_id(&target.container_id)
+            for id in &self.scanning {
+                if !seen.contains(id)
+                    && let Some(target) = target_for_single_resource(store, id)
                 {
-                    rows.push(RowEntry::Scanning(target.clone()));
+                    rows.push(RowEntry::Scanning(target));
                 }
             }
         }
@@ -532,9 +601,19 @@ impl Panel {
         let is_selected = selected == Some(&id);
         let (title, image, badge, badge_color, update_tag) = match entry {
             RowEntry::Scanned(r) => {
-                let title = match (&r.service_name, &r.project_name) {
-                    (Some(s), Some(p)) => format!("{s} · {p}"),
-                    _ => r.container_name.clone(),
+                let (title, image) = if r.container_id.kind == ResourceKind::Image {
+                    let sub = if r.image_ref == r.container_name {
+                        "Image".to_owned()
+                    } else {
+                        r.image_ref.clone()
+                    };
+                    (r.container_name.clone(), sub)
+                } else {
+                    let title = match (&r.service_name, &r.project_name) {
+                        (Some(s), Some(p)) => format!("{s} · {p}"),
+                        _ => r.container_name.clone(),
+                    };
+                    (title, r.image_ref.clone())
                 };
                 let c = r.counts();
                 let (badge, badge_color) = if c.total() == 0 {
@@ -577,20 +656,25 @@ impl Panel {
                 };
                 (
                     title,
-                    r.image_ref.clone(),
+                    image,
                     badge,
                     badge_color,
                     r.update.as_ref().map(|u| u.suggested_tag.clone()),
                 )
             }
             RowEntry::Scanning(t) => {
-                let title = match (&t.service_name, &t.project_name) {
-                    (Some(s), Some(p)) => format!("{s} · {p}"),
-                    _ => t.container_name.clone(),
+                let (title, image) = if t.container_id.kind == ResourceKind::Image {
+                    (t.container_name.clone(), "Image".to_owned())
+                } else {
+                    let title = match (&t.service_name, &t.project_name) {
+                        (Some(s), Some(p)) => format!("{s} · {p}"),
+                        _ => t.container_name.clone(),
+                    };
+                    (title, t.image_ref.clone())
                 };
                 (
                     title,
-                    t.image_ref.clone(),
+                    image,
                     "Scanning…".to_owned(),
                     if is_selected {
                         T.text.secondary
@@ -702,10 +786,14 @@ impl Panel {
 
         let mut content = column![].spacing(U * 2.).padding(U * 2.5).width(Fill);
 
-        // Header row with container title, inspect link, and re-scan button.
-        let header_title = match (&report.service_name, &report.project_name) {
-            (Some(s), Some(p)) => format!("{s} · {p} ({})", report.container_name),
-            _ => report.container_name.clone(),
+        // Header row with target title, inspect link, and re-scan button.
+        let header_title = if report.container_id.kind == ResourceKind::Image {
+            format!("{} · Image", report.container_name)
+        } else {
+            match (&report.service_name, &report.project_name) {
+                (Some(s), Some(p)) => format!("{s} · {p} ({})", report.container_name),
+                _ => report.container_name.clone(),
+            }
         };
         let header = row![
             text(header_title)
@@ -746,7 +834,7 @@ impl Panel {
             let pull_cmd = format!("docker pull {}", update.suggested_ref);
             let pull_copied = self.is_copied(&pull_cmd);
             let mut actions = row![].spacing(U * 1.5).align_y(Center);
-            if can_apply_compose(report) {
+            if report.container_id.kind == ResourceKind::Container && can_apply_compose(report) {
                 actions = actions.push(
                     button(
                         text("Apply in Compose")
@@ -760,7 +848,9 @@ impl Panel {
                         update.suggested_tag.clone(),
                     )),
                 );
-            } else if has_compose_service(&report.container_id) {
+            } else if report.container_id.kind == ResourceKind::Container
+                && has_compose_service(&report.container_id)
+            {
                 actions = actions.push(
                     button(text("Open in Compose").size(T.fonts.log_size))
                         .padding([U, U * 2.])
@@ -1026,6 +1116,67 @@ pub(crate) fn collect_active_targets(store: &Store, backend: &BackendId) -> Vec<
         .collect()
 }
 
+pub(crate) fn scannable_label(store: &Store, id: &ResourceId) -> Option<String> {
+    let snap = store.get(id)?;
+    let valid = match id.kind {
+        ResourceKind::Container | ResourceKind::Image => {
+            target_for_single_resource(store, id).is_some()
+        }
+        ResourceKind::ComposeService | ResourceKind::ComposeProject => {
+            !collect_targets_for_resource(store, id).is_empty()
+        }
+        _ => false,
+    };
+    valid.then(|| truncate_label(&snap.name, 22))
+}
+
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i + 1 == max_chars && s.chars().count() > max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub(crate) fn collect_targets_for_resource(store: &Store, id: &ResourceId) -> Vec<ScanTarget> {
+    let mut out = Vec::new();
+    match id.kind {
+        ResourceKind::Container | ResourceKind::Image => {
+            if let Some(target) = target_for_single_resource(store, id) {
+                out.push(target);
+            }
+        }
+        ResourceKind::ComposeService => {
+            for child in store.children(id) {
+                if child.kind == ResourceKind::Container
+                    && let Some(target) = target_for_container(store, &child)
+                {
+                    out.push(target);
+                }
+            }
+        }
+        ResourceKind::ComposeProject => {
+            for svc in store.children(id) {
+                if svc.kind == ResourceKind::ComposeService {
+                    for child in store.children(&svc) {
+                        if child.kind == ResourceKind::Container
+                            && let Some(target) = target_for_container(store, &child)
+                        {
+                            out.push(target);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 fn target_for_active_container(store: &Store, id: &ResourceId) -> Option<ScanTarget> {
     let snap = store.get(id)?;
     if !is_active_container(&snap) {
@@ -1036,7 +1187,55 @@ fn target_for_active_container(store: &Store, id: &ResourceId) -> Option<ScanTar
 
 fn target_for_container(store: &Store, id: &ResourceId) -> Option<ScanTarget> {
     let snap = store.get(id)?;
-    (snap.id.kind == ResourceKind::Container).then(|| target_from_snapshot(snap))?
+    (snap.id.kind == ResourceKind::Container)
+        .then(|| target_from_snapshot(snap))
+        .flatten()
+}
+
+fn target_for_single_resource(store: &Store, id: &ResourceId) -> Option<ScanTarget> {
+    let snap = store.get(id)?;
+    match snap.id.kind {
+        ResourceKind::Container => target_from_snapshot(snap),
+        ResourceKind::Image => target_for_image(snap),
+        _ => None,
+    }
+}
+
+fn target_for_image(snap: dockyard_core::ResourceSnapshot) -> Option<ScanTarget> {
+    if snap.id.kind != ResourceKind::Image {
+        return None;
+    }
+    let repo_tag = snap
+        .detail
+        .get("repo_tags")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .find(|s| !s.is_empty() && *s != "<none>:<none>" && *s != "<none>")
+        });
+    let detail_tag = snap
+        .detail
+        .get("tag")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "<none>:<none>" && *s != "<none>");
+    let name_tag =
+        Some(snap.name.trim()).filter(|s| !s.is_empty() && *s != "<none>:<none>" && *s != "<none>");
+    let image_ref = repo_tag.or(detail_tag).or(name_tag)?.to_owned();
+    let image_digest = snap
+        .id
+        .key
+        .starts_with("sha256:")
+        .then(|| snap.id.key.clone());
+    Some(ScanTarget {
+        container_id: snap.id,
+        container_name: image_ref.clone(),
+        service_name: None,
+        project_name: None,
+        image_ref,
+        image_digest,
+    })
 }
 
 fn target_from_snapshot(snap: dockyard_core::ResourceSnapshot) -> Option<ScanTarget> {
@@ -1206,7 +1405,7 @@ mod tests {
 
     #[test]
     fn sorts_worst_first_and_filters_accurately() {
-        let (_store, backend) = fixture();
+        let (store, backend) = fixture();
         let mut panel = Panel::new(Some(Arc::new(DummyHost)));
         let c1 = ResourceId::new(&backend, ResourceKind::Container, "c1");
         let c2 = ResourceId::new(&backend, ResourceKind::Container, "c2");
@@ -1219,17 +1418,92 @@ mod tests {
         panel.reports.insert(c2, r_crit);
         panel.reports.insert(c3, r_clean);
 
-        let rows = panel.sorted_filtered_rows(&[]);
+        let rows = panel.sorted_filtered_rows(&store);
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].id().key, "c2");
         assert_eq!(rows[1].id().key, "c1");
         assert_eq!(rows[2].id().key, "c3");
 
         panel.filter = Filter::CriticalHigh;
-        assert_eq!(panel.sorted_filtered_rows(&[]).len(), 1);
+        assert_eq!(panel.sorted_filtered_rows(&store).len(), 1);
         panel.filter = Filter::Fixable;
-        assert_eq!(panel.sorted_filtered_rows(&[]).len(), 1);
+        assert_eq!(panel.sorted_filtered_rows(&store).len(), 1);
         panel.filter = Filter::Updates;
-        assert_eq!(panel.sorted_filtered_rows(&[]).len(), 1);
+        assert_eq!(panel.sorted_filtered_rows(&store).len(), 1);
+    }
+
+    #[test]
+    fn selective_targets_cover_stopped_containers_stacks_services_and_images() {
+        let (store, backend) = fixture();
+        let mut panel = Panel::new(Some(Arc::new(DummyHost)));
+
+        // Stopped/exited container in FakeBackend (e.g. dev-stack-redis-1).
+        let redis_id = store
+            .by_kind(&backend, ResourceKind::Container)
+            .into_iter()
+            .find(|id| store.get(id).is_some_and(|s| s.name == "dev-stack-redis-1"))
+            .expect("dev-stack-redis-1 container");
+        let redis_targets = collect_targets_for_resource(&store, &redis_id);
+        assert_eq!(redis_targets.len(), 1);
+        assert_eq!(redis_targets[0].container_id, redis_id);
+
+        // Compose stack collects all member containers (active + stopped).
+        let stack_id = store
+            .by_kind(&backend, ResourceKind::ComposeProject)
+            .into_iter()
+            .next()
+            .expect("compose stack");
+        let stack_targets = collect_targets_for_resource(&store, &stack_id);
+        assert!(stack_targets.len() >= 2);
+        assert!(scannable_label(&store, &stack_id).is_some());
+
+        // Compose service collects its container(s).
+        let svc_id = store
+            .by_kind(&backend, ResourceKind::ComposeService)
+            .into_iter()
+            .next()
+            .expect("compose service");
+        assert!(!collect_targets_for_resource(&store, &svc_id).is_empty());
+
+        // Standalone image creates an image ScanTarget and survives prune().
+        let image_id = store
+            .by_kind(&backend, ResourceKind::Image)
+            .into_iter()
+            .next()
+            .expect("image");
+        let img_targets = collect_targets_for_resource(&store, &image_id);
+        assert_eq!(img_targets.len(), 1);
+        assert_eq!(img_targets[0].container_id, image_id);
+
+        let _ = panel.update(
+            Message::ScanResource(image_id.clone(), true),
+            &store,
+            &backend,
+        );
+        assert!(panel.is_scanning_id(&image_id));
+        let img_report = report(
+            image_id.clone(),
+            "postgres:16-alpine",
+            &[VulnSeverity::High],
+            false,
+        );
+        let (_, accepted) = panel.update(
+            Message::ReportReady(0, Box::new(img_report)),
+            &store,
+            &backend,
+        );
+        assert!(accepted.is_some());
+        panel.prune(&store, &backend);
+        assert!(panel.report_for(&image_id).is_some());
+
+        // Volumes / networks are not scannable.
+        if let Some(vol_id) = store
+            .by_kind(&backend, ResourceKind::Volume)
+            .into_iter()
+            .next()
+        {
+            assert!(collect_targets_for_resource(&store, &vol_id).is_empty());
+            assert!(scannable_label(&store, &vol_id).is_none());
+        }
     }
 }

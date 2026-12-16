@@ -107,13 +107,15 @@ GitHub Actions CI (`ci.yml`) and release (`release.yml`) workflows are active on
   fetches, zerolog/Pino/Postgres log colours, quieted old exits, jump-to-definition, Compose hover
   tooltips & Image Versions/Tags modal, Phase 3 diagnostics, Compose output console, and the Files
   modal/save dialog.
-- **Active container vulnerability scanner & image update suggestions are complete.** Added
+- **Container, stack, service & image vulnerability scanner & update suggestions are complete.** Added
   `crates/security` (`dockyard-security`), additive `core::security` + `InspectContainerPackages`
   contracts, read-only `crates/docker/src/container_packages.rs` (OS release + APK/DPKG/RPM),
   `FindingKind::Vulnerabilities` diagnostics, the **Security** bottom panel tab (`Cmd/Ctrl+5`),
-  Container Inspector Security card, Search Everywhere quick actions, one-click `Apply in Compose`
-  with undo, and offline `--fake` simulation (`FakeScanner`). Covered by unit tests, Docker archive
-  HTTP stand-in test, and end-to-end `Shell` tests; native-window visual verification pending.
+  selective scan triggers (`Container` running/stopped, `ComposeService`, `ComposeProject`, `Image`)
+  via tree context menu, Inspector Security cards, Search Everywhere quick actions, and Security
+  toolbar/empty state, one-click `Apply in Compose` with undo, and offline `--fake` simulation
+  (`FakeScanner`). Covered by unit tests, Docker archive HTTP stand-in test, and end-to-end
+  `Shell` tests; native-window visual verification pending.
 - **Suggested next steps, pending user direction**: visual pass on M1/M2 and Security (`cargo run -p app -- --fake`
   and live host switching) and continue
   [Phase 3.5: Docker & Compose feature completeness](#phase-35-docker--compose-feature-completeness)

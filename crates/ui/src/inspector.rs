@@ -36,6 +36,14 @@ pub(crate) enum SecurityState<'a, M> {
         on_apply: Option<M>,
         on_copy_pull: Option<M>,
     },
+    GroupScanned {
+        scanned: usize,
+        total: usize,
+        counts: dockyard_core::VulnCounts,
+        updates: usize,
+        on_view: M,
+        on_rescan: Option<M>,
+    },
 }
 
 pub(crate) struct Links<N, F, D, C, M> {
@@ -325,6 +333,9 @@ pub(crate) fn view<'a, M: Clone + 'a>(
             if !snapshot.labels.is_empty() {
                 body = body.push(field("Labels", snapshot.labels.len().to_string()));
             }
+            if let Some(sec) = security {
+                body = body.push(separator()).push(security_card(sec));
+            }
             body = body.push(separator()).push(section("SERVICES"));
             for id in children
                 .iter()
@@ -356,6 +367,9 @@ pub(crate) fn view<'a, M: Clone + 'a>(
                     ));
                 }
             }
+            if let Some(sec) = security {
+                body = body.push(separator()).push(security_card(sec));
+            }
         }
         ResourceKind::Image => {
             body = body.push(separator()).push(section("IMAGE"));
@@ -368,6 +382,9 @@ pub(crate) fn view<'a, M: Clone + 'a>(
                     .unwrap_or_else(|| "—".into()),
             ));
             body = body.push(field("Created", string(&detail, "created")));
+            if let Some(sec) = security {
+                body = body.push(separator()).push(security_card(sec));
+            }
         }
         ResourceKind::Volume => {
             body = body.push(separator()).push(section("VOLUME"));
@@ -955,6 +972,128 @@ fn security_card<'a, M: Clone + 'a>(state: SecurityState<'a, M>) -> Element<'a, 
             }
 
             lines = lines.push(action_row);
+            container(lines)
+                .padding(unit(2.25))
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(color(bg).into()),
+                    border: iced::Border {
+                        color: color(border_color),
+                        width: border_w,
+                        radius: unit(1.5).into(),
+                    },
+                    ..Default::default()
+                })
+                .into()
+        }
+        SecurityState::GroupScanned {
+            scanned,
+            total,
+            counts,
+            updates,
+            on_view,
+            on_rescan,
+        } => {
+            let (bg, title_color, body_color, link_tint, border_color, border_w) =
+                if counts.critical > 0 || counts.high > 0 {
+                    (
+                        T.bg.error,
+                        T.text.error,
+                        T.text.primary,
+                        T.text.link_on_panel,
+                        T.border.error_hint,
+                        1.0,
+                    )
+                } else if counts.medium > 0 {
+                    (
+                        T.bg.warn,
+                        T.text.warn_card_title,
+                        T.text.warn_card_text,
+                        T.text.warn_card_title,
+                        T.bg.warn,
+                        0.0,
+                    )
+                } else {
+                    (
+                        T.bg.editor,
+                        T.status.ok,
+                        T.text.secondary,
+                        T.text.link,
+                        T.border.divider,
+                        1.0,
+                    )
+                };
+
+            let summary_line = if counts.total() == 0 {
+                format!("✓ 0 CVEs ({scanned}/{total} scanned)")
+            } else {
+                let mut parts = Vec::new();
+                if counts.critical > 0 {
+                    parts.push(format!("{} critical", counts.critical));
+                }
+                if counts.high > 0 {
+                    parts.push(format!("{} high", counts.high));
+                }
+                if counts.medium > 0 {
+                    parts.push(format!("{} medium", counts.medium));
+                }
+                if counts.low > 0 {
+                    parts.push(format!("{} low", counts.low));
+                }
+                format!(
+                    "Security · {} ({scanned}/{total} scanned)",
+                    parts.join(", ")
+                )
+            };
+
+            let detail_line = if updates > 0 {
+                format!(
+                    "{updates} image update{} available",
+                    if updates == 1 { "" } else { "s" }
+                )
+            } else {
+                format!(
+                    "{total} container{} in scope",
+                    if total == 1 { "" } else { "s" }
+                )
+            };
+
+            let mut action_row = row![
+                button(
+                    text("View in Security")
+                        .size(T.fonts.log_size)
+                        .color(color(link_tint)),
+                )
+                .padding([unit(0.5), unit(1.0)])
+                .style(link_button_style(link_tint))
+                .on_press(on_view),
+            ]
+            .spacing(unit(1.5))
+            .align_y(Alignment::Center);
+            if let Some(msg) = on_rescan {
+                action_row = action_row.push(
+                    button(
+                        text("Re-scan")
+                            .size(T.fonts.log_size)
+                            .color(color(link_tint)),
+                    )
+                    .padding([unit(0.5), unit(1.0)])
+                    .style(link_button_style(link_tint))
+                    .on_press(msg),
+                );
+            }
+
+            let lines = column![
+                text(summary_line)
+                    .size(T.fonts.log_size)
+                    .font(font_ui_semibold())
+                    .color(color(title_color)),
+                text(detail_line)
+                    .size(T.fonts.log_size)
+                    .color(color(body_color)),
+                action_row,
+            ]
+            .spacing(unit(1.0));
             container(lines)
                 .padding(unit(2.25))
                 .width(Length::Fill)

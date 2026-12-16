@@ -78,14 +78,33 @@ impl SecurityHost for LiveSecurityHost {
         Box::pin(async move {
             let is_remote_host = active.as_ref().is_some_and(|a| a.is_remote);
             let commands = active.map(|a| a.commands);
-            let inspector: PackageInspectorFn = Arc::new(move |container_id: ResourceId| {
+            let inspector: PackageInspectorFn = Arc::new(move |target_id: ResourceId| {
                 let store = store.clone();
                 let commands = commands.clone();
                 Box::pin(async move {
                     let Some(commands) = commands else {
                         return Err("No active backend connection".into());
                     };
-                    inspect_container_packages(&store, &commands, container_id).await
+                    let inspect_id = if target_id.kind == dockyard_core::ResourceKind::Image {
+                        match resolve_container_for_image(&store, &target_id) {
+                            Some(cid) => cid,
+                            None => {
+                                return Ok(ContainerPackageInventory {
+                                    os_name: None,
+                                    os_version: None,
+                                    packages: Vec::new(),
+                                    note: Some(
+                                        "No container uses this image on the current host; \
+                                         only registry SBOM and tag checks are available."
+                                            .into(),
+                                    ),
+                                });
+                            }
+                        }
+                    } else {
+                        target_id
+                    };
+                    inspect_container_packages(&store, &commands, inspect_id).await
                 })
             });
 
@@ -122,6 +141,74 @@ impl SecurityHost for LiveSecurityHost {
     fn clear_cache(&self) {
         self.scanner.clear_cache();
     }
+}
+
+fn resolve_container_for_image(store: &Store, image_id: &ResourceId) -> Option<ResourceId> {
+    if image_id.kind != dockyard_core::ResourceKind::Image {
+        return None;
+    }
+    let mut tags: Vec<String> = Vec::new();
+    if let Some(img) = store.get(image_id) {
+        if let Some(arr) = img.detail.get("repo_tags").and_then(|v| v.as_array()) {
+            for t in arr.iter().filter_map(|v| v.as_str().map(str::trim)) {
+                if !t.is_empty() && t != "<none>:<none>" && t != "<none>" {
+                    tags.push(t.to_owned());
+                }
+            }
+        }
+        if let Some(t) = img
+            .detail
+            .get("tag")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            && !t.is_empty()
+            && t != "<none>:<none>"
+            && t != "<none>"
+        {
+            tags.push(t.to_owned());
+        }
+        let name = img.name.trim();
+        if !name.is_empty() && name != "<none>:<none>" && name != "<none>" {
+            tags.push(name.to_owned());
+        }
+    }
+
+    let img_key = image_id.key.as_str();
+    let mut fallback_stopped = None;
+    for cid in store.by_kind(&image_id.backend, dockyard_core::ResourceKind::Container) {
+        let Some(cs) = store.get(&cid) else {
+            continue;
+        };
+        let digest_matches = cs
+            .detail
+            .get("image_digest")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|d| {
+                !d.is_empty() && (d == img_key || d.starts_with(img_key) || img_key.starts_with(d))
+            });
+        let tag_matches = cs
+            .detail
+            .get("image")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|t| tags.iter().any(|cand| cand == t));
+        if !digest_matches && !tag_matches {
+            continue;
+        }
+        let running = cs
+            .detail
+            .get("running")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if running {
+            return Some(cid);
+        }
+        if fallback_stopped.is_none() {
+            fallback_stopped = Some(cid);
+        }
+    }
+    fallback_stopped
 }
 
 pub(crate) async fn inspect_container_packages(
@@ -289,5 +376,49 @@ mod tests {
             .unwrap();
         assert_eq!(inv.os_name.as_deref(), Some("alpine"));
         assert!(!inv.packages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn image_scan_resolves_matching_container_and_handles_fake_image() {
+        let store = Store::new(StoreConfig::default());
+        let (sink, rx) = EventSink::channel(256);
+        tokio::spawn(pump(store.clone(), rx));
+        let fake = Arc::new(FakeBackend::mockup(FakeOptions::default()).remove(0));
+        let backend_id = fake.id();
+        let (_tx, crx) = mpsc::channel(16);
+        tokio::spawn({
+            let fake = fake.clone();
+            async move { fake.run(sink, crx).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let postgres_img = store
+            .by_kind(&backend_id, ResourceKind::Image)
+            .into_iter()
+            .find(|id| store.get(id).is_some_and(|s| s.name.contains("postgres")))
+            .expect("postgres image in FakeBackend");
+        let resolved = resolve_container_for_image(&store, &postgres_img)
+            .expect("postgres image resolves to postgres container");
+        assert_eq!(resolved.kind, ResourceKind::Container);
+
+        let orphan_img = ResourceId::new(&backend_id, ResourceKind::Image, "sha256:nonexistent");
+        assert!(resolve_container_for_image(&store, &orphan_img).is_none());
+
+        let host = FakeSecurityHost::new(tokio::runtime::Handle::current());
+        let report = host
+            .scan_container(
+                ScanTarget {
+                    container_id: postgres_img.clone(),
+                    container_name: "postgres:16-alpine".into(),
+                    service_name: None,
+                    project_name: None,
+                    image_ref: "postgres:16-alpine".into(),
+                    image_digest: None,
+                },
+                false,
+            )
+            .await;
+        assert_eq!(report.container_id, postgres_img);
+        assert!(!report.vulnerabilities.is_empty());
     }
 }
