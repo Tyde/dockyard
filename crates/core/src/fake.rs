@@ -984,14 +984,10 @@ async fn handle_shell_command(
         }
         _ => return true,
     };
-    if events
+    events
         .send(BackendEvent::CommandDone(env.id, result))
         .await
-        .is_err()
-    {
-        return false;
-    }
-    true
+        .is_ok()
 }
 
 #[cfg(test)]

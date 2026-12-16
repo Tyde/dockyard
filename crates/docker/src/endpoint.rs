@@ -47,7 +47,8 @@ pub(super) fn client(host: &str) -> Result<Docker, Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    #[cfg(unix)]
+    use super::client;
     use crate::DockerBackend;
     use dockyard_core::Backend;
 
