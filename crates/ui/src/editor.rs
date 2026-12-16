@@ -2407,7 +2407,12 @@ mod tests {
         );
 
         let _ = editor.update(Message::Undo, &store, &backend);
-        assert!(editor.tabs[0].source.contains("image: redis:7.4\n"));
+        assert!(
+            editor.tabs[0]
+                .source
+                .lines()
+                .any(|line| line.trim() == "image: redis:7.4")
+        );
         assert!(
             !editor.tabs[0]
                 .decorations
@@ -2534,7 +2539,12 @@ mod tests {
         assert!(editor.tabs[0].source.contains("image: redis:7.4.3"));
 
         let _ = editor.update(Message::Undo, &store, &backend);
-        assert!(editor.tabs[0].source.contains("image: redis:7.4\n"));
+        assert!(
+            editor.tabs[0]
+                .source
+                .lines()
+                .any(|line| line.trim() == "image: redis:7.4")
+        );
     }
 
     #[test]
