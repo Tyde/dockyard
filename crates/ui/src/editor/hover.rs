@@ -7,7 +7,7 @@ use crate::{
 };
 use dockyard_editor::{
     Diagnostic, Document, HoverAction, HoverInfo, HoverSection, HoverSeverity, ImageUpdateInfo,
-    ImageUpdateStatus, Provider,
+    ImageUpdateStatus, Provider, VersionMatchKind,
 };
 use iced::widget::{
     Space, button, column, container, mouse_area, operation, row, scrollable, text,
@@ -27,6 +27,7 @@ const EDGE_MARGIN: f32 = 8.0;
 #[derive(Clone, Copy)]
 pub(super) struct HoverContext<'a> {
     pub providers: &'a [Arc<dyn Provider>],
+    pub env: &'a dockyard_editor::EnvMap,
     pub store: &'a dockyard_core::Store,
     pub backend: &'a dockyard_core::BackendId,
 }
@@ -282,7 +283,7 @@ impl HoverState {
 
     pub fn fetch_image(&mut self, key: String, providers: &[Arc<dyn Provider>]) -> Task<Message> {
         if let Some(cached) = self.cached_image(&key) {
-            return Task::done(Message::ImageVersions(key, cached));
+            return Task::done(Message::ImageVersions(key, Box::new(cached)));
         }
         let Some(lookup) = providers.iter().find_map(|p| p.image_lookup()) else {
             return Task::none();
@@ -291,7 +292,7 @@ impl HoverState {
             return Task::none();
         }
         Task::perform(lookup(key.clone()), move |res| {
-            Message::ImageVersions(key, res)
+            Message::ImageVersions(key, Box::new(res))
         })
     }
 
@@ -320,7 +321,7 @@ impl HoverState {
             return Task::none();
         }
         Task::perform(lookup(key.clone()), move |res| {
-            Message::ImageVersions(key, res)
+            Message::ImageVersions(key, Box::new(res))
         })
     }
 
@@ -335,14 +336,18 @@ impl HoverState {
         if viewport.width < 120.0 || viewport.height < 80.0 {
             return None;
         }
-        let popup_width = (viewport.width - EDGE_MARGIN * 2.0).clamp(240.0, 440.0);
+        let popup_width = (viewport.width - EDGE_MARGIN * 2.0).clamp(104.0, 440.0);
+        let max_card_h = (viewport.height - EDGE_MARGIN * 2.0).max(80.0);
         let mut card_col = column![].width(Fill);
 
         // 1. Overlapping diagnostics banner at top.
         if !active.diagnostics.is_empty() {
-            let mut diag_col = column![].spacing(U);
+            let mut diag_col = column![]
+                .spacing(U * 1.25)
+                .padding([U * 1.75, U * 2.5])
+                .width(Fill);
             for (diag_idx, diag) in &active.diagnostics {
-                let mut diag_row = row![
+                let msg_row = row![
                     text("▲").size(T.fonts.log_size).color(color(T.status.warn)),
                     text(diag.message.clone())
                         .size(T.fonts.log_size)
@@ -351,25 +356,32 @@ impl HoverState {
                         .width(Fill),
                 ]
                 .spacing(U * 1.5)
-                .align_y(Alignment::Center);
+                .align_y(Alignment::Start)
+                .width(Fill);
+                let mut item_col = column![msg_row].spacing(U * 0.75).width(Fill);
                 if !read_only && let Some(fix) = &diag.fix {
-                    diag_row = diag_row.push(
-                        button(
-                            text(fix.title.clone())
-                                .size(T.fonts.log_size)
-                                .font(font_ui_medium()),
+                    item_col = item_col.push(
+                        container(
+                            button(
+                                text(fix.title.clone())
+                                    .size(T.fonts.log_size)
+                                    .font(font_ui_medium())
+                                    .wrapping(text::Wrapping::WordOrGlyph),
+                            )
+                            .padding([U * 0.5, U * 1.5])
+                            .style(link_button_style(T.text.warn_card_title))
+                            .on_press(Message::Apply(*diag_idx)),
                         )
-                        .padding([U * 0.5, U * 1.5])
-                        .style(link_button_style(T.text.warn_card_title))
-                        .on_press(Message::Apply(*diag_idx)),
+                        .padding(Padding::new(0.0).left(U * 3.0)),
                     );
                 }
-                diag_col = diag_col.push(diag_row);
+                diag_col = diag_col.push(item_col);
             }
+            let diag_max_h = (viewport.height * 0.32).clamp(60.0, 140.0);
             card_col = card_col
                 .push(
-                    container(diag_col)
-                        .padding([U * 1.75, U * 2.5])
+                    container(scrollable(diag_col).width(Fill))
+                        .max_height(diag_max_h)
                         .width(Fill)
                         .style(|_| container::Style::default().background(color(T.bg.warn))),
                 )
@@ -382,7 +394,8 @@ impl HoverState {
                 .size(T.fonts.ui_size)
                 .font(font_code_medium())
                 .color(color(T.text.primary))
-                .wrapping(text::Wrapping::WordOrGlyph),
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .width(Fill),
         ]
         .spacing(U * 1.5)
         .align_y(Alignment::Center);
@@ -394,7 +407,7 @@ impl HoverState {
                     .color(color(tint)),
             );
         }
-        header = header.push(Space::new().width(Fill)).push(
+        header = header.push(
             container(
                 text(active.info.badge.clone())
                     .size(11.0)
@@ -491,20 +504,24 @@ impl HoverState {
                             line_row = line_row
                                 .push(text("●").size(9.0).color(color(severity_color(tone))));
                         }
-                        line_row = line_row.push(
-                            text(item.label.clone())
-                                .size(T.fonts.log_size)
-                                .font(font_code())
-                                .color(color(T.text.primary)),
-                        );
+                        let mut label_text = text(item.label.clone())
+                            .size(T.fonts.log_size)
+                            .font(font_code())
+                            .color(color(T.text.primary))
+                            .wrapping(text::Wrapping::WordOrGlyph);
+                        if item.detail.is_none() {
+                            label_text = label_text.width(Fill);
+                        }
+                        line_row = line_row.push(label_text);
                         if let Some(detail) = &item.detail {
                             line_row = line_row.push(
                                 text(detail.clone())
                                     .size(T.fonts.log_size)
-                                    .color(color(T.text.secondary)),
+                                    .color(color(T.text.secondary))
+                                    .wrapping(text::Wrapping::WordOrGlyph)
+                                    .width(Fill),
                             );
                         }
-                        line_row = line_row.push(Space::new().width(Fill));
                         if let Some(jump) = item.jump_line {
                             line_row = line_row.push(
                                 button(
@@ -537,7 +554,13 @@ impl HoverState {
             let (badge_text, badge_color) = match update.status {
                 ImageUpdateStatus::Loading => ("Checking…", T.text.secondary),
                 ImageUpdateStatus::UpToDate => ("Up to date", T.status.ok),
-                ImageUpdateStatus::UpdateAvailable => ("Update available", T.status.warn),
+                ImageUpdateStatus::UpdateAvailable => {
+                    if update.closest_version.is_some() {
+                        ("Closest version", T.text.link_on_panel)
+                    } else {
+                        ("Update available", T.status.warn)
+                    }
+                }
                 ImageUpdateStatus::MutableTag => ("Mutable tag", T.status.warn),
                 ImageUpdateStatus::Unavailable => ("Unavailable", T.text.muted),
             };
@@ -557,24 +580,113 @@ impl HoverState {
             ]
             .spacing(U * 1.25);
 
+            if let Some(closest) = &update.closest_version {
+                let (kind_label, kind_bg, kind_fg) = match closest.kind {
+                    VersionMatchKind::ExactDigest => ("Exact match", T.bg.ok, T.status.ok),
+                    VersionMatchKind::ImageLabel => {
+                        ("Version label", T.bg.selection, T.text.primary)
+                    }
+                    VersionMatchKind::BuildDate => {
+                        ("Closest by date", T.bg.warn, T.text.warn_card_title)
+                    }
+                };
+                let mut closest_box = column![
+                    row![
+                        container(text(kind_label).size(10.5).color(color(kind_fg)))
+                            .padding([U * 0.35, U * 1.25])
+                            .style(move |_| container::Style {
+                                background: Some(color(kind_bg).into()),
+                                border: iced::border::rounded(U),
+                                ..Default::default()
+                            }),
+                        text(closest.tag.clone())
+                            .size(T.fonts.ui_size)
+                            .font(font_code_medium())
+                            .color(color(T.text.primary)),
+                    ]
+                    .spacing(U * 1.25)
+                    .align_y(Alignment::Center),
+                    text(closest.reason.clone())
+                        .size(11.0)
+                        .color(color(T.text.secondary))
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                ]
+                .spacing(U * 0.75);
+
+                let mut context_parts = Vec::new();
+                if let Some(prev) = &closest.previous {
+                    context_parts.push(format!("Prev: {prev}"));
+                }
+                if let Some(next) = &closest.next {
+                    context_parts.push(format!("Next: {next}"));
+                }
+                if let Some(rev) = &closest.revision {
+                    let short: String = rev.chars().take(7).collect();
+                    context_parts.push(format!("Commit: {short}"));
+                }
+                if !context_parts.is_empty() {
+                    closest_box = closest_box.push(
+                        text(context_parts.join(" · "))
+                            .size(11.0)
+                            .font(font_code())
+                            .color(color(T.text.muted))
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    );
+                }
+                reg_col = reg_col.push(
+                    container(closest_box)
+                        .padding([U * 1.25, U * 1.75])
+                        .width(Fill)
+                        .style(|_| container::Style {
+                            background: Some(color(T.bg.editor).into()),
+                            border: iced::Border {
+                                color: color(T.border.divider),
+                                width: 1.0,
+                                radius: U.into(),
+                            },
+                            ..Default::default()
+                        }),
+                );
+            }
+
             if !read_only
                 && let Some(query) = &active.info.image_query
-                && query.editable
+                && query.can_apply()
             {
+                let make_apply_msg = |tag: &str| {
+                    if query.editable {
+                        Message::HoverReplace(
+                            query.value_range.clone(),
+                            query.replacement_for_tag(tag),
+                        )
+                    } else if let Some(env_target) = &query.env_target {
+                        Message::UpdateEnvVar {
+                            file: env_target.file.clone(),
+                            line: env_target.line,
+                            var_name: env_target.var_name.clone(),
+                            value: query.env_value_for_tag(tag),
+                        }
+                    } else {
+                        Message::HoverNoop
+                    }
+                };
                 if let Some(rec) = &update.recommended {
-                    let replacement = query.replacement_for_tag(rec);
+                    let action_label = if let Some(env_target) = &query.env_target {
+                        format!("Update {} to {rec}", env_target.var_name)
+                    } else if update.closest_version.is_some() {
+                        format!("Switch to {rec}")
+                    } else {
+                        format!("Update to {rec}")
+                    };
                     reg_col = reg_col.push(
                         button(
-                            text(format!("Update to {rec}"))
+                            text(action_label)
                                 .size(T.fonts.log_size)
                                 .font(font_ui_medium()),
                         )
                         .padding([U * 0.9, U * 2.0])
                         .style(secondary_button_style)
-                        .on_press(Message::HoverReplace(
-                            query.value_range.clone(),
-                            replacement,
-                        )),
+                        .on_press(make_apply_msg(rec)),
                     );
                 }
                 let other_tags: Vec<&String> = update
@@ -585,7 +697,6 @@ impl HoverState {
                 if !other_tags.is_empty() {
                     let mut chips = row![].spacing(U).align_y(Alignment::Center);
                     for tag in other_tags.into_iter().take(4) {
-                        let replacement = query.replacement_for_tag(tag);
                         chips = chips.push(
                             button(
                                 text(tag.clone())
@@ -595,10 +706,7 @@ impl HoverState {
                             )
                             .padding([U * 0.5, U * 1.25])
                             .style(secondary_button_style)
-                            .on_press(Message::HoverReplace(
-                                query.value_range.clone(),
-                                replacement,
-                            )),
+                            .on_press(make_apply_msg(tag)),
                         );
                     }
                     reg_col = reg_col.push(chips);
@@ -642,7 +750,13 @@ impl HoverState {
             body = body.push(reg_col);
         }
 
-        card_col = card_col.push(container(scrollable(body).width(Fill)).max_height(280.0));
+        let chrome_h = if active.diagnostics.is_empty() {
+            100.0
+        } else {
+            190.0
+        };
+        let body_max_h = (max_card_h - chrome_h).clamp(80.0, 280.0);
+        card_col = card_col.push(container(scrollable(body).width(Fill)).max_height(body_max_h));
 
         // 4. Footer bar with actions + Esc hint.
         let recent_copy = self
@@ -682,6 +796,14 @@ impl HoverState {
                     );
                 }
                 HoverAction::Replace { .. } => {}
+                HoverAction::OpenFile { label, path, line } => {
+                    footer = footer.push(
+                        button(text(label.clone()).size(T.fonts.log_size))
+                            .padding([U * 0.5, U * 1.25])
+                            .style(link_button_style(T.text.link))
+                            .on_press(Message::OpenFile(path.clone(), *line)),
+                    );
+                }
                 HoverAction::Copy { label, value } => {
                     if recent_copy == Some(value.as_str()) {
                         footer = footer.push(
@@ -711,8 +833,9 @@ impl HoverState {
         );
 
         let card = mouse_area(
-            container(card_col)
+            container(container(card_col).width(Fill).clip(true))
                 .width(popup_width)
+                .max_height(max_card_h)
                 .style(|_| container::Style {
                     background: Some(color(T.bg.panel).into()),
                     border: iced::Border {
@@ -792,6 +915,7 @@ fn resolve_entry(
     let doc = Document {
         source: &tab.source,
         mappings: &tab.mappings,
+        env: ctx.env,
         store: ctx.store,
         backend: ctx.backend,
     };
@@ -842,7 +966,16 @@ fn resolve_entry(
 fn estimated_height(entry: &HoverEntry) -> f32 {
     let mut h = 76.0; // header + footer + dividers
     if !entry.diagnostics.is_empty() {
-        h += 36.0 * entry.diagnostics.len() as f32;
+        let diag_h: f32 = entry
+            .diagnostics
+            .iter()
+            .map(|(_, d)| {
+                let lines = (d.message.chars().count() as f32 / 52.0).ceil().max(1.0);
+                let fix_h = if d.fix.is_some() { 26.0 } else { 0.0 };
+                14.0 + lines * 17.0 + fix_h
+            })
+            .sum();
+        h += diag_h.min(140.0);
     }
     for s in &entry.info.sections {
         h += match s {
@@ -854,10 +987,16 @@ fn estimated_height(entry: &HoverEntry) -> f32 {
             HoverSection::List { items, .. } => 20.0 + items.len() as f32 * 22.0,
         };
     }
-    if entry.info.image_query.is_some() || entry.info.image_update.is_some() {
+    if let Some(update) = &entry.info.image_update {
+        h += if update.closest_version.is_some() {
+            136.0
+        } else {
+            68.0
+        };
+    } else if entry.info.image_query.is_some() {
         h += 68.0;
     }
-    h.min(360.0)
+    h.min(420.0)
 }
 
 fn position_popup(
@@ -908,9 +1047,11 @@ mod tests {
             source,
         ));
         let providers: Vec<Arc<dyn Provider>> = vec![Arc::new(dockyard_compose::DemoServices)];
+        let env = dockyard_editor::EnvMap::default();
         let doc = Document {
             source: &tab.source,
             mappings: &tab.mappings,
+            env: &env,
             store: &store,
             backend: &backend,
         };
@@ -919,6 +1060,7 @@ mod tests {
 
         let ctx = HoverContext {
             providers: &providers,
+            env: &env,
             store: &store,
             backend: &backend,
         };
@@ -990,5 +1132,67 @@ mod tests {
         assert_eq!(byte_at_line_col(src, 0, 7), None);
         assert_eq!(byte_at_line_col(src, 5, 0), None);
         let _ = BackendId("test".into());
+    }
+
+    #[test]
+    fn hover_view_handles_long_digest_diagnostic_on_small_and_normal_viewports() {
+        let long_digest = "ghcr.io/toeverything/affine@sha256:b649f5ce2384ffdf13c23bccf81d759e15973d59d0b0058af65d895a84373099";
+        let entry = HoverEntry {
+            tab: 0,
+            line: 3,
+            col: 12,
+            info: HoverInfo {
+                range: 0..20,
+                title: long_digest.into(),
+                badge: "Image".into(),
+                status: Some(("Running".into(), HoverSeverity::Warn)),
+                sections: vec![HoverSection::List {
+                    title: "References".into(),
+                    items: vec![dockyard_editor::HoverListItem {
+                        label: long_digest.into(),
+                        detail: Some("deployed image".into()),
+                        tone: Some(HoverSeverity::Warn),
+                        jump_line: Some(3),
+                    }],
+                }],
+                actions: Vec::new(),
+                image_query: None,
+                image_update: None,
+            },
+            diagnostics: vec![(
+                0,
+                Diagnostic {
+                    range: 0..20,
+                    message: format!(
+                        "affine drift · image ghcr.io/toeverything/affine:0.25.7 is not applied; the deployed container uses {long_digest}. Recreate affine to apply it."
+                    ),
+                    fix: Some(dockyard_editor::QuickFix {
+                        title: format!("Use deployed value {long_digest}"),
+                        replacement: long_digest.into(),
+                    }),
+                },
+            )],
+        };
+        assert!(estimated_height(&entry) > 150.0);
+
+        let state = HoverState {
+            active: Some(entry),
+            ..Default::default()
+        };
+        assert!(
+            state
+                .view(0, Size::new(100.0, 100.0), Default::default(), false)
+                .is_none()
+        );
+        assert!(
+            state
+                .view(0, Size::new(130.0, 180.0), Default::default(), false)
+                .is_some()
+        );
+        assert!(
+            state
+                .view(0, Size::new(800.0, 600.0), Default::default(), false)
+                .is_some()
+        );
     }
 }

@@ -145,6 +145,8 @@ pub enum BackendEvent {
     Lifecycle(ResourceId, LifecycleEvent),
     Connection(BackendId, ConnState),
     ComposeFiles(CommandId, Vec<ComposeFile>),
+    /// Ordered raw stdout/stderr bytes from a running command. Send via EventSink::send.
+    CommandOutput(CommandId, Vec<u8>),
     CommandDone(CommandId, Result<(), BackendError>),
     /// Ordered TTY bytes. Always use EventSink::send, including for partial UTF-8.
     ExecOutput(ExecSessionId, Vec<u8>),
@@ -341,6 +343,7 @@ mod tests {
                     version: "27.3".into(),
                 },
             ),
+            BackendEvent::CommandOutput(CommandId(4), b"ok\n".to_vec()),
             BackendEvent::CommandDone(CommandId(1), Ok(())),
             BackendEvent::CommandDone(CommandId(2), Err(BackendError::NotFound(rid("z")))),
             BackendEvent::CommandDone(CommandId(3), Err(BackendError::Disconnected)),

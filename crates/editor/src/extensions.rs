@@ -1,12 +1,13 @@
 //! Editor extensions read a single document revision and produce presentation data.
 //! All line indices are zero-based and ranges are absolute UTF-8 byte offsets.
-use crate::Mapping;
+use crate::{EnvMap, Mapping};
 use dockyard_core::{BackendId, HealthClass, ResourceId, Store};
 use std::ops::Range;
 
 pub struct Document<'a> {
     pub source: &'a str,
     pub mappings: &'a [Mapping],
+    pub env: &'a EnvMap,
     pub store: &'a Store,
     pub backend: &'a BackendId,
 }
@@ -52,10 +53,16 @@ pub struct Gutter {
     pub target: ResourceId,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlayKind {
+    Status(HealthClass),
+    VirtualValue { unresolved: bool },
+}
+
 pub struct Inlay {
     pub line: usize,
     pub text: String,
-    pub health: HealthClass,
+    pub kind: InlayKind,
 }
 
 #[derive(Clone, Debug)]

@@ -1,7 +1,7 @@
 //! Serialize project commands independently of Docker's event and log streams.
 use dockyard_core::{
-    BackendError, BackendEvent, BackendId, Command, CommandEnvelope, ConnState, EventSink,
-    ProjectRef, Store,
+    BackendError, BackendEvent, BackendId, Command, CommandEnvelope, CommandId, ConnState,
+    EventSink, ProjectRef, Store,
 };
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -101,7 +101,13 @@ pub struct Session {
 }
 
 impl Session {
-    async fn dispatch(&self, store: &Store, command: &Command) -> Result<(), BackendError> {
+    async fn dispatch(
+        &self,
+        store: &Store,
+        id: CommandId,
+        command: &Command,
+        events: &EventSink,
+    ) -> Result<(), BackendError> {
         let project = match command {
             Command::ComposeUp(project, _) | Command::ComposeDown(project) => project,
             _ => {
@@ -129,7 +135,7 @@ impl Session {
         ) {
             return Err(BackendError::Disconnected);
         }
-        super::runner::execute(command, &self.host).await
+        super::runner::execute_streaming(command, &self.host, id, Some(events)).await
     }
 }
 
@@ -140,7 +146,9 @@ pub async fn run(
     mut commands: mpsc::Receiver<CommandEnvelope>,
 ) {
     while let Some(envelope) = commands.recv().await {
-        let result = session.dispatch(&store, &envelope.cmd).await;
+        let result = session
+            .dispatch(&store, envelope.id, &envelope.cmd, &events)
+            .await;
         if events
             .send(BackendEvent::CommandDone(envelope.id, result))
             .await
@@ -172,9 +180,10 @@ mod tests {
             file: file.clone(),
         };
         let store = Store::new(Default::default());
+        let (noop_sink, _noop_rx) = EventSink::channel(2);
         let down = Command::ComposeDown(project.clone());
         assert!(
-            matches!(session.dispatch(&store, &down).await, Err(BackendError::Failed(msg)) if msg.contains("changed"))
+            matches!(session.dispatch(&store, CommandId(1), &down, &noop_sink).await, Err(BackendError::Failed(msg)) if msg.contains("changed"))
         );
         session.file = TrackedFile::new(
             file.path().to_path_buf(),
@@ -250,9 +259,15 @@ mod tests {
             file: tracked.clone(),
         };
         let store = Store::new(Default::default());
+        let (noop_sink, _noop_rx) = EventSink::channel(2);
         assert!(matches!(
             session
-                .dispatch(&store, &Command::ComposeDown(project.clone()))
+                .dispatch(
+                    &store,
+                    CommandId(1),
+                    &Command::ComposeDown(project.clone()),
+                    &noop_sink,
+                )
                 .await,
             Err(BackendError::Disconnected)
         ));
@@ -266,7 +281,9 @@ mod tests {
         assert!(err.contains("changed on disk"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
         assert!(matches!(
-            session.dispatch(&store, &Command::ComposeDown(project)).await,
+            session
+                .dispatch(&store, CommandId(2), &Command::ComposeDown(project), &noop_sink)
+                .await,
             Err(BackendError::Failed(msg)) if msg.contains("changed on disk")
         ));
 

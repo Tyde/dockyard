@@ -42,6 +42,62 @@ pub(crate) enum StatusFilter {
     Issues,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Panel {
+    #[default]
+    Services,
+    Images,
+    Volumes,
+    Networks,
+}
+
+impl Panel {
+    pub(crate) fn for_kind(kind: ResourceKind) -> Self {
+        match kind {
+            ResourceKind::Image => Self::Images,
+            ResourceKind::Volume => Self::Volumes,
+            ResourceKind::Network => Self::Networks,
+            _ => Self::Services,
+        }
+    }
+
+    pub(crate) fn kind(self) -> Option<ResourceKind> {
+        match self {
+            Self::Services => None,
+            Self::Images => Some(ResourceKind::Image),
+            Self::Volumes => Some(ResourceKind::Volume),
+            Self::Networks => Some(ResourceKind::Network),
+        }
+    }
+
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Services => "Services",
+            Self::Images => "Images",
+            Self::Volumes => "Volumes",
+            Self::Networks => "Networks",
+        }
+    }
+
+    fn placeholder(self) -> &'static str {
+        match self {
+            Self::Services => "Filter by name or status",
+            Self::Images => "Filter images",
+            Self::Volumes => "Filter volumes",
+            Self::Networks => "Filter networks",
+        }
+    }
+
+    fn empty(self) -> &'static str {
+        match self {
+            Self::Services => "No Docker resources",
+            Self::Images => "No images",
+            Self::Volumes => "No volumes",
+            Self::Networks => "No networks",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum Message {
     Toggle(usize),
@@ -90,6 +146,7 @@ impl Row {
 }
 
 pub(crate) struct Tree {
+    panel: Panel,
     root: Option<Row>,
     rows: Vec<Row>,
     collapsed: HashSet<Key>,
@@ -104,15 +161,10 @@ pub(crate) struct Tree {
 impl Default for Tree {
     fn default() -> Self {
         Self {
+            panel: Panel::Services,
             root: None,
             rows: Vec::new(),
-            collapsed: [
-                ResourceKind::Image,
-                ResourceKind::Volume,
-                ResourceKind::Network,
-            ]
-            .map(Key::Folder)
-            .into(),
+            collapsed: HashSet::new(),
             filter_collapsed: HashSet::new(),
             offset: 0.0,
             viewport: Rc::new(Cell::new(T.sizes.tree_row * 10.0)),
@@ -124,6 +176,29 @@ impl Default for Tree {
     }
 }
 impl Tree {
+    pub(crate) fn panel(&self) -> Panel {
+        self.panel
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(&self, id: &ResourceId) -> bool {
+        self.rows.iter().any(|row| row.represents(id))
+    }
+
+    pub(crate) fn set_panel(&mut self, panel: Panel) -> bool {
+        if self.panel == panel {
+            return false;
+        }
+        self.panel = panel;
+        self.query.clear();
+        self.status_filter = StatusFilter::All;
+        self.filter_collapsed.clear();
+        self.last_click = None;
+        self.offset = 0.0;
+        self.rebuild();
+        true
+    }
+
     pub(crate) fn refresh(
         &mut self,
         store: &Store,
@@ -138,37 +213,46 @@ impl Tree {
         };
         let mut children = Vec::new();
         let roots = store.roots(backend);
-        for id in &roots {
-            if id.kind == ResourceKind::ComposeProject
-                && let Some(row) = resource(store, diagnostics, id, 1, &mut HashSet::new())
-            {
-                children.push(row);
+        match self.panel {
+            Panel::Services => {
+                for id in &roots {
+                    if id.kind == ResourceKind::ComposeProject
+                        && let Some(row) = resource(store, diagnostics, id, 1, &mut HashSet::new())
+                    {
+                        children.push(row);
+                    }
+                }
+                let ids: Vec<_> = roots
+                    .iter()
+                    .filter(|id| id.kind == ResourceKind::Container)
+                    .collect();
+                let rows = ids
+                    .into_iter()
+                    .filter_map(|id| resource(store, diagnostics, id, 2, &mut HashSet::new()))
+                    .collect::<Vec<_>>();
+                if !rows.is_empty() {
+                    children.push(Row {
+                        service: None,
+                        search: String::new(),
+                        key: Key::Folder(ResourceKind::Container),
+                        label: "Containers".into(),
+                        status: rows.len().to_string(),
+                        health: None,
+                        depth: 1,
+                        children: rows,
+                    });
+                }
             }
-        }
-        for (kind, label) in [
-            (ResourceKind::Container, "Containers"),
-            (ResourceKind::Image, "Images"),
-            (ResourceKind::Volume, "Volumes"),
-            (ResourceKind::Network, "Networks"),
-        ] {
-            let ids: Vec<_> = roots.iter().filter(|id| id.kind == kind).collect();
-            let rows = ids
-                .into_iter()
-                .filter_map(|id| resource(store, diagnostics, id, 2, &mut HashSet::new()))
-                .collect::<Vec<_>>();
-            if kind == ResourceKind::Container && rows.is_empty() {
-                continue;
+            panel => {
+                let Some(kind) = panel.kind() else {
+                    return;
+                };
+                for id in roots.iter().filter(|id| id.kind == kind) {
+                    if let Some(row) = resource(store, diagnostics, id, 1, &mut HashSet::new()) {
+                        children.push(row);
+                    }
+                }
             }
-            children.push(Row {
-                service: None,
-                search: String::new(),
-                key: Key::Folder(kind),
-                label: label.into(),
-                status: rows.len().to_string(),
-                health: None,
-                depth: 1,
-                children: rows,
-            });
         }
         self.root = Some(Row {
             key: Key::Host,
@@ -392,6 +476,9 @@ impl Tree {
                 self.rebuild();
             }
             Message::SetStatusFilter(filter) => {
+                if self.panel != Panel::Services {
+                    return None;
+                }
                 self.last_click = None;
                 if self.status_filter != filter {
                     self.filter_collapsed.clear();
@@ -506,22 +593,6 @@ impl Tree {
         }
         None
     }
-    pub fn focus_kind(&mut self, kind: ResourceKind) {
-        self.query.clear();
-        self.status_filter = StatusFilter::All;
-        self.filter_collapsed.clear();
-        self.collapsed.remove(&Key::Host);
-        self.collapsed.remove(&Key::Folder(kind));
-        self.rebuild();
-        if let Some(i) = self
-            .rows
-            .iter()
-            .position(|row| row.key == Key::Folder(kind))
-        {
-            self.offset = i as f32 * T.sizes.tree_row;
-            self.clamp();
-        }
-    }
     pub(crate) fn reveal(&mut self, id: &ResourceId) {
         fn path(row: &Row, id: &ResourceId, found: &mut Vec<Key>) -> bool {
             found.push(row.key.clone());
@@ -566,7 +637,7 @@ impl Tree {
     ) -> Element<'_, Message> {
         use iced::widget::{Space, button, column, container, row, text, text_input, tooltip};
         let mut header_row = row![
-            text("Services")
+            text(self.panel.title())
                 .font(font_ui_semibold())
                 .size(T.fonts.ui_size)
                 .color(color(T.text.primary)),
@@ -574,6 +645,7 @@ impl Tree {
         ]
         .align_y(alignment::Vertical::Center);
         if self.query.is_empty()
+            && self.panel == Panel::Services
             && let Some(root) = &self.root
             && root.children.iter().any(Row::project)
         {
@@ -600,7 +672,7 @@ impl Tree {
             .width(Length::Fill)
             .style(|_| container::Style::default().background(color(T.bg.panel)));
         let mut filter_row = row![
-            text_input("Filter by name or status", &self.query)
+            text_input(self.panel.placeholder(), &self.query)
                 .on_input(Message::Filter)
                 .padding([U, U * 2.0])
                 .style(crate::filter_style)
@@ -612,38 +684,42 @@ impl Tree {
         if !self.query.is_empty() {
             filter_row = filter_row.push(crate::clear_filter(Message::ClearFilter));
         }
-        let issues = self.issue_count();
-        let pill = |filter: StatusFilter, label: String, tint: crate::theme::Rgba| {
-            let active = self.status_filter == filter;
-            button(text(label).size(11.0).color(color(if active {
-                T.text.on_accent
-            } else {
-                tint
-            })))
-            .padding([U * 0.5, U * 1.75])
-            .style(ghost_button_style(active))
-            .on_press(Message::SetStatusFilter(filter))
-        };
-        let status_pills = row![
-            pill(StatusFilter::All, "All".into(), T.text.secondary),
-            pill(StatusFilter::Running, "Running".into(), T.status.ok),
-            pill(
-                StatusFilter::Issues,
-                if issues > 0 {
-                    format!("Issues {issues}")
+        let mut filter_column = column![filter_row].spacing(U * 1.25);
+        if self.panel == Panel::Services {
+            let issues = self.issue_count();
+            let pill = |filter: StatusFilter, label: String, tint: crate::theme::Rgba| {
+                let active = self.status_filter == filter;
+                button(text(label).size(11.0).color(color(if active {
+                    T.text.on_accent
                 } else {
-                    "Issues".into()
-                },
-                if issues > 0 {
-                    T.status.warn
-                } else {
-                    T.text.secondary
-                },
-            ),
-        ]
-        .spacing(U)
-        .align_y(alignment::Vertical::Center);
-        let filter_bar = container(column![filter_row, status_pills].spacing(U * 1.25))
+                    tint
+                })))
+                .padding([U * 0.5, U * 1.75])
+                .style(ghost_button_style(active))
+                .on_press(Message::SetStatusFilter(filter))
+            };
+            let status_pills = row![
+                pill(StatusFilter::All, "All".into(), T.text.secondary),
+                pill(StatusFilter::Running, "Running".into(), T.status.ok),
+                pill(
+                    StatusFilter::Issues,
+                    if issues > 0 {
+                        format!("Issues {issues}")
+                    } else {
+                        "Issues".into()
+                    },
+                    if issues > 0 {
+                        T.status.warn
+                    } else {
+                        T.text.secondary
+                    },
+                ),
+            ]
+            .spacing(U)
+            .align_y(alignment::Vertical::Center);
+            filter_column = filter_column.push(status_pills);
+        }
+        let filter_bar = container(filter_column)
             .padding([U * 1.5, U * 2.5])
             .width(Length::Fill)
             .style(|_| container::Style::default().background(color(T.bg.panel)));
@@ -1037,7 +1113,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for TreeWidget<'_> {
             );
             if self.tree.rows.is_empty() {
                 let empty = if !self.tree.filtering() {
-                    "No Docker resources"
+                    self.tree.panel.empty()
                 } else {
                     "No matching resources"
                 };
@@ -1265,12 +1341,10 @@ mod tests {
         tree.update(Message::Toggle(i));
         tree.refresh(&store, &backend, &Diagnostics::default());
         assert!(!tree.rows.iter().any(|r| r.label == "api"));
-        tree.focus_kind(ResourceKind::Image);
-        assert!(
-            tree.rows
-                .iter()
-                .any(|r| r.key == Key::Folder(ResourceKind::Image))
-        );
+        assert!(tree.set_panel(Panel::Images));
+        tree.refresh(&store, &backend, &Diagnostics::default());
+        assert!(tree.rows.iter().all(|r| !r.project()));
+        assert!(!tree.rows.iter().any(|r| matches!(r.key, Key::Folder(_))));
     }
 
     #[test]
@@ -1500,6 +1574,81 @@ mod tests {
             tree.update(Message::Select(p_idx)),
             Some(Action::Select(project))
         );
+    }
+
+    #[test]
+    fn panels_list_only_their_kind_and_services_has_no_resource_folders() {
+        use dockyard_core::{Backend, FakeBackend};
+        let store = Store::new(StoreConfig::default());
+        let fake = FakeBackend::mockup(Default::default()).remove(0);
+        for snapshot in &fake.data().resources {
+            store.apply(BackendEvent::Upsert(snapshot.clone()));
+        }
+        let backend = fake.id();
+        let mut tree = Tree::default();
+        tree.refresh(&store, &backend, &Diagnostics::default());
+
+        assert_eq!(tree.panel(), Panel::Services);
+        assert_eq!(tree.panel().title(), "Services");
+        assert!(tree.rows.iter().any(|r| r.key
+            == Key::Resource(ResourceId::new(
+                &backend,
+                ResourceKind::ComposeProject,
+                "dev-stack"
+            ))));
+        for kind in [
+            ResourceKind::Image,
+            ResourceKind::Volume,
+            ResourceKind::Network,
+        ] {
+            assert!(
+                !tree.rows.iter().any(|r| r.key == Key::Folder(kind)),
+                "Services should not expose a {kind:?} folder"
+            );
+        }
+        assert!(!tree.rows.iter().any(|r| matches!(
+            &r.key,
+            Key::Resource(id)
+                if matches!(
+                    id.kind,
+                    ResourceKind::Image | ResourceKind::Volume | ResourceKind::Network
+                )
+        )));
+
+        for (panel, kind, expected_status_fragment) in [
+            (Panel::Images, ResourceKind::Image, "MiB"),
+            (Panel::Volumes, ResourceKind::Volume, "local"),
+            (Panel::Networks, ResourceKind::Network, "bridge"),
+        ] {
+            assert!(tree.set_panel(panel));
+            tree.refresh(&store, &backend, &Diagnostics::default());
+            assert_eq!(tree.panel().title(), panel.title());
+            assert!(!tree.rows.iter().any(|r| matches!(r.key, Key::Folder(_))));
+            let resource_rows: Vec<_> = tree
+                .rows
+                .iter()
+                .filter_map(|r| match &r.key {
+                    Key::Resource(id) => Some((id, r)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(resource_rows.len(), store.by_kind(&backend, kind).len());
+            assert!(resource_rows.iter().all(|(id, _)| id.kind == kind));
+            assert!(
+                resource_rows
+                    .iter()
+                    .any(|(_, row)| row.status.contains(expected_status_fragment)),
+                "expected {expected_status_fragment} status in {panel:?}"
+            );
+            tree.update(Message::Filter("zzz-no-match".into()));
+            assert!(tree.rows.is_empty());
+        }
+
+        tree.set_panel(Panel::Images);
+        tree.refresh(&store, &backend, &Diagnostics::default());
+        tree.update(Message::Filter("redis".into()));
+        assert!(tree.rows.iter().any(|r| r.label == "redis:7.4"));
+        assert!(!tree.rows.iter().any(|r| r.label == "alpine:3.20"));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-use dockyard_core::RemoteComposeAction;
+use dockyard_core::{BackendEvent, CommandId, EventSink, RemoteComposeAction};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -286,6 +286,8 @@ pub(super) async fn compose(
     workdir: &str,
     files: &[String],
     action: &RemoteComposeAction,
+    cmd_id: CommandId,
+    events: Option<EventSink>,
 ) -> Result<(), String> {
     validate_name("project", project)?;
     if !workdir.starts_with('/') || workdir.chars().any(char::is_control) {
@@ -335,6 +337,7 @@ pub(super) async fn compose(
         .take()
         .ok_or_else(|| "Could not read SSH error output".to_owned())?;
 
+    let out_events = events.clone();
     let operation = async {
         stdin
             .write_all(input.as_bytes())
@@ -342,11 +345,12 @@ pub(super) async fn compose(
             .map_err(|_| "Could not send Compose command".to_owned())?;
         drop(stdin);
         let drain_out = tokio::spawn(async move {
-            let mut out = stdout;
-            let mut sink = tokio::io::sink();
-            let _ = tokio::io::copy(&mut out, &mut sink).await;
+            stream_pipe(stdout, cmd_id, out_events, None).await;
         });
-        let read_err = tokio::spawn(async move { drain_tail(stderr, STDERR_CAP).await });
+        let read_err =
+            tokio::spawn(
+                async move { stream_pipe(stderr, cmd_id, events, Some(STDERR_CAP)).await },
+            );
         let status = child
             .wait()
             .await
@@ -371,17 +375,29 @@ pub(super) async fn compose(
         .map_err(|_| "Remote docker compose timed out".to_owned())?
 }
 
-async fn drain_tail(mut reader: impl AsyncReadExt + Unpin, cap: usize) -> Vec<u8> {
+async fn stream_pipe(
+    mut reader: impl AsyncReadExt + Unpin,
+    cmd_id: CommandId,
+    events: Option<EventSink>,
+    tail_cap: Option<usize>,
+) -> Vec<u8> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                buf.extend_from_slice(&chunk[..n]);
-                if buf.len() > cap {
-                    let drop_n = buf.len() - cap;
-                    buf.drain(..drop_n);
+                if let Some(sink) = &events {
+                    let _ = sink
+                        .send(BackendEvent::CommandOutput(cmd_id, chunk[..n].to_vec()))
+                        .await;
+                }
+                if let Some(cap) = tail_cap {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.len() > cap {
+                        let drop_n = buf.len() - cap;
+                        buf.drain(..drop_n);
+                    }
                 }
             }
         }
@@ -603,5 +619,21 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stream_pipe_forwards_chunks_and_caps_tail() {
+        let (sink, mut rx) = EventSink::channel(8);
+        let payload = b"0123456789abcdef";
+        let tail = stream_pipe(&payload[..], CommandId(42), Some(sink), Some(6)).await;
+        assert_eq!(tail, b"abcdef");
+        let mut streamed = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let BackendEvent::CommandOutput(id, bytes) = ev {
+                assert_eq!(id, CommandId(42));
+                streamed.extend_from_slice(&bytes);
+            }
+        }
+        assert_eq!(streamed, payload);
     }
 }

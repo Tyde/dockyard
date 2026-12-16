@@ -6,12 +6,13 @@ mod runner;
 pub use runner::valid_project_name;
 mod spec;
 mod worker;
+pub use model::extract_env_files;
 pub use worker::{Session, TrackedFile, run};
 
 use dockyard_core::{Health, HealthClass, ResourceId, ResourceKind, Store};
 use dockyard_editor::{
     Decorations, Diagnostic, DiffEntry, Document, Gutter, HoverInfo, ImageLookupFn, Inlay,
-    Provider, QuickFix, YamlLocation,
+    InlayKind, Provider, QuickFix, YamlLocation,
 };
 use model::Project;
 
@@ -168,7 +169,7 @@ impl Provider for Services {
                 output.inlays.push(Inlay {
                     line: entry.line,
                     text: label,
-                    health: inlay_health,
+                    kind: InlayKind::Status(inlay_health),
                 });
                 let containers = doc.store.children(service_id);
                 let has_image_drift = output
@@ -185,7 +186,8 @@ impl Provider for Services {
                         })
                     });
                     if stale {
-                        let img = model::unquote(raw_image);
+                        let img = resolve_scalar(raw_image, doc.env)
+                            .unwrap_or_else(|| model::unquote(raw_image).to_owned());
                         output.diagnostics.push(Diagnostic {
                             range: image_range,
                             message: format!(
@@ -198,7 +200,10 @@ impl Provider for Services {
                 let Some(value_range) = entry.memory_limit.clone() else {
                     continue;
                 };
-                let Some(value) = doc.source.get(value_range.clone()) else {
+                let Some(raw_value) = doc.source.get(value_range.clone()) else {
+                    continue;
+                };
+                let Some(resolved_value) = resolve_scalar(raw_value, doc.env) else {
                     continue;
                 };
                 let peak = containers
@@ -208,7 +213,7 @@ impl Provider for Services {
                 // An OOM kill stays on the container until it is recreated. Once the
                 // file's limit differs from the limit the container died with, the
                 // fix has been applied (or edited) and the kill no longer applies.
-                let file_limit = dockyard_diagnostics::memory_limit_bytes(value);
+                let file_limit = dockyard_diagnostics::memory_limit_bytes(&resolved_value);
                 let oom = containers.iter().any(|child| {
                     doc.store.get(child).is_some_and(|c| {
                         dockyard_diagnostics::has_recent_oom(&c, &doc.store.lifecycle(child))
@@ -218,20 +223,21 @@ impl Provider for Services {
                     })
                 });
                 let found = if oom {
-                    dockyard_diagnostics::memory_limit_after_oom(value, peak)
+                    dockyard_diagnostics::memory_limit_after_oom(&resolved_value, peak)
                 } else {
-                    peak.and_then(|peak| dockyard_diagnostics::memory_limit(value, peak))
+                    peak.and_then(|peak| dockyard_diagnostics::memory_limit(&resolved_value, peak))
                 };
                 let Some((message, replacement)) = found else {
                     continue;
                 };
+                let fix = (!raw_value.contains('$')).then(|| QuickFix {
+                    title: format!("Set to {replacement}"),
+                    replacement,
+                });
                 output.diagnostics.push(Diagnostic {
                     range: value_range,
                     message: format!("{name} · {message}"),
-                    fix: Some(QuickFix {
-                        title: format!("Set to {replacement}"),
-                        replacement,
-                    }),
+                    fix,
                 });
             }
         }
@@ -239,6 +245,7 @@ impl Provider for Services {
         provide_image_tag_diagnostics(doc, &model, output);
         provide_port_collision_diagnostics(doc, &model, project_name, &service_ids, output);
         provide_healthcheck_diagnostics(doc, &model, &service_ids, output);
+        provide_virtual_env_inlays(doc, &model, output);
     }
 
     fn hover(&self, doc: &Document<'_>, location: &YamlLocation) -> Option<HoverInfo> {
@@ -259,6 +266,117 @@ impl Provider for Services {
     }
 }
 
+fn resolve_scalar(raw: &str, env: &dockyard_editor::EnvMap) -> Option<String> {
+    let unquoted = model::unquote(raw);
+    if !unquoted.contains('$') {
+        return Some(unquoted.to_owned());
+    }
+    let interp = dockyard_editor::interpolate(unquoted, env);
+    (!interp.has_unresolved).then_some(interp.value)
+}
+
+fn provide_virtual_env_inlays(doc: &Document<'_>, model: &Project, output: &mut Decorations) {
+    let mut used_lines: std::collections::HashSet<usize> =
+        output.inlays.iter().map(|i| i.line).collect();
+
+    for svc in &model.services {
+        for (line, path) in &svc.env_files {
+            if !used_lines.contains(line)
+                && let Some((_, entries)) = doc.env.file_entries(path)
+            {
+                used_lines.insert(*line);
+                output.inlays.push(Inlay {
+                    line: *line,
+                    text: format!(
+                        "{} var{}",
+                        entries.len(),
+                        if entries.len() == 1 { "" } else { "s" }
+                    ),
+                    kind: InlayKind::VirtualValue { unresolved: false },
+                });
+            }
+        }
+    }
+
+    for (line_idx, raw_line) in doc.source.lines().enumerate() {
+        if used_lines.contains(&line_idx) {
+            continue;
+        }
+        let (code, _) = dockyard_editor::split_yaml_comment(raw_line);
+        if !code.contains('$') {
+            continue;
+        }
+        let trimmed = code.trim();
+        let expr_raw = if let Some(after_dash) = trimmed.strip_prefix('-') {
+            let item = after_dash.trim();
+            if let Some((key, val)) = item.split_once(": ")
+                && !key.contains(['$', '/', '=', '\'', '"'])
+            {
+                val.trim()
+            } else {
+                let unquoted = model::unquote(item);
+                if let Some((env_key, env_val)) = unquoted.split_once('=')
+                    && env_key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && !env_key.is_empty()
+                {
+                    env_val
+                } else {
+                    item
+                }
+            }
+        } else if let Some((_, val)) = trimmed.split_once(": ") {
+            val.trim()
+        } else {
+            trimmed
+        };
+        if expr_raw.is_empty() {
+            continue;
+        }
+        let expr = model::unquote(expr_raw);
+        let interp = dockyard_editor::interpolate(expr, doc.env);
+        if interp.refs.is_empty() {
+            continue;
+        }
+        let text = if interp.has_unresolved {
+            let mut missing: Vec<&str> = Vec::new();
+            for var in &interp.refs {
+                if var.resolved.is_none() && !missing.contains(&var.name.as_str()) {
+                    missing.push(var.name.as_str());
+                }
+            }
+            if interp.refs.iter().any(|r| r.resolved.is_some()) {
+                format!(
+                    "→ {} (unset: {})",
+                    truncate_inlay(&interp.display, 36),
+                    missing.join(", ")
+                )
+            } else {
+                format!("→ unset: {}", missing.join(", "))
+            }
+        } else {
+            format!("→ {}", truncate_inlay(&interp.display, 64))
+        };
+        used_lines.insert(line_idx);
+        output.inlays.push(Inlay {
+            line: line_idx,
+            text,
+            kind: InlayKind::VirtualValue {
+                unresolved: interp.has_unresolved,
+            },
+        });
+    }
+}
+
+fn truncate_inlay(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
 fn provide_image_tag_diagnostics(doc: &Document<'_>, model: &Project, output: &mut Decorations) {
     use dockyard_diagnostics::compose::{UnpinnedTag, unpinned_image_tag};
     for entry in &model.services {
@@ -268,7 +386,10 @@ fn provide_image_tag_diagnostics(doc: &Document<'_>, model: &Project, output: &m
         let Some(raw) = doc.source.get(range.clone()) else {
             continue;
         };
-        let Some((kind, cleaned)) = unpinned_image_tag(raw) else {
+        let Some(resolved) = resolve_scalar(raw, doc.env) else {
+            continue;
+        };
+        let Some((kind, cleaned)) = unpinned_image_tag(&resolved) else {
             continue;
         };
         let message = match kind {
@@ -318,7 +439,10 @@ fn provide_port_collision_diagnostics(
             continue;
         };
         for (idx, raw) in entries.iter().enumerate() {
-            let Some(binding) = parse_host_port_binding(raw) else {
+            let Some(resolved) = resolve_scalar(raw, doc.env) else {
+                continue;
+            };
+            let Some(binding) = parse_host_port_binding(&resolved) else {
                 continue;
             };
             let range = ports
@@ -567,16 +691,25 @@ fn drift(
 ) -> usize {
     use dockyard_diagnostics::drift::{DriftField, ServiceSpec, service_drift};
     let text = |range: &Option<std::ops::Range<usize>>| {
-        range
-            .clone()
-            .and_then(|r| doc.source.get(r))
-            .map(str::to_owned)
+        range.clone().and_then(|r| doc.source.get(r)).map(|raw| {
+            resolve_scalar(raw, doc.env).unwrap_or_else(|| model::unquote(raw).to_owned())
+        })
     };
+    let resolved_ports = entry.ports.as_ref().and_then(|p| {
+        p.entries.as_ref().map(|items| {
+            items
+                .iter()
+                .map(|raw| {
+                    resolve_scalar(raw, doc.env).unwrap_or_else(|| model::unquote(raw).to_owned())
+                })
+                .collect()
+        })
+    });
     let spec = ServiceSpec {
         image: text(&entry.image),
         mem_limit: text(&entry.memory_limit),
         restart: text(&entry.restart),
-        ports: entry.ports.as_ref().and_then(|p| p.entries.clone()),
+        ports: resolved_ports,
     };
     let containers: Vec<_> = doc
         .store
@@ -609,12 +742,16 @@ fn drift(
             .get(range.clone())
             .and_then(|v| v.chars().next())
             .filter(|c| *c == '\'' || *c == '"');
+        let has_interpolation = doc
+            .source
+            .get(range.clone())
+            .is_some_and(|raw| raw.contains('$'));
         let fix = found
             .revert
             .as_ref()
-            .filter(|_| found.field != DriftField::Ports)
+            .filter(|_| !has_interpolation && found.field != DriftField::Ports)
             .map(|value| QuickFix {
-                title: format!("Use deployed value {value}"),
+                title: drift_fix_title(value),
                 replacement: match quote {
                     Some(q) => format!("{q}{value}{q}"),
                     None => value.clone(),
@@ -640,6 +777,14 @@ fn drift(
         count += 1;
     }
     count
+}
+
+fn drift_fix_title(value: &str) -> String {
+    if value.chars().count() <= 24 {
+        format!("Use deployed value {value}")
+    } else {
+        "Use deployed value".to_owned()
+    }
 }
 
 fn service_label(store: &Store, service: &ResourceId, health: &Health) -> String {
@@ -703,6 +848,7 @@ mod tests {
         let doc = Document {
             source,
             mappings: &mappings,
+            env: &dockyard_editor::EnvMap::default(),
             store: &store,
             backend: &backend.id(),
         };
@@ -812,6 +958,7 @@ mod tests {
         let doc = Document {
             source,
             mappings: &mappings,
+            env: &dockyard_editor::EnvMap::default(),
             store: &store,
             backend: &backend.id(),
         };
@@ -851,6 +998,7 @@ mod tests {
         let doc = Document {
             source,
             mappings: &mappings,
+            env: &dockyard_editor::EnvMap::default(),
             store: &store,
             backend: &backend.id(),
         };
@@ -880,7 +1028,7 @@ mod tests {
             redis_drift
                 .inlays
                 .iter()
-                .any(|i| i.text.contains("1 diff") && i.health == HealthClass::Error)
+                .any(|i| i.text.contains("1 diff") && i.kind == InlayKind::Status(HealthClass::Error))
         );
 
         // Multiple drifts + undeployed non-optional service + optional profile service.
@@ -918,7 +1066,7 @@ mod tests {
             multi
                 .inlays
                 .iter()
-                .any(|i| i.text.contains("2 diffs") && i.health == HealthClass::Warn)
+                .any(|i| i.text.contains("2 diffs") && i.kind == InlayKind::Status(HealthClass::Warn))
         );
         assert!(!multi.diffs.iter().any(|d| d.service == "debug"));
     }
@@ -947,6 +1095,7 @@ mod tests {
         let doc = Document {
             source,
             mappings: &mappings,
+            env: &dockyard_editor::EnvMap::default(),
             store: &store,
             backend: &backend,
         };
@@ -998,6 +1147,7 @@ mod tests {
         let doc = Document {
             source,
             mappings: &mappings,
+            env: &dockyard_editor::EnvMap::default(),
             store: &store,
             backend: &backend_impl.id(),
         };
@@ -1061,6 +1211,7 @@ mod tests {
         let doc = Document {
             source,
             mappings: &mappings,
+            env: &dockyard_editor::EnvMap::default(),
             store: &store,
             backend: &backend,
         };
@@ -1132,6 +1283,7 @@ mod tests {
         let doc = Document {
             source,
             mappings: &mappings,
+            env: &dockyard_editor::EnvMap::default(),
             store: &store,
             backend: &backend_impl.id(),
         };
@@ -1156,5 +1308,142 @@ mod tests {
                 .iter()
                 .any(|d| d.message.contains("older image than local"))
         );
+    }
+
+    #[test]
+    fn drift_fix_title_truncates_long_values_while_keeping_full_replacement() {
+        assert_eq!(drift_fix_title("64m"), "Use deployed value 64m");
+        assert_eq!(
+            drift_fix_title("shop/api:1.14.2"),
+            "Use deployed value shop/api:1.14.2"
+        );
+        let digest_ref = "ghcr.io/toeverything/affine@sha256:b649f5ce2384ffdf13c23bccf81d759e15973d59d0b0058af65d895a84373099";
+        assert_eq!(drift_fix_title(digest_ref), "Use deployed value");
+
+        let backend = FakeBackend::mockup(FakeOptions::default())
+            .into_iter()
+            .find(|b| b.id().0 == "docker:local")
+            .unwrap();
+        let store = Store::new(Default::default());
+        for resource in &backend.data().resources {
+            store.apply(BackendEvent::Upsert(resource.clone()));
+        }
+        let api_container_id = store
+            .by_kind(&backend.id(), ResourceKind::Container)
+            .into_iter()
+            .find(|id| {
+                store
+                    .get(id)
+                    .is_some_and(|snap| snap.name.contains("api"))
+            })
+            .unwrap();
+        let mut api_container = store.get(&api_container_id).unwrap();
+        api_container.detail["image"] = serde_json::json!(digest_ref);
+        store.apply(BackendEvent::Upsert(api_container));
+
+        let source = dockyard_editor::EXAMPLES[0].2;
+        let mut syntax = Syntax::new(Language::Yaml);
+        syntax.highlight(source);
+        let mappings = syntax.mappings(source);
+        let doc = Document {
+            source,
+            mappings: &mappings,
+            env: &dockyard_editor::EnvMap::default(),
+            store: &store,
+            backend: &backend.id(),
+        };
+        let out = Decorations::collect(&doc, [&DemoServices as &dyn Provider]);
+        let img_diag = out
+            .diagnostics
+            .iter()
+            .find(|d| d.message.contains("api drift") && d.message.contains(digest_ref))
+            .expect("expected image drift diagnostic");
+        let fix = img_diag.fix.as_ref().expect("expected quick fix");
+        assert_eq!(fix.title, "Use deployed value");
+        assert_eq!(fix.replacement, digest_ref);
+    }
+
+    #[test]
+    fn virtual_env_inlays_mask_secrets_and_drive_drift_and_diagnostics() {
+        let backend = FakeBackend::mockup(FakeOptions::default())
+            .into_iter()
+            .find(|b| b.id().0 == "docker:local")
+            .unwrap();
+        let store = Store::new(Default::default());
+        for resource in &backend.data().resources {
+            store.apply(BackendEvent::Upsert(resource.clone()));
+        }
+
+        let env = dockyard_editor::EnvMap::from_files(&[(
+            "/stack/.env".into(),
+            "API_TAG=2.0.0\nAPI_PORT=8080\nUPLOAD_LOCATION=/data/uploads\nDB_USERNAME=affine\nDB_PASSWORD=supersecret\n".into(),
+        )]);
+        let source = concat!(
+            "name: dev-stack\n",
+            "services:\n",
+            "  api:\n",
+            "    image: shop/api:${API_TAG}\n",
+            "    ports: [\"${API_PORT}:8080\"]\n",
+            "    volumes:\n",
+            "      - ${UPLOAD_LOCATION}:/root/.affine/storage\n",
+            "    env_file:\n",
+            "      - .env\n",
+            "    environment:\n",
+            "      - DATABASE_URL=postgresql://${DB_USERNAME}:${DB_PASSWORD}@postgres:5432/${DB_DATABASE:-affine}\n",
+            "      - DB_PASSWORD=${DB_PASSWORD}\n",
+            "      - OTHER=${MISSING_VAR}\n",
+        );
+        let mut syntax = Syntax::new(Language::Yaml);
+        syntax.highlight(source);
+        let mappings = syntax.mappings(source);
+        let doc = Document {
+            source,
+            mappings: &mappings,
+            env: &env,
+            store: &store,
+            backend: &backend.id(),
+        };
+        let out = Decorations::collect(&doc, [&DemoServices as &dyn Provider]);
+
+        // Image drift is detected through ${API_TAG}=2.0.0 vs live 1.14.2, without destructive quick fix.
+        let drift_diag = out
+            .diagnostics
+            .iter()
+            .find(|d| d.message.contains("api drift") && d.message.contains("shop/api:2.0.0"))
+            .expect("expected resolved image drift");
+        assert!(drift_diag.fix.is_none());
+
+        // Virtual inlays show resolved values, env_file count, masked secrets, and unset warnings.
+        assert!(
+            out.inlays
+                .iter()
+                .any(|i| i.text == "→ shop/api:2.0.0" && i.kind == InlayKind::VirtualValue { unresolved: false })
+        );
+        assert!(
+            out.inlays
+                .iter()
+                .any(|i| i.text == "→ /data/uploads:/root/.affine/storage" && i.kind == InlayKind::VirtualValue { unresolved: false })
+        );
+        assert!(
+            out.inlays
+                .iter()
+                .any(|i| i.text == "5 vars" && i.kind == InlayKind::VirtualValue { unresolved: false })
+        );
+        assert!(
+            out.inlays
+                .iter()
+                .any(|i| i.text == "→ postgresql://affine:••••@postgres:5432/affine" && i.kind == InlayKind::VirtualValue { unresolved: false })
+        );
+        assert!(
+            out.inlays
+                .iter()
+                .any(|i| i.text == "→ ••••" && i.kind == InlayKind::VirtualValue { unresolved: false })
+        );
+        assert!(
+            out.inlays
+                .iter()
+                .any(|i| i.text == "→ unset: MISSING_VAR" && i.kind == InlayKind::VirtualValue { unresolved: true })
+        );
+        assert!(!out.inlays.iter().any(|i| i.text.contains("supersecret")));
     }
 }

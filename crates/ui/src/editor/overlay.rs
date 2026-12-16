@@ -248,62 +248,106 @@ impl canvas::Program<Message> for Overlay<'_> {
                 let pill_h = ROW - 3.0;
                 let pill_y = y + 1.5;
                 let hint_size = 11.0;
-                let dot_r = 3.0;
-                let text_w = inlay.text.chars().count() as f32 * (hint_size * 0.56);
-                let pill_w = u * 1.5 + dot_r * 2.0 + u * 1.25 + text_w + u * 1.75;
-                let pill = canvas::Path::rounded_rectangle(
-                    Point::new(pill_x, pill_y),
-                    Size::new(pill_w, pill_h),
-                    4.0.into(),
-                );
-                frame.fill(&pill, color(T.bg.panel));
-                let border_color = match inlay.health {
-                    dockyard_core::HealthClass::Error => T.border.error_hint,
-                    _ => T.border.divider,
-                };
-                frame.stroke(
-                    &pill,
-                    canvas::Stroke::default()
-                        .with_width(1.0)
-                        .with_color(color(border_color)),
-                );
-                let dot_cx = pill_x + u * 1.5 + dot_r;
-                let dot = canvas::Path::circle(Point::new(dot_cx, baseline), dot_r);
-                let dot_color = color(match inlay.health {
-                    dockyard_core::HealthClass::Ok => T.status.ok,
-                    dockyard_core::HealthClass::Warn => T.status.warn,
-                    dockyard_core::HealthClass::Error => T.status.error,
-                    dockyard_core::HealthClass::Neutral => T.text.muted,
-                });
-                if matches!(
-                    inlay.health,
-                    dockyard_core::HealthClass::Error | dockyard_core::HealthClass::Neutral
-                ) {
-                    frame.stroke(
-                        &dot,
-                        canvas::Stroke::default()
-                            .with_width(1.5)
-                            .with_color(dot_color),
-                    );
-                } else {
-                    frame.fill(&dot, dot_color);
+                match inlay.kind {
+                    dockyard_editor::InlayKind::Status(health) => {
+                        let dot_r = 3.0;
+                        let text_w = inlay.text.chars().count() as f32 * (hint_size * 0.56);
+                        let pill_w = u * 1.5 + dot_r * 2.0 + u * 1.25 + text_w + u * 1.75;
+                        let pill = canvas::Path::rounded_rectangle(
+                            Point::new(pill_x, pill_y),
+                            Size::new(pill_w, pill_h),
+                            4.0.into(),
+                        );
+                        frame.fill(&pill, color(T.bg.panel));
+                        let border_color = match health {
+                            dockyard_core::HealthClass::Error => T.border.error_hint,
+                            _ => T.border.divider,
+                        };
+                        frame.stroke(
+                            &pill,
+                            canvas::Stroke::default()
+                                .with_width(1.0)
+                                .with_color(color(border_color)),
+                        );
+                        let dot_cx = pill_x + u * 1.5 + dot_r;
+                        let dot = canvas::Path::circle(Point::new(dot_cx, baseline), dot_r);
+                        let dot_color = color(match health {
+                            dockyard_core::HealthClass::Ok => T.status.ok,
+                            dockyard_core::HealthClass::Warn => T.status.warn,
+                            dockyard_core::HealthClass::Error => T.status.error,
+                            dockyard_core::HealthClass::Neutral => T.text.muted,
+                        });
+                        if matches!(
+                            health,
+                            dockyard_core::HealthClass::Error | dockyard_core::HealthClass::Neutral
+                        ) {
+                            frame.stroke(
+                                &dot,
+                                canvas::Stroke::default()
+                                    .with_width(1.5)
+                                    .with_color(dot_color),
+                            );
+                        } else {
+                            frame.fill(&dot, dot_color);
+                        }
+                        let text_color = color(match health {
+                            dockyard_core::HealthClass::Warn => T.status.warn,
+                            _ => T.text.secondary,
+                        });
+                        frame.fill_text(canvas::Text {
+                            content: inlay.text.clone(),
+                            position: Point::new(dot_cx + dot_r + u * 1.25, baseline),
+                            max_width: (bounds.width - (dot_cx + dot_r + u * 1.25)).max(0.0),
+                            color: text_color,
+                            size: Pixels(hint_size),
+                            line_height: LineHeight::Absolute(Pixels(ROW)),
+                            font: Font::with_name(T.fonts.ui_family),
+                            align_x: Alignment::Left,
+                            align_y: alignment::Vertical::Center,
+                            shaping: Shaping::Advanced,
+                        });
+                    }
+                    dockyard_editor::InlayKind::VirtualValue { unresolved } => {
+                        let cw = hint_size * 0.6;
+                        let text_w = inlay.text.chars().count() as f32 * cw;
+                        let pill_w = u * 1.5 + text_w + u * 1.5;
+                        let pill = canvas::Path::rounded_rectangle(
+                            Point::new(pill_x, pill_y),
+                            Size::new(pill_w, pill_h),
+                            4.0.into(),
+                        );
+                        frame.fill(
+                            &pill,
+                            color(if unresolved { T.bg.warn } else { T.bg.panel }),
+                        );
+                        frame.stroke(
+                            &pill,
+                            canvas::Stroke::default().with_width(1.0).with_color(color(
+                                if unresolved {
+                                    T.status.warn
+                                } else {
+                                    T.border.divider
+                                },
+                            )),
+                        );
+                        frame.fill_text(canvas::Text {
+                            content: inlay.text.clone(),
+                            position: Point::new(pill_x + u * 1.5, baseline),
+                            max_width: (bounds.width - (pill_x + u * 1.5)).max(0.0),
+                            color: color(if unresolved {
+                                T.status.warn
+                            } else {
+                                T.text.link_on_panel
+                            }),
+                            size: Pixels(hint_size),
+                            line_height: LineHeight::Absolute(Pixels(ROW)),
+                            font: Font::with_name(T.fonts.code_family),
+                            align_x: Alignment::Left,
+                            align_y: alignment::Vertical::Center,
+                            shaping: Shaping::Advanced,
+                        });
+                    }
                 }
-                let text_color = color(match inlay.health {
-                    dockyard_core::HealthClass::Warn => T.status.warn,
-                    _ => T.text.secondary,
-                });
-                frame.fill_text(canvas::Text {
-                    content: inlay.text.clone(),
-                    position: Point::new(dot_cx + dot_r + u * 1.25, baseline),
-                    max_width: (bounds.width - (dot_cx + dot_r + u * 1.25)).max(0.0),
-                    color: text_color,
-                    size: Pixels(hint_size),
-                    line_height: LineHeight::Absolute(Pixels(ROW)),
-                    font: Font::with_name(T.fonts.ui_family),
-                    align_x: Alignment::Left,
-                    align_y: alignment::Vertical::Center,
-                    shaping: Shaping::Advanced,
-                });
             }
         }
 

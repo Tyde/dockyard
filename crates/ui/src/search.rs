@@ -31,6 +31,7 @@ pub(crate) enum QuickAction {
     ToggleInspector,
     ToggleLogs,
     ToggleProblems,
+    ShowComposeOutput,
     ComposeUp,
     ComposeDown,
     SaveCompose,
@@ -47,6 +48,7 @@ pub(crate) struct Context {
     pub can_reload: bool,
     pub can_show_definition: bool,
     pub can_diff: bool,
+    pub has_compose_output: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -277,6 +279,13 @@ impl Palette {
                 "Save Compose file",
                 "Write pending edits to disk",
                 QuickAction::SaveCompose,
+            ));
+        }
+        if ctx.has_compose_output {
+            actions.push((
+                "Show Compose output",
+                "Open the Compose output console panel",
+                QuickAction::ShowComposeOutput,
             ));
         }
         if ctx.can_compose {
@@ -526,6 +535,7 @@ mod tests {
                 can_reload: false,
                 can_show_definition: true,
                 can_diff: true,
+                has_compose_output: false,
             },
         );
         assert!(palette.open);

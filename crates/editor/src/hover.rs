@@ -64,6 +64,38 @@ pub enum HoverAction {
         range: Range<usize>,
         replacement: String,
     },
+    OpenFile {
+        label: String,
+        path: String,
+        line: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VersionMatchKind {
+    ExactDigest,
+    ImageLabel,
+    BuildDate,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClosestVersion {
+    pub tag: String,
+    pub kind: VersionMatchKind,
+    pub reason: String,
+    pub previous: Option<String>,
+    pub next: Option<String>,
+    pub image_created: Option<String>,
+    pub revision: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvVarTarget {
+    pub var_name: String,
+    pub file: String,
+    pub line: usize,
+    /// True when the YAML scalar is `${VAR}` (whole image ref), false when `repo:${VAR}` (tag only).
+    pub whole_image: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,11 +110,13 @@ pub struct ImageQuery {
     /// False when the YAML value uses interpolation (`${VAR}`) so UI offers browsing/copying
     /// without overwriting the variable expression.
     pub editable: bool,
+    /// Backing env-file variable when `image:` interpolates a single env var.
+    pub env_target: Option<EnvVarTarget>,
 }
 
 impl ImageQuery {
-    /// Build a YAML replacement scalar for `new_tag`, preserving registry, repository, and quotes.
-    pub fn replacement_for_tag(&self, new_tag: &str) -> String {
+    /// Build an unquoted `repo:new_tag` reference preserving registry and port.
+    pub fn unquoted_ref_for_tag(&self, new_tag: &str) -> String {
         let base = self
             .image_ref
             .split_once('@')
@@ -94,11 +128,29 @@ impl ImageQuery {
             (None, Some(c)) => &base[..c],
             _ => base,
         };
-        let updated = format!("{repo}:{new_tag}");
+        format!("{repo}:{new_tag}")
+    }
+
+    /// Build a YAML replacement scalar for `new_tag`, preserving registry, repository, and quotes.
+    pub fn replacement_for_tag(&self, new_tag: &str) -> String {
+        let updated = self.unquoted_ref_for_tag(new_tag);
         match self.quote {
             Some(q) => format!("{q}{updated}{q}"),
             None => updated,
         }
+    }
+
+    /// Value to write into the backing env var when `env_target` is present.
+    pub fn env_value_for_tag(&self, new_tag: &str) -> String {
+        if self.env_target.as_ref().is_some_and(|t| t.whole_image) {
+            self.unquoted_ref_for_tag(new_tag)
+        } else {
+            new_tag.to_owned()
+        }
+    }
+
+    pub fn can_apply(&self) -> bool {
+        self.editable || self.env_target.is_some()
     }
 }
 
@@ -142,6 +194,7 @@ pub struct ImageUpdateInfo {
     /// Up to 5 strictly newer tags (recommended first, plus latest per newer minor/major).
     pub newer_versions: Vec<String>,
     pub all_tags: Vec<ImageTagEntry>,
+    pub closest_version: Option<ClosestVersion>,
     pub note: Option<String>,
 }
 
@@ -155,6 +208,7 @@ impl ImageUpdateInfo {
             recommended: None,
             newer_versions: Vec::new(),
             all_tags: Vec::new(),
+            closest_version: None,
             note: Some("Checking registry for newer tags…".into()),
         }
     }
@@ -190,6 +244,7 @@ mod tests {
             value_range: 0..9,
             quote: None,
             editable: true,
+            env_target: None,
         };
         assert_eq!(plain.replacement_for_tag("7.4.3"), "redis:7.4.3");
 
@@ -198,6 +253,7 @@ mod tests {
             value_range: 0..5,
             quote: None,
             editable: true,
+            env_target: None,
         };
         assert_eq!(untagged.replacement_for_tag("1.27.3"), "nginx:1.27.3");
 
@@ -206,6 +262,7 @@ mod tests {
             value_range: 0..23,
             quote: Some('"'),
             editable: true,
+            env_target: None,
         };
         assert_eq!(
             custom_port_untagged.replacement_for_tag("1.15.0"),
@@ -217,6 +274,7 @@ mod tests {
             value_range: 0..22,
             quote: Some('\''),
             editable: true,
+            env_target: None,
         };
         assert_eq!(
             custom_port_tagged.replacement_for_tag("v1.3.1"),
@@ -228,10 +286,43 @@ mod tests {
             value_range: 0..31,
             quote: None,
             editable: true,
+            env_target: None,
         };
         assert_eq!(
             with_digest.replacement_for_tag("16.8-alpine"),
             "postgres:16.8-alpine"
         );
+
+        let env_whole = ImageQuery {
+            image_ref: "ghcr.io/bookorbit/bookorbit@sha256:1534bc".into(),
+            value_range: 0..12,
+            quote: None,
+            editable: false,
+            env_target: Some(EnvVarTarget {
+                var_name: "APP_IMAGE".into(),
+                file: "/stack/.env".into(),
+                line: 2,
+                whole_image: true,
+            }),
+        };
+        assert!(env_whole.can_apply());
+        assert_eq!(
+            env_whole.env_value_for_tag("v1.4.0"),
+            "ghcr.io/bookorbit/bookorbit:v1.4.0"
+        );
+
+        let env_tag_only = ImageQuery {
+            image_ref: "ghcr.io/bookorbit/bookorbit:sha-1534bc".into(),
+            value_range: 0..10,
+            quote: None,
+            editable: false,
+            env_target: Some(EnvVarTarget {
+                var_name: "APP_TAG".into(),
+                file: "/stack/.env".into(),
+                line: 3,
+                whole_image: false,
+            }),
+        };
+        assert_eq!(env_tag_only.env_value_for_tag("v1.4.0"), "v1.4.0");
     }
 }

@@ -95,6 +95,14 @@ fn format_token(token: &Token, _: &iced::Theme) -> Format<Font> {
     }
 }
 
+struct ResolvedCache {
+    content: text_editor::Content,
+    source: String,
+    spans: Highlights,
+    resolved_count: usize,
+    unresolved_count: usize,
+}
+
 struct Tab {
     name: String,
     content: text_editor::Content,
@@ -108,6 +116,8 @@ struct Tab {
     viewport: Cell<Size>,
     problem: usize,
     show_diff: bool,
+    show_resolved: bool,
+    resolved: Option<ResolvedCache>,
 }
 
 impl Tab {
@@ -126,9 +136,30 @@ impl Tab {
             viewport: Cell::new(Size::ZERO),
             problem: 0,
             show_diff: false,
+            show_resolved: false,
+            resolved: None,
             syntax,
             source,
         }
+    }
+
+    fn rebuild_resolved(&mut self, env: &dockyard_editor::EnvMap) {
+        if self.syntax.language() != Language::Yaml {
+            self.resolved = None;
+            return;
+        }
+        let (source, resolved_count, unresolved_count) =
+            dockyard_editor::interpolate_yaml_document(&self.source, env);
+        let mut syntax = Syntax::new(Language::Yaml);
+        let spans = Highlights(Arc::new(syntax.highlight(&source)));
+        let content = text_editor::Content::with_text(&source);
+        self.resolved = Some(ResolvedCache {
+            content,
+            source,
+            spans,
+            resolved_count,
+            unresolved_count,
+        });
     }
 
     fn perform(&mut self, action: text_editor::Action) {
@@ -266,6 +297,7 @@ pub struct Editor {
     tabs: Vec<Tab>,
     active: usize,
     providers: Vec<Arc<dyn Provider>>,
+    env: dockyard_editor::EnvMap,
     yaml: yaml::Yaml,
     hover: hover::HoverState,
     tags_panel: Option<tags::TagsPanel>,
@@ -286,13 +318,19 @@ pub enum Message {
     Problem(usize),
     Apply(usize),
     ToggleDiff,
+    ToggleResolved,
+    ResolvedAction(text_editor::Action),
+    OpenFile(String, usize),
     JumpLine(usize),
     RevertDiff(usize),
     Action(text_editor::Action),
     Save,
     Undo,
     Redo,
-    HoverAt { line: usize, col: usize },
+    HoverAt {
+        line: usize,
+        col: usize,
+    },
     HoverAtCaret,
     HoverLeaveCode,
     HoverEnterPopup,
@@ -302,8 +340,14 @@ pub enum Message {
     HoverDismiss,
     HoverNoop,
     HoverReplace(Range<usize>, String),
+    UpdateEnvVar {
+        file: String,
+        line: usize,
+        var_name: String,
+        value: String,
+    },
     HoverCopy(String),
-    ImageVersions(String, dockyard_editor::ImageUpdateInfo),
+    ImageVersions(String, Box<dockyard_editor::ImageUpdateInfo>),
     OpenImageTags(dockyard_editor::ImageQuery),
     CloseImageTags,
     ImageTagsFilter(String),
@@ -369,6 +413,7 @@ impl Editor {
             tabs: EXAMPLES.map(Tab::new).into(),
             active: 0,
             providers,
+            env: Default::default(),
             yaml: Default::default(),
             hover: Default::default(),
             tags_panel: None,
@@ -377,12 +422,31 @@ impl Editor {
         }
     }
 
+    #[cfg(test)]
     pub fn compose(name: &str, source: &str, providers: Vec<Arc<dyn Provider>>) -> Self {
+        Self::compose_files(vec![(name.into(), source.into())], providers)
+    }
+
+    /// Builds a local Compose editor with the primary YAML file and optional sibling env files.
+    pub fn compose_files(files: Vec<(String, String)>, providers: Vec<Arc<dyn Provider>>) -> Self {
+        assert!(
+            !files.is_empty(),
+            "compose editor requires at least one file"
+        );
+        let tabs: Vec<Tab> = files
+            .into_iter()
+            .map(|(name, source)| {
+                let lang = dockyard_editor::language_for_path(&name);
+                Tab::new((&name, lang, &source))
+            })
+            .collect();
+        let env = build_env_from_tabs(&tabs);
         Self {
             id: NEXT_EDITOR_ID.fetch_add(1, Ordering::Relaxed),
-            tabs: vec![Tab::new((name, Language::Yaml, source))],
+            tabs,
             active: 0,
             providers,
+            env,
             yaml: Default::default(),
             hover: Default::default(),
             tags_panel: None,
@@ -397,14 +461,20 @@ impl Editor {
             !files.is_empty(),
             "remote editor requires at least one file"
         );
+        let tabs: Vec<Tab> = files
+            .into_iter()
+            .map(|(name, source)| {
+                let lang = dockyard_editor::language_for_path(&name);
+                Tab::new((&name, lang, &source))
+            })
+            .collect();
+        let env = build_env_from_tabs(&tabs);
         Self {
             id: NEXT_EDITOR_ID.fetch_add(1, Ordering::Relaxed),
-            tabs: files
-                .into_iter()
-                .map(|(name, source)| Tab::new((&name, Language::Yaml, &source)))
-                .collect(),
+            tabs,
             active: 0,
             providers,
+            env,
             yaml: Default::default(),
             hover: Default::default(),
             tags_panel: None,
@@ -422,6 +492,7 @@ impl Editor {
         self.active
     }
 
+    #[cfg(test)]
     pub fn dirty(&self) -> bool {
         self.tabs[0].history.is_dirty()
     }
@@ -438,20 +509,12 @@ impl Editor {
         self.tabs.get(index).is_some_and(|t| t.history.is_dirty())
     }
 
-    pub fn text(&self) -> &str {
-        &self.tabs[0].source
-    }
-
     pub fn active_name(&self) -> &str {
         &self.tabs[self.active].name
     }
 
     pub fn active_text(&self) -> &str {
         &self.tabs[self.active].source
-    }
-
-    pub fn mark_saved(&mut self) {
-        self.tabs[0].history.mark_saved();
     }
 
     pub fn mark_tab_saved(&mut self, index: usize) {
@@ -470,6 +533,37 @@ impl Editor {
 
     pub fn showing_diff(&self) -> bool {
         self.tabs[self.active].show_diff
+    }
+
+    pub fn has_interpolations(&self) -> bool {
+        let tab = &self.tabs[self.active];
+        tab.syntax.language() == Language::Yaml && dockyard_editor::has_interpolations(&tab.source)
+    }
+
+    pub fn showing_resolved(&self) -> bool {
+        self.tabs[self.active].show_resolved
+    }
+
+    fn rebuild_env(&mut self) {
+        self.env = build_env_from_tabs(&self.tabs);
+    }
+
+    fn find_tab(&self, path: &str) -> Option<usize> {
+        let normalized = path.strip_prefix("./").unwrap_or(path);
+        let needle_base = normalized.rsplit('/').next().unwrap_or(normalized);
+        self.tabs
+            .iter()
+            .position(|t| t.name == path || t.name == normalized)
+            .or_else(|| {
+                self.tabs
+                    .iter()
+                    .position(|t| t.name.ends_with(&format!("/{normalized}")))
+            })
+            .or_else(|| {
+                self.tabs
+                    .iter()
+                    .position(|t| t.name.rsplit('/').next() == Some(needle_base))
+            })
     }
 
     pub fn problem_index(&self) -> usize {
@@ -607,6 +701,7 @@ impl Editor {
             if let Some(index) = found {
                 self.yaml.dismiss();
                 self.active = index;
+                self.tabs[index].show_resolved = false;
                 self.tabs[index].show_diff = true;
                 return true;
             }
@@ -614,6 +709,7 @@ impl Editor {
         }
         if self.has_diff_context() {
             self.yaml.dismiss();
+            self.tabs[self.active].show_resolved = false;
             self.tabs[self.active].show_diff = true;
             true
         } else {
@@ -624,7 +720,11 @@ impl Editor {
     pub fn toggle_diff(&mut self) -> bool {
         if self.has_diff_context() {
             self.yaml.dismiss();
-            self.tabs[self.active].show_diff = !self.tabs[self.active].show_diff;
+            let next = !self.tabs[self.active].show_diff;
+            self.tabs[self.active].show_diff = next;
+            if next {
+                self.tabs[self.active].show_resolved = false;
+            }
             true
         } else {
             false
@@ -657,17 +757,26 @@ impl Editor {
     }
 
     pub fn start_yaml(&mut self) -> Task<Message> {
-        if self.read_only || self.external_tabs {
+        if self.read_only || self.external_tabs || self.tabs[0].syntax.language() != Language::Yaml
+        {
             return Task::none();
         }
         self.yaml.start(self.tabs[0].source.clone())
     }
 
     pub fn refresh(&mut self, store: &Store, backend: &BackendId) {
+        self.rebuild_env();
         for (index, tab) in self.tabs.iter_mut().enumerate() {
+            if tab.syntax.language() != Language::Yaml {
+                tab.decorations = Decorations::default();
+                tab.problem = 0;
+                tab.resolved = None;
+                continue;
+            }
             let doc = Document {
                 source: &tab.source,
                 mappings: &tab.mappings,
+                env: &self.env,
                 store,
                 backend,
             };
@@ -681,12 +790,16 @@ impl Editor {
             tab.problem = tab
                 .problem
                 .min(tab.decorations.diagnostics.len().saturating_sub(1));
+            if tab.show_resolved {
+                tab.rebuild_resolved(&self.env);
+            }
         }
         self.hover.refresh_active(
             self.active,
             &self.tabs[self.active],
             hover::HoverContext {
                 providers: &self.providers,
+                env: &self.env,
                 store,
                 backend,
             },
@@ -702,10 +815,13 @@ impl Editor {
         if self.read_only {
             match &message {
                 Message::Action(action) if !action.is_edit() => {}
+                Message::ResolvedAction(action) if !action.is_edit() => {}
                 Message::Select(_)
                 | Message::Problem(_)
                 | Message::Scrolled(_)
                 | Message::ToggleDiff
+                | Message::ToggleResolved
+                | Message::OpenFile(..)
                 | Message::JumpLine(_)
                 | Message::HoverAt { .. }
                 | Message::HoverAtCaret
@@ -737,6 +853,7 @@ impl Editor {
                     col,
                     hover::HoverContext {
                         providers: &self.providers,
+                        env: &self.env,
                         store,
                         backend,
                     },
@@ -757,10 +874,25 @@ impl Editor {
                     col,
                     hover::HoverContext {
                         providers: &self.providers,
+                        env: &self.env,
                         store,
                         backend,
                     },
                 );
+            }
+            Message::OpenFile(path, line) => {
+                self.yaml.dismiss();
+                self.hover.dismiss();
+                self.tags_panel = None;
+                if let Some(index) = self.find_tab(&path) {
+                    self.active = index;
+                    self.tabs[index].show_diff = false;
+                    self.tabs[index].show_resolved = false;
+                    self.tabs[index].jump_line(line);
+                    self.refresh(store, backend);
+                    return Task::batch([self.tabs[index].reveal(), operation::focus(INPUT_ID)]);
+                }
+                return Task::none();
             }
             Message::HoverLeaveCode => return self.hover.on_leave_code(),
             Message::HoverEnterPopup => {
@@ -785,6 +917,7 @@ impl Editor {
                 return iced::clipboard::write(value);
             }
             Message::ImageVersions(image_ref, info) => {
+                let info = *info;
                 self.hover
                     .on_image_versions(image_ref.clone(), info.clone());
                 if let Some(panel) = &mut self.tags_panel
@@ -857,15 +990,77 @@ impl Editor {
                 }
                 return iced::clipboard::write(value);
             }
+            Message::UpdateEnvVar {
+                file,
+                line,
+                var_name,
+                value,
+            } => {
+                if !self.read_only
+                    && let Some(env_idx) = self.find_tab(&file)
+                    && let Some((range, replacement)) = replace_dotenv_var_value(
+                        &self.tabs[env_idx].source,
+                        line,
+                        &var_name,
+                        &value,
+                    )
+                {
+                    self.hover.dismiss();
+                    self.tags_panel = None;
+                    self.tabs[env_idx].replace(range, &replacement);
+                    self.refresh(store, backend);
+                    return operation::focus(INPUT_ID);
+                }
+                return Task::none();
+            }
+            Message::ImageTagsApply(tag) => {
+                if !self.read_only
+                    && let Some(panel) = self.tags_panel.take()
+                    && panel.tab == self.active
+                {
+                    let active_tab = &mut self.tabs[self.active];
+                    if panel.query.editable
+                        && active_tab.source.get(panel.query.value_range.clone())
+                            == Some(panel.original_scalar.as_str())
+                    {
+                        self.hover.dismiss();
+                        let replacement = panel.query.replacement_for_tag(&tag);
+                        active_tab.replace(panel.query.value_range, &replacement);
+                        if self.active == 0 && active_tab.syntax.language() == Language::Yaml {
+                            self.yaml.change(&active_tab.source);
+                        }
+                        self.refresh(store, backend);
+                        return Task::batch([
+                            self.tabs[self.active].reveal(),
+                            operation::focus(INPUT_ID),
+                        ]);
+                    } else if let Some(env_target) = panel.query.env_target.clone()
+                        && let Some(env_idx) = self.find_tab(&env_target.file)
+                    {
+                        let new_val = panel.query.env_value_for_tag(&tag);
+                        if let Some((range, replacement)) = replace_dotenv_var_value(
+                            &self.tabs[env_idx].source,
+                            env_target.line,
+                            &env_target.var_name,
+                            &new_val,
+                        ) {
+                            self.hover.dismiss();
+                            self.tabs[env_idx].replace(range, &replacement);
+                            self.refresh(store, backend);
+                            return operation::focus(INPUT_ID);
+                        }
+                    }
+                } else {
+                    self.tags_panel = None;
+                }
+                return Task::none();
+            }
             _ => {}
         }
         let tab = &mut self.tabs[self.active];
         let applying = matches!(
             message,
-            Message::Apply(_)
-                | Message::Accept
-                | Message::HoverReplace(..)
-                | Message::ImageTagsApply(_)
+            Message::Apply(_) | Message::Accept | Message::HoverReplace(..)
         );
         let old = tab.spans.clone();
         let cursor = tab.content.cursor();
@@ -923,6 +1118,7 @@ impl Editor {
             Message::Problem(index) => {
                 if let Some(d) = tab.decorations.diagnostics.get(index) {
                     tab.show_diff = false;
+                    tab.show_resolved = false;
                     self.yaml.dismiss();
                     self.hover.dismiss();
                     self.tags_panel = None;
@@ -945,30 +1141,38 @@ impl Editor {
                 self.tags_panel = None;
                 tab.replace(range, &replacement);
             }
-            Message::ImageTagsApply(tag) => {
-                if !self.read_only
-                    && let Some(panel) = self.tags_panel.take()
-                    && panel.query.editable
-                    && panel.tab == self.active
-                    && tab.source.get(panel.query.value_range.clone())
-                        == Some(panel.original_scalar.as_str())
-                {
-                    self.hover.dismiss();
-                    let replacement = panel.query.replacement_for_tag(&tag);
-                    tab.replace(panel.query.value_range, &replacement);
-                } else {
-                    self.tags_panel = None;
-                }
-            }
             Message::ToggleDiff => {
                 tab.show_diff = !tab.show_diff;
+                if tab.show_diff {
+                    tab.show_resolved = false;
+                }
                 self.yaml.dismiss();
                 self.hover.dismiss();
                 self.tags_panel = None;
                 return Task::none();
             }
+            Message::ToggleResolved => {
+                tab.show_resolved = !tab.show_resolved;
+                if tab.show_resolved {
+                    tab.show_diff = false;
+                    tab.rebuild_resolved(&self.env);
+                }
+                self.yaml.dismiss();
+                self.hover.dismiss();
+                self.tags_panel = None;
+                return Task::none();
+            }
+            Message::ResolvedAction(action) => {
+                if !action.is_edit()
+                    && let Some(resolved) = &mut tab.resolved
+                {
+                    resolved.content.perform(action);
+                }
+                return Task::none();
+            }
             Message::JumpLine(line) => {
                 tab.show_diff = false;
+                tab.show_resolved = false;
                 self.yaml.dismiss();
                 self.hover.dismiss();
                 self.tags_panel = None;
@@ -1014,6 +1218,8 @@ impl Editor {
             | Message::HoverDismiss
             | Message::HoverNoop
             | Message::HoverCopy(_)
+            | Message::UpdateEnvVar { .. }
+            | Message::OpenFile(..)
             | Message::ImageVersions(..)
             | Message::OpenImageTags(..)
             | Message::CloseImageTags
@@ -1021,6 +1227,7 @@ impl Editor {
             | Message::ImageTagsCategory(_)
             | Message::ImageTagsVariant(_)
             | Message::ImageTagsRefresh
+            | Message::ImageTagsApply(_)
             | Message::ImageTagsCopy(_) => {}
         }
         let changed = old != tab.spans;
@@ -1033,7 +1240,7 @@ impl Editor {
             self.yaml.dismiss();
         }
         if changed {
-            if self.active == 0 {
+            if self.active == 0 && tab.syntax.language() == Language::Yaml {
                 self.yaml.change(&tab.source);
             }
             self.refresh(store, backend);
@@ -1103,6 +1310,7 @@ impl Editor {
         let diagnostics = &tab.decorations.diagnostics;
         let diff_count = tab.decorations.diffs.len();
         let show_diff_btn = diff_count > 0 || tab.show_diff;
+        let show_resolved_btn = self.has_interpolations() || tab.show_resolved;
         if !self.read_only {
             tabs = tabs.push(Space::new().width(Fill));
         }
@@ -1111,6 +1319,25 @@ impl Editor {
         let completing = yaml && self.yaml.active();
         if yaml {
             tabs = tabs.push(self.yaml.control());
+        }
+        if show_resolved_btn {
+            tabs = tabs.push(tooltip(
+                button(
+                    text("Resolved")
+                        .size(T.fonts.log_size)
+                        .font(font_ui_medium())
+                        .color(color(if tab.show_resolved {
+                            T.text.on_accent
+                        } else {
+                            T.text.link_on_panel
+                        })),
+                )
+                .padding([U, U * 2.])
+                .style(ghost_button_style(tab.show_resolved))
+                .on_press(Message::ToggleResolved),
+                tooltip_box("Preview Compose file with env values virtually inserted"),
+                tooltip::Position::Bottom,
+            ));
         }
         if show_diff_btn {
             let diff_label = if diff_count > 0 {
@@ -1302,6 +1529,8 @@ impl Editor {
         .style(|_| container::Style::default().background(color(T.bg.editor)));
         let mut body = if tab.show_diff {
             column![tabs, diff_view(tab, self.read_only)]
+        } else if tab.show_resolved {
+            column![tabs, resolved_view(tab, &self.env)]
         } else {
             let mut code_body = column![
                 tabs,
@@ -1319,11 +1548,13 @@ impl Editor {
                         text(&d.message)
                             .size(T.fonts.log_size)
                             .color(color(T.text.warn_card_text))
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                            .width(Fill)
                     )
+                    .width(Fill)
                     .padding(0)
                     .style(link_button_style(T.text.warn_card_text))
                     .on_press(Message::Problem(tab.problem)),
-                    Space::new().width(Fill),
                 ]
                 .align_y(Center)
                 .spacing(U * 1.5);
@@ -1345,20 +1576,25 @@ impl Editor {
                     && let Some(fix) = &d.fix
                 {
                     warning = warning.push(
-                        button(
-                            text(&fix.title)
-                                .size(T.fonts.log_size)
-                                .font(font_ui_medium()),
+                        container(
+                            button(
+                                text(&fix.title)
+                                    .size(T.fonts.log_size)
+                                    .font(font_ui_medium())
+                                    .wrapping(text::Wrapping::WordOrGlyph),
+                            )
+                            .padding([U * 0.75, U * 2.])
+                            .style(link_button_style(T.text.warn_card_title))
+                            .on_press(Message::Apply(tab.problem)),
                         )
-                        .padding([U * 0.75, U * 2.])
-                        .style(link_button_style(T.text.warn_card_title))
-                        .on_press(Message::Apply(tab.problem)),
+                        .max_width(240.0),
                     );
                 }
                 code_body = code_body.push(h_divider()).push(
                     container(warning)
                         .padding([U * 1.5, U * 3.])
                         .width(Fill)
+                        .clip(true)
                         .style(|_| container::Style::default().background(color(T.bg.warn))),
                 );
             }
@@ -1368,6 +1604,7 @@ impl Editor {
         container(body)
             .width(Length::FillPortion(2))
             .height(Fill)
+            .clip(true)
             .style(|_| container::Style::default().background(color(T.bg.panel)))
             .into()
     }
@@ -1499,10 +1736,11 @@ fn diff_view<'a>(tab: &'a Tab, read_only: bool) -> Element<'a, Message> {
                             .size(T.fonts.log_size)
                             .font(font_code())
                             .color(color(T.text.primary))
-                            .wrapping(text::Wrapping::WordOrGlyph),
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                            .width(Fill),
                     ]
                     .spacing(U * 2.)
-                    .align_y(Center),
+                    .align_y(iced::Alignment::Start),
                 )
                 .padding([U, U * 2.])
                 .width(Fill)
@@ -1521,10 +1759,11 @@ fn diff_view<'a>(tab: &'a Tab, read_only: bool) -> Element<'a, Message> {
                             .size(T.fonts.log_size)
                             .font(font_code())
                             .color(color(T.text.primary))
-                            .wrapping(text::Wrapping::WordOrGlyph),
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                            .width(Fill),
                     ]
                     .spacing(U * 2.)
-                    .align_y(Center),
+                    .align_y(iced::Alignment::Start),
                 )
                 .padding([U, U * 2.])
                 .width(Fill)
@@ -1557,6 +1796,253 @@ fn diff_view<'a>(tab: &'a Tab, read_only: bool) -> Element<'a, Message> {
         header,
         h_divider(),
         container(content)
+            .height(Fill)
+            .width(Fill)
+            .style(|_| container::Style::default().background(color(T.bg.editor))),
+    ]
+    .height(Fill)
+    .width(Fill)
+    .into()
+}
+
+fn replace_dotenv_var_value(
+    source: &str,
+    preferred_line: usize,
+    var_name: &str,
+    new_val: &str,
+) -> Option<(Range<usize>, String)> {
+    let mut lines: Vec<(usize, &str)> = Vec::new();
+    let mut offset = 0usize;
+    for chunk in source.split_inclusive('\n') {
+        let stripped = chunk
+            .strip_suffix("\r\n")
+            .or_else(|| chunk.strip_suffix('\n'))
+            .unwrap_or(chunk);
+        lines.push((offset, stripped));
+        offset += chunk.len();
+    }
+    if source.ends_with('\n') {
+        lines.push((offset, ""));
+    }
+
+    let find_on_line = |line_start: usize, line: &str| -> Option<(Range<usize>, String)> {
+        let lead = line.len() - line.trim_start().len();
+        let trimmed = &line[lead..];
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return None;
+        }
+        let body_offset = if let Some(after) = trimmed
+            .strip_prefix("export ")
+            .or_else(|| trimmed.strip_prefix("export\t"))
+        {
+            lead + 7 + (after.len() - after.trim_start().len())
+        } else {
+            lead
+        };
+        let body = &line[body_offset..];
+        let eq = body.find('=')?;
+        if body[..eq].trim() != var_name {
+            return None;
+        }
+        let after_eq = body_offset + eq + 1;
+        let val_ws = line[after_eq..].len() - line[after_eq..].trim_start().len();
+        let val_start = after_eq + val_ws;
+        let val_raw = &line[val_start..];
+        let (val_end, quote) = if let Some(rest) = val_raw.strip_prefix('\'') {
+            if let Some(end) = rest.find('\'') {
+                (val_start + 1 + end + 1, Some('\''))
+            } else {
+                (line.len(), None)
+            }
+        } else if let Some(rest) = val_raw.strip_prefix('"') {
+            let mut escaped = false;
+            let mut end_rel = None;
+            for (idx, ch) in rest.char_indices() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    end_rel = Some(idx);
+                    break;
+                }
+            }
+            if let Some(end) = end_rel {
+                (val_start + 1 + end + 1, Some('"'))
+            } else {
+                (line.len(), None)
+            }
+        } else {
+            let bytes = val_raw.as_bytes();
+            let comment_rel = bytes.iter().enumerate().find_map(|(idx, &b)| {
+                (b == b'#' && idx > 0 && bytes[idx - 1].is_ascii_whitespace()).then_some(idx)
+            });
+            let code_end = val_start + comment_rel.unwrap_or(val_raw.len());
+            let trimmed_end = line[val_start..code_end].trim_end().len() + val_start;
+            (trimmed_end, None)
+        };
+        let replacement = match quote {
+            Some(q) => format!("{q}{new_val}{q}"),
+            None => new_val.to_owned(),
+        };
+        Some((line_start + val_start..line_start + val_end, replacement))
+    };
+
+    if let Some(&(start, line)) = lines.get(preferred_line)
+        && let Some(hit) = find_on_line(start, line)
+    {
+        return Some(hit);
+    }
+    lines
+        .into_iter()
+        .find_map(|(start, line)| find_on_line(start, line))
+}
+
+fn build_env_from_tabs(tabs: &[Tab]) -> dockyard_editor::EnvMap {
+    let mut non_dot_env = Vec::new();
+    let mut dot_env = Vec::new();
+    for tab in tabs {
+        if tab.syntax.language() != Language::Dotenv {
+            continue;
+        }
+        let base = tab.name.rsplit('/').next().unwrap_or(&tab.name);
+        if base == ".env" {
+            dot_env.push((tab.name.clone(), tab.source.clone()));
+        } else {
+            non_dot_env.push((tab.name.clone(), tab.source.clone()));
+        }
+    }
+    non_dot_env.extend(dot_env);
+    dockyard_editor::EnvMap::from_files(&non_dot_env)
+}
+
+fn resolved_view<'a>(tab: &'a Tab, env: &'a dockyard_editor::EnvMap) -> Element<'a, Message> {
+    static EMPTY_DECORATIONS: Decorations = Decorations {
+        gutters: Vec::new(),
+        inlays: Vec::new(),
+        diagnostics: Vec::new(),
+        diffs: Vec::new(),
+    };
+    let Some(cache) = &tab.resolved else {
+        return container(
+            text("Resolved preview is only available for YAML Compose files.")
+                .size(T.fonts.log_size)
+                .color(color(T.text.muted)),
+        )
+        .center(Fill)
+        .into();
+    };
+    let summary = match (cache.resolved_count, cache.unresolved_count) {
+        (0, 0) => "No variable references · Secrets masked".to_owned(),
+        (r, 0) => format!(
+            "{r} variable{} inserted · Secrets masked",
+            if r == 1 { "" } else { "s" }
+        ),
+        (r, u) => format!("{r} inserted · {u} unset · Secrets masked"),
+    };
+    let mut head = row![
+        text("Resolved preview")
+            .size(T.fonts.ui_size)
+            .font(font_ui_semibold())
+            .color(color(T.text.primary)),
+        text(summary)
+            .size(T.fonts.log_size)
+            .color(color(if cache.unresolved_count > 0 {
+                T.status.warn
+            } else {
+                T.text.muted
+            })),
+        Space::new().width(Fill),
+    ]
+    .spacing(U * 2.)
+    .align_y(Center);
+    if let Some(first_env) = env.file_names().first().copied() {
+        let base = first_env.rsplit('/').next().unwrap_or(first_env);
+        head = head.push(
+            button(text(format!("Edit {base}")).size(T.fonts.log_size))
+                .padding([U * 0.75, U * 2.])
+                .style(link_button_style(T.text.link_on_panel))
+                .on_press(Message::OpenFile(first_env.to_owned(), 0)),
+        );
+    }
+    head = head.push(
+        button(text("Back to editor").size(T.fonts.log_size))
+            .padding([U * 0.75, U * 2.])
+            .style(secondary_button_style)
+            .on_press(Message::ToggleResolved),
+    );
+    let header = container(head)
+        .padding([U * 1.5, U * 3.])
+        .width(Fill)
+        .style(|_| container::Style::default().background(color(T.bg.panel)));
+
+    let doc_key = (0, 0);
+    let editor = responsive(move |size| {
+        let columns = cache
+            .source
+            .lines()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or_default();
+        let width = size.width.max(GUTTER + PAD * 2. + CELL * columns as f32);
+        let input = text_editor(&cache.content)
+            .width(width)
+            .wrapping(text::Wrapping::None)
+            .padding(iced::Padding::new(PAD).left(GUTTER))
+            .font(font_code())
+            .size(T.fonts.code_size)
+            .line_height(iced::widget::text::LineHeight::Absolute(
+                T.sizes.log_row.into(),
+            ))
+            .highlight_with::<Lines>(cache.spans.clone(), format_token)
+            .style(|_, _| text_editor::Style {
+                background: color(T.bg.editor).into(),
+                border: Default::default(),
+                placeholder: color(T.text.muted),
+                value: color(T.text.editor),
+                selection: color(T.bg.selection),
+            })
+            .key_binding(move |key| {
+                use text_editor::Binding;
+                binding(key, false, false, false).filter(|b| {
+                    matches!(
+                        b,
+                        Binding::Unfocus
+                            | Binding::Copy
+                            | Binding::Move(_)
+                            | Binding::Select(_)
+                            | Binding::SelectAll
+                            | Binding::SelectWord
+                            | Binding::SelectLine
+                    )
+                })
+            })
+            .on_action(Message::ResolvedAction);
+        let layer = canvas(overlay::Overlay {
+            doc_key,
+            source: &cache.source,
+            decorations: &EMPTY_DECORATIONS,
+            current: usize::MAX,
+            hovered_range: None,
+        })
+        .width(Fill)
+        .height(Fill);
+        scrollable(stack![input, layer].width(width))
+            .direction(scrollable::Direction::Both {
+                horizontal: Default::default(),
+                vertical: Default::default(),
+            })
+            .width(Fill)
+            .height(Fill)
+            .into()
+    });
+
+    column![
+        header,
+        h_divider(),
+        container(editor)
             .height(Fill)
             .width(Fill)
             .style(|_| container::Style::default().background(color(T.bg.editor))),
@@ -1889,7 +2375,7 @@ mod tests {
         let _ = editor.update(
             Message::ImageVersions(
                 "redis:7.4".into(),
-                ImageUpdateInfo {
+                Box::new(ImageUpdateInfo {
                     status: ImageUpdateStatus::UpdateAvailable,
                     registry: "docker.io".into(),
                     repository: "redis".into(),
@@ -1897,8 +2383,9 @@ mod tests {
                     recommended: Some("7.4.3".into()),
                     newer_versions: vec!["7.4.3".into(), "8.0.0".into()],
                     all_tags: Vec::new(),
+                    closest_version: None,
                     note: None,
-                },
+                }),
             ),
             &store,
             &backend,
@@ -1988,6 +2475,7 @@ mod tests {
             value_range: start..start + "redis:7.4".len(),
             quote: None,
             editable: true,
+            env_target: None,
         };
         let _ = editor.update(Message::OpenImageTags(query), &store, &backend);
         assert!(editor.tags_open());
@@ -1996,7 +2484,7 @@ mod tests {
         let _ = editor.update(
             Message::ImageVersions(
                 "redis:7.4".into(),
-                ImageUpdateInfo {
+                Box::new(ImageUpdateInfo {
                     status: ImageUpdateStatus::UpdateAvailable,
                     registry: "docker.io".into(),
                     repository: "redis".into(),
@@ -2029,8 +2517,9 @@ mod tests {
                             size_bytes: None,
                         },
                     ],
+                    closest_version: None,
                     note: None,
-                },
+                }),
             ),
             &store,
             &backend,
@@ -2046,5 +2535,220 @@ mod tests {
 
         let _ = editor.update(Message::Undo, &store, &backend);
         assert!(editor.tabs[0].source.contains("image: redis:7.4\n"));
+    }
+
+    #[test]
+    fn env_tab_edits_update_yaml_inlays_resolved_preview_and_open_file_jumps() {
+        use dockyard_core::{Backend, BackendEvent, FakeBackend};
+        use dockyard_editor::InlayKind;
+
+        let fake = FakeBackend::mockup(Default::default()).remove(0);
+        let store = Store::new(Default::default());
+        let backend = fake.id();
+        for resource in &fake.data().resources {
+            store.apply(BackendEvent::Upsert(resource.clone()));
+        }
+
+        let compose = concat!(
+            "name: dev-stack\n",
+            "services:\n",
+            "  api:\n",
+            "    image: shop/api:${API_TAG}\n",
+            "    environment:\n",
+            "      DB_PASSWORD: ${DB_PASSWORD}\n",
+        );
+        let env_src = "API_TAG=1.14.2\nDB_PASSWORD=top-secret\n";
+        let mut editor = Editor::compose_files(
+            vec![
+                ("/stack/compose.yaml".into(), compose.into()),
+                ("/stack/.env".into(), env_src.into()),
+            ],
+            vec![Arc::new(dockyard_compose::DemoServices)],
+        );
+        editor.refresh(&store, &backend);
+        assert_eq!(editor.tabs[1].syntax.language(), Language::Dotenv);
+        assert!(editor.has_interpolations());
+        assert!(
+            editor.tabs[0]
+                .decorations
+                .inlays
+                .iter()
+                .any(|i| i.text == "→ shop/api:1.14.2")
+        );
+        assert!(
+            editor.tabs[0]
+                .decorations
+                .inlays
+                .iter()
+                .any(|i| i.text == "→ ••••"
+                    && i.kind == InlayKind::VirtualValue { unresolved: false })
+        );
+
+        // Toggle Resolved preview and verify secret masking + read-only behavior.
+        let _ = editor.update(Message::ToggleResolved, &store, &backend);
+        assert!(editor.showing_resolved());
+        let resolved = editor.tabs[0].resolved.as_ref().unwrap();
+        assert!(resolved.source.contains("image: shop/api:1.14.2"));
+        assert!(resolved.source.contains("DB_PASSWORD: ••••"));
+        assert!(!resolved.source.contains("top-secret"));
+        let _ = editor.update(
+            Message::ResolvedAction(Action::Edit(Edit::Insert('X'))),
+            &store,
+            &backend,
+        );
+        assert!(
+            !editor.tabs[0]
+                .resolved
+                .as_ref()
+                .unwrap()
+                .source
+                .contains('X')
+        );
+
+        // OpenFile jumps to line 1 of .env and clears show_resolved.
+        let _ = editor.update(Message::OpenFile("/stack/.env".into(), 1), &store, &backend);
+        assert_eq!(editor.active_tab(), 1);
+        assert!(!editor.tabs[0].show_diff);
+        assert_eq!(editor.tabs[1].content.cursor().position.line, 1);
+
+        // Edit .env tab live and verify YAML inlays and drift update immediately.
+        let _ = editor.update(Message::Action(Action::SelectAll), &store, &backend);
+        let _ = editor.update(
+            Message::Action(Action::Edit(Edit::Paste(Arc::new(
+                "API_TAG=2.0.0\nDB_PASSWORD=top-secret\n".into(),
+            )))),
+            &store,
+            &backend,
+        );
+        assert!(
+            editor.tabs[0]
+                .decorations
+                .inlays
+                .iter()
+                .any(|i| i.text == "→ shop/api:2.0.0")
+        );
+        assert!(
+            editor.tabs[0]
+                .decorations
+                .diffs
+                .iter()
+                .any(|d| d.service == "api" && d.field == "image")
+        );
+
+        // Switch back to YAML tab and verify ToggleDiff vs ToggleResolved mutual exclusion.
+        let _ = editor.update(Message::Select(0), &store, &backend);
+        assert!(
+            editor.tabs[0]
+                .resolved
+                .as_ref()
+                .unwrap()
+                .source
+                .contains("2.0.0")
+        );
+        let _ = editor.update(Message::ToggleDiff, &store, &backend);
+        assert!(editor.showing_diff());
+        assert!(!editor.showing_resolved());
+    }
+
+    #[test]
+    fn closest_version_updates_backing_env_var_and_refreshes_compose_inlays() {
+        use dockyard_core::{Backend, BackendEvent, FakeBackend};
+        use dockyard_editor::{EnvVarTarget, ImageQuery, ImageUpdateInfo, ImageUpdateStatus};
+
+        let fake = FakeBackend::mockup(Default::default()).remove(0);
+        let store = Store::new(Default::default());
+        let backend = fake.id();
+        for resource in &fake.data().resources {
+            store.apply(BackendEvent::Upsert(resource.clone()));
+        }
+
+        let compose = concat!(
+            "name: dev-stack\n",
+            "services:\n",
+            "  app:\n",
+            "    image: ${APP_IMAGE}\n",
+        );
+        let env_src =
+            "# pin commit\nAPP_IMAGE=\"ghcr.io/bookorbit/bookorbit@sha256:1534bc\" # keep\n";
+        let mut editor = Editor::compose_files(
+            vec![
+                ("/stack/compose.yaml".into(), compose.into()),
+                ("/stack/.env".into(), env_src.into()),
+            ],
+            vec![Arc::new(dockyard_compose::DemoServices)],
+        );
+        editor.refresh(&store, &backend);
+
+        // UpdateEnvVar preserves quotes & trailing comments and refreshes compose.yaml virtual inlays.
+        let _ = editor.update(
+            Message::UpdateEnvVar {
+                file: "/stack/.env".into(),
+                line: 1,
+                var_name: "APP_IMAGE".into(),
+                value: "ghcr.io/bookorbit/bookorbit:v1.3.1".into(),
+            },
+            &store,
+            &backend,
+        );
+        assert_eq!(
+            editor.tabs[1].source,
+            "# pin commit\nAPP_IMAGE=\"ghcr.io/bookorbit/bookorbit:v1.3.1\" # keep\n"
+        );
+        assert!(editor.tab_dirty(1));
+        assert!(
+            editor.tabs[0]
+                .decorations
+                .inlays
+                .iter()
+                .any(|i| i.text == "→ ghcr.io/bookorbit/bookorbit:v1.3.1")
+        );
+
+        // ImageTagsApply on an env-backed ImageQuery also writes directly to .env.
+        let start = editor.tabs[0].source.find("${APP_IMAGE}").unwrap();
+        let query = ImageQuery {
+            image_ref: "ghcr.io/bookorbit/bookorbit:v1.3.1".into(),
+            value_range: start..start + "${APP_IMAGE}".len(),
+            quote: None,
+            editable: false,
+            env_target: Some(EnvVarTarget {
+                var_name: "APP_IMAGE".into(),
+                file: "/stack/.env".into(),
+                line: 1,
+                whole_image: true,
+            }),
+        };
+        let _ = editor.update(Message::OpenImageTags(query), &store, &backend);
+        let _ = editor.update(
+            Message::ImageVersions(
+                "ghcr.io/bookorbit/bookorbit:v1.3.1".into(),
+                Box::new(ImageUpdateInfo {
+                    status: ImageUpdateStatus::UpdateAvailable,
+                    registry: "ghcr.io".into(),
+                    repository: "bookorbit/bookorbit".into(),
+                    current_tag: "v1.3.1".into(),
+                    recommended: Some("v1.4.0".into()),
+                    newer_versions: vec!["v1.4.0".into()],
+                    all_tags: Vec::new(),
+                    closest_version: None,
+                    note: None,
+                }),
+            ),
+            &store,
+            &backend,
+        );
+        let _ = editor.update(Message::ImageTagsApply("v1.4.0".into()), &store, &backend);
+        assert!(!editor.tags_open());
+        assert!(
+            editor.tabs[1]
+                .source
+                .contains("APP_IMAGE=\"ghcr.io/bookorbit/bookorbit:v1.4.0\" # keep")
+        );
+        assert!(
+            editor.tabs[0]
+                .decorations
+                .inlays
+                .iter()
+                .any(|i| i.text == "→ ghcr.io/bookorbit/bookorbit:v1.4.0")
+        );
     }
 }

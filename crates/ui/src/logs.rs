@@ -250,7 +250,7 @@ impl Logs {
         level_ok
             && !self.disabled.contains(&entry.id)
             && (query.is_empty()
-                || entry.line.text.to_lowercase().contains(query)
+                || strip_ansi(&entry.line.text).to_lowercase().contains(query)
                 || self
                     .services
                     .iter()
@@ -340,10 +340,9 @@ impl Logs {
                         .tag
                         .clone()
                         .unwrap_or_else(|| format!("{:?}", entry.line.level).to_uppercase());
-                    let formatted = format!(
-                        "{time} {svc} {level} {}",
-                        without_leading_timestamp(&entry.line.text)
-                    );
+                    let clean = strip_ansi(&entry.line.text);
+                    let formatted =
+                        format!("{time} {svc} {level} {}", without_leading_timestamp(&clean));
                     return Some(Action::Copy(formatted));
                 }
             }
@@ -675,6 +674,53 @@ fn source_label(name: &str) -> String {
     }
 }
 
+/// Strips ANSI terminal escape sequences (CSI, OSC, 2-byte ESC) for plain-text display.
+fn strip_ansi(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\x1b') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != 0x1b {
+            i += 1;
+            continue;
+        }
+        out.push_str(&text[last..i]);
+        i = match bytes.get(i + 1) {
+            Some(b'[') => {
+                let mut j = i + 2;
+                while j < bytes.len() && !(0x40..=0x7e).contains(&bytes[j]) {
+                    j += 1;
+                }
+                if j < bytes.len() { j + 1 } else { bytes.len() }
+            }
+            Some(b']') => {
+                let mut j = i + 2;
+                while j < bytes.len() {
+                    if bytes[j] == 0x07 {
+                        j += 1;
+                        break;
+                    }
+                    if bytes[j] == 0x1b && bytes.get(j + 1) == Some(&b'\\') {
+                        j += 2;
+                        break;
+                    }
+                    j += 1;
+                }
+                j
+            }
+            Some(_) => i + 2,
+            None => bytes.len(),
+        };
+        last = i;
+    }
+    out.push_str(&text[last..]);
+    std::borrow::Cow::Owned(out)
+}
+
 /// Hides a leading timestamp that repeats the row's own time column. Display only.
 fn without_leading_timestamp(text: &str) -> &str {
     let b = text.as_bytes();
@@ -928,7 +974,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for LogRows<'_> {
                         },
                     ),
                     (
-                        without_leading_timestamp(&entry.line.text).to_owned(),
+                        without_leading_timestamp(&strip_ansi(&entry.line.text)).to_owned(),
                         message_x,
                         (b.x + b.width - message_x).max(0.0),
                         T.text.primary,
@@ -1236,5 +1282,55 @@ mod tests {
             Some(Action::Inspect(api.clone()))
         );
         assert_eq!(logs.update(Message::ClearScope), Some(Action::ClearScope));
+    }
+
+    #[test]
+    fn strip_ansi_removes_csi_osc_and_preserves_plain_and_utf8_text() {
+        assert!(matches!(
+            strip_ansi("plain log line"),
+            std::borrow::Cow::Borrowed("plain log line")
+        ));
+        let nest = "\x1b[95m[Nest] 1  - \x1b[39m12/16/2026, 7:47:00 AM \x1b[95m DEBUG\x1b[39m \x1b[38;5;3m[JobQueue] \x1b[39m\x1b[95mJob café added\x1b[39m";
+        assert_eq!(
+            strip_ansi(nest),
+            "[Nest] 1  - 12/16/2026, 7:47:00 AM  DEBUG [JobQueue] Job café added"
+        );
+        assert_eq!(
+            strip_ansi("\x1b]0;window title\x07hello \x1b]2;st\x1b\\world\x1bM!"),
+            "hello world!"
+        );
+        assert_eq!(strip_ansi("dangling\x1b[38;5"), "dangling");
+
+        let store = Store::new(StoreConfig::default());
+        let backend = BackendId("docker:test".into());
+        let api = ResourceId::new(&backend, ResourceKind::Container, "api");
+        store.apply(BackendEvent::Upsert(ResourceSnapshot {
+            id: api.clone(),
+            parent: None,
+            name: "api".into(),
+            health: Health::Running,
+            labels: Default::default(),
+            detail: Default::default(),
+        }));
+        store.apply(BackendEvent::Log(
+            api,
+            LogLine {
+                at: "2026-01-01T00:00:01Z".parse().unwrap(),
+                stream: LogStream::Stdout,
+                level: LogLevel::Info,
+                tag: None,
+                text: nest.into(),
+            },
+        ));
+        let mut logs = Logs::default();
+        logs.refresh(&store, &backend);
+        logs.update(Message::Filter("debug [jobqueue]".into()));
+        assert_eq!(logs.hits.len(), 1);
+        assert_eq!(logs.update(Message::ClickRow(0)), None);
+        let Some(Action::Copy(copied)) = logs.update(Message::CopySelected) else {
+            panic!("expected copy action");
+        };
+        assert!(!copied.contains('\x1b'));
+        assert!(copied.contains("[JobQueue] Job café added"));
     }
 }

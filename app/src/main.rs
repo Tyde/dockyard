@@ -107,9 +107,22 @@ fn run(
     };
     match file {
         Some((name, absolute, source, services, project)) => {
-            let (actions, save) = match project {
+            let workdir = absolute
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_default();
+            let extra_candidates = discover_local_env_files(&workdir, &source);
+            let (actions, save, extra_files) = match project {
                 Some(project) => {
                     if options.fake {
+                        let extra_files = extra_candidates
+                            .into_iter()
+                            .map(|(rel_name, _, env_src)| dockyard_ui::LocalFile {
+                                name: rel_name,
+                                source: env_src,
+                                save: None,
+                            })
+                            .collect();
                         (
                             Some(dockyard_ui::ComposeActions {
                                 project,
@@ -117,6 +130,7 @@ fn run(
                                 endpoint: "Fixture".to_owned(),
                             }),
                             None,
+                            extra_files,
                         )
                     } else if let Some(host) = host {
                         let (tx, rx) = mpsc::channel(1);
@@ -130,6 +144,20 @@ fn run(
                         rt.spawn(dockyard_compose::run(session, store.clone(), sink, rx));
                         let save: dockyard_ui::SaveFn =
                             std::sync::Arc::new(move |text: &str| tracked.save(text));
+                        let extra_files = extra_candidates
+                            .into_iter()
+                            .map(|(rel_name, env_path, env_src)| {
+                                let tracked_env =
+                                    dockyard_compose::TrackedFile::new(env_path, env_src.clone());
+                                let save_env: dockyard_ui::SaveFn =
+                                    std::sync::Arc::new(move |text: &str| tracked_env.save(text));
+                                dockyard_ui::LocalFile {
+                                    name: rel_name,
+                                    source: env_src,
+                                    save: Some(save_env),
+                                }
+                            })
+                            .collect();
                         (
                             Some(dockyard_ui::ComposeActions {
                                 project,
@@ -137,17 +165,41 @@ fn run(
                                 endpoint: host,
                             }),
                             Some(save),
+                            extra_files,
                         )
                     } else {
-                        (None, None)
+                        let extra_files = extra_candidates
+                            .into_iter()
+                            .map(|(rel_name, _, env_src)| dockyard_ui::LocalFile {
+                                name: rel_name,
+                                source: env_src,
+                                save: None,
+                            })
+                            .collect();
+                        (None, None, extra_files)
                     }
                 }
-                None => (None, None),
+                None => {
+                    let extra_files = extra_candidates
+                        .into_iter()
+                        .map(|(rel_name, _, env_src)| dockyard_ui::LocalFile {
+                            name: rel_name,
+                            source: env_src,
+                            save: None,
+                        })
+                        .collect();
+                    (None, None, extra_files)
+                }
             };
             dockyard_ui::run_compose(
                 store,
                 id,
-                dockyard_ui::LocalCompose { name, source, save },
+                dockyard_ui::LocalCompose {
+                    name,
+                    source,
+                    save,
+                    extra_files,
+                },
                 vec![std::sync::Arc::new(services)],
                 docker,
                 actions,
@@ -221,6 +273,62 @@ async fn follow_containers(
             Err(broadcast::error::RecvError::Closed) => return,
         }
     }
+}
+
+/// Discover existing env files in `workdir` (`.env` plus declared `env_file:` paths) without escaping `workdir`.
+fn discover_local_env_files(
+    workdir: &std::path::Path,
+    compose_source: &str,
+) -> Vec<(String, std::path::PathBuf, String)> {
+    const LIMIT: u64 = 1024 * 1024;
+    let Ok(base) = workdir.canonicalize() else {
+        return Vec::new();
+    };
+    let mut candidates = vec![".env".to_owned()];
+    for path in dockyard_compose::extract_env_files(compose_source) {
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    }
+    let mut found = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
+    for raw in candidates {
+        let candidate = std::path::Path::new(&raw);
+        if candidate
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            continue;
+        }
+        let joined = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            base.join(candidate)
+        };
+        let Ok(canonical) = joined.canonicalize() else {
+            continue;
+        };
+        if !canonical.starts_with(&base) || canonical == base || !seen_paths.insert(canonical.clone())
+        {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&canonical) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > LIMIT {
+            continue;
+        }
+        let Ok(contents) = std::fs::read_to_string(&canonical) else {
+            continue;
+        };
+        let display = canonical
+            .strip_prefix(&base)
+            .unwrap_or(&canonical)
+            .to_string_lossy()
+            .into_owned();
+        found.push((display, canonical, contents));
+    }
+    found
 }
 
 #[cfg(test)]

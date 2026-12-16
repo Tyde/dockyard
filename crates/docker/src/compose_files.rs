@@ -7,8 +7,8 @@ use bollard::{
     query_parameters::{DownloadFromContainerOptionsBuilder, UploadToContainerOptionsBuilder},
 };
 use dockyard_core::{
-    BackendError, ComposeFile, ComposeWrite, RemoteComposeAction, ResourceId, ResourceKind,
-    ResourceSnapshot,
+    BackendError, BackendEvent, CommandId, ComposeFile, ComposeWrite, EventSink,
+    RemoteComposeAction, ResourceId, ResourceKind, ResourceSnapshot,
 };
 use futures_util::{StreamExt, stream};
 use std::{collections::HashMap, io::Read, path::Path, time::Duration};
@@ -41,6 +41,8 @@ fn find_dockhand(
 
 pub(super) struct Request {
     paths: Vec<String>,
+    workdir: String,
+    label_env_files: Vec<String>,
     host: String,
     dockhand: Option<String>,
 }
@@ -56,10 +58,12 @@ impl Request {
                 "Compose discovery requires a Docker SSH connection".into(),
             ));
         }
-        let paths = compose_paths::discover(project, inventory)?;
-        let dockhand = find_dockhand(project, &paths, inventory)?;
+        let discovered = compose_paths::discover_project(project, inventory)?;
+        let dockhand = find_dockhand(project, &discovered.paths, inventory)?;
         Ok(Self {
-            paths,
+            paths: discovered.paths,
+            workdir: discovered.workdir,
+            label_env_files: discovered.env_files,
             host: host.to_owned(),
             dockhand,
         })
@@ -68,40 +72,92 @@ impl Request {
     pub async fn read(self, docker: Docker) -> Vec<ComposeFile> {
         let Self {
             paths,
+            workdir,
+            label_env_files,
             host,
             dockhand,
         } = self;
-        stream::iter(paths)
+        let mut files: Vec<ComposeFile> = stream::iter(paths.iter().cloned())
             .map(|path| {
                 let docker = &docker;
                 let host = &host;
                 let manager = dockhand.as_deref();
                 async move {
-                    let bytes = if let Some(id) = manager
-                        && path.starts_with(STACKS)
-                    {
-                        match tokio::time::timeout(
-                            Duration::from_secs(20),
-                            from_dockhand(docker, id, &path),
-                        )
-                        .await
-                        {
-                            Ok(result) => result.map(|(b, _)| b),
-                            Err(_) => Err("Dockhand file read timed out".into()),
-                        }
-                    } else {
-                        compose_ssh::read(host, &path, LIMIT).await
-                    };
-                    let source = bytes.and_then(|b| {
-                        String::from_utf8(b).map_err(|_| "Compose file is not UTF-8".into())
-                    });
+                    let source = read_remote_file(docker, host, manager, &path).await;
                     ComposeFile { path, source }
                 }
             })
             .buffered(3)
             .collect()
-            .await
+            .await;
+
+        let mut env_candidates: Vec<String> = Vec::new();
+        let mut push_candidate = |candidate: String| {
+            if env_candidates.len() < 12
+                && !paths.contains(&candidate)
+                && compose_paths::is_allowed_env_path(&candidate, &workdir)
+                && !env_candidates.contains(&candidate)
+            {
+                env_candidates.push(candidate);
+            }
+        };
+        for path in label_env_files {
+            push_candidate(path);
+        }
+        let base_dir = workdir.trim_end_matches('/');
+        push_candidate(format!("{base_dir}/.env"));
+        if dockhand.is_some() {
+            push_candidate(format!("{base_dir}/stack.env"));
+        }
+        for file in &files {
+            if let Ok(source) = &file.source {
+                for env_ref in compose_paths::extract_env_file_refs(source, &file.path, &workdir) {
+                    push_candidate(env_ref);
+                }
+            }
+        }
+
+        let env_files: Vec<ComposeFile> = stream::iter(env_candidates)
+            .map(|path| {
+                let docker = &docker;
+                let host = &host;
+                let manager = dockhand.as_deref();
+                async move {
+                    read_remote_file(docker, host, manager, &path)
+                        .await
+                        .ok()
+                        .map(|source| ComposeFile {
+                            path,
+                            source: Ok(source),
+                        })
+                }
+            })
+            .buffered(3)
+            .filter_map(std::future::ready)
+            .collect()
+            .await;
+        files.extend(env_files);
+        files
     }
+}
+
+async fn read_remote_file(
+    docker: &Docker,
+    host: &str,
+    manager: Option<&str>,
+    path: &str,
+) -> Result<String, String> {
+    let bytes = if let Some(id) = manager
+        && path.starts_with(STACKS)
+    {
+        match tokio::time::timeout(Duration::from_secs(20), from_dockhand(docker, id, path)).await {
+            Ok(result) => result.map(|(b, _)| b),
+            Err(_) => Err("Dockhand file read timed out".into()),
+        }
+    } else {
+        compose_ssh::read(host, path, LIMIT).await
+    };
+    bytes.and_then(|b| String::from_utf8(b).map_err(|_| "Compose file is not UTF-8".into()))
 }
 
 pub(super) struct WriteRequest {
@@ -117,6 +173,7 @@ impl WriteRequest {
         host: &str,
         write: ComposeWrite,
         inventory: &HashMap<ResourceId, ResourceSnapshot>,
+        allowed_env_paths: &[String],
     ) -> Result<Self, BackendError> {
         if !host.starts_with("ssh://") {
             return Err(BackendError::Unsupported(
@@ -128,13 +185,19 @@ impl WriteRequest {
                 "Compose file exceeds the 1 MiB size limit".into(),
             ));
         }
-        let paths = compose_paths::discover(&write.project, inventory)?;
-        if !paths.contains(&write.path) {
+        let discovered = compose_paths::discover_project(&write.project, inventory)?;
+        let default_dot_env = format!("{}/.env", discovered.workdir.trim_end_matches('/'));
+        let is_yaml = discovered.paths.contains(&write.path);
+        let is_env = compose_paths::is_allowed_env_path(&write.path, &discovered.workdir)
+            && (allowed_env_paths.contains(&write.path)
+                || discovered.env_files.contains(&write.path)
+                || write.path == default_dot_env);
+        if !is_yaml && !is_env {
             return Err(BackendError::Failed(
                 "Compose file path is not part of this project".into(),
             ));
         }
-        let dockhand = find_dockhand(&write.project, &paths, inventory)?;
+        let dockhand = find_dockhand(&write.project, &discovered.paths, inventory)?;
         Ok(Self {
             host: host.to_owned(),
             path: write.path,
@@ -196,20 +259,18 @@ impl ComposeRequest {
         })
     }
 
-    pub async fn execute(self, docker: Docker) -> Result<(), BackendError> {
-        if let Some(id) = self.dockhand
+    pub async fn execute(
+        self,
+        docker: Docker,
+        cmd_id: CommandId,
+        events: EventSink,
+    ) -> Result<(), BackendError> {
+        if let Some(id) = &self.dockhand
             && self.paths.iter().all(|p| p.starts_with(STACKS))
         {
-            compose_dockhand(
-                &docker,
-                &id,
-                &self.project,
-                &self.workdir,
-                &self.paths,
-                &self.action,
-            )
-            .await
-            .map_err(BackendError::Failed)
+            compose_dockhand(&docker, id, &self, cmd_id, &events)
+                .await
+                .map_err(BackendError::Failed)
         } else {
             compose_ssh::compose(
                 &self.host,
@@ -217,6 +278,8 @@ impl ComposeRequest {
                 &self.workdir,
                 &self.paths,
                 &self.action,
+                cmd_id,
+                Some(events),
             )
             .await
             .map_err(BackendError::Failed)
@@ -271,22 +334,21 @@ async fn write_dockhand(
 async fn compose_dockhand(
     docker: &Docker,
     id: &str,
-    project: &str,
-    workdir: &str,
-    paths: &[String],
-    action: &RemoteComposeAction,
+    request: &ComposeRequest,
+    cmd_id: CommandId,
+    events: &EventSink,
 ) -> Result<(), String> {
     let mut cmd = vec![
         "docker".to_owned(),
         "compose".to_owned(),
         "--project-name".to_owned(),
-        project.to_owned(),
+        request.project.clone(),
     ];
-    for file in paths {
+    for file in &request.paths {
         cmd.push("-f".to_owned());
         cmd.push(file.clone());
     }
-    let op_timeout = match action {
+    let op_timeout = match &request.action {
         RemoteComposeAction::Up => {
             cmd.push("up".to_owned());
             cmd.push("--detach".to_owned());
@@ -310,7 +372,7 @@ async fn compose_dockhand(
                 attach_stdout: Some(true),
                 attach_stderr: Some(true),
                 tty: Some(false),
-                working_dir: Some(workdir.to_owned()),
+                working_dir: Some(request.workdir.clone()),
                 cmd: Some(cmd),
                 ..Default::default()
             },
@@ -338,7 +400,13 @@ async fn compose_dockhand(
         let mut output = output;
         while let Some(chunk) = output.next().await {
             let chunk = chunk.map_err(|e| format!("Remote Compose stream failed: {e}"))?;
-            buf.extend_from_slice(&chunk.into_bytes());
+            let bytes = chunk.into_bytes();
+            if !bytes.is_empty() {
+                let _ = events
+                    .send(BackendEvent::CommandOutput(cmd_id, bytes.to_vec()))
+                    .await;
+            }
+            buf.extend_from_slice(&bytes);
             if buf.len() > OUTPUT_CAP {
                 let drop_n = buf.len() - OUTPUT_CAP;
                 buf.drain(..drop_n);
@@ -500,6 +568,7 @@ mod tests {
                 content: "".into(),
             },
             &inventory,
+            &[],
         )
         .err()
         .unwrap();
@@ -508,16 +577,61 @@ mod tests {
         let err = WriteRequest::new(
             "ssh://rocky",
             ComposeWrite {
-                project,
+                project: project.clone(),
                 path: "/stacks/immich/compose.yaml".into(),
                 expected: "".into(),
                 content: "x".repeat(LIMIT + 1),
             },
             &inventory,
+            &[],
         )
         .err()
         .unwrap();
         assert!(err.to_string().contains("1 MiB"));
+
+        // Discovered env files and <workdir>/.env are writable, while sibling paths outside workdir are rejected.
+        assert!(
+            WriteRequest::new(
+                "ssh://rocky",
+                ComposeWrite {
+                    project: project.clone(),
+                    path: "/stacks/immich/.env".into(),
+                    expected: "A=1\n".into(),
+                    content: "A=2\n".into(),
+                },
+                &inventory,
+                &[],
+            )
+            .is_ok()
+        );
+        assert!(
+            WriteRequest::new(
+                "ssh://rocky",
+                ComposeWrite {
+                    project: project.clone(),
+                    path: "/stacks/immich/stack.env".into(),
+                    expected: "A=1\n".into(),
+                    content: "A=2\n".into(),
+                },
+                &inventory,
+                &["/stacks/immich/stack.env".into()],
+            )
+            .is_ok()
+        );
+        assert!(
+            WriteRequest::new(
+                "ssh://rocky",
+                ComposeWrite {
+                    project,
+                    path: "/stacks/other/stack.env".into(),
+                    expected: "".into(),
+                    content: "".into(),
+                },
+                &inventory,
+                &["/stacks/other/stack.env".into()],
+            )
+            .is_err()
+        );
     }
 
     #[cfg(feature = "integration")]
@@ -646,6 +760,7 @@ mod tests {
         .unwrap();
         assert_eq!(*stored.lock().unwrap(), updated);
 
+        let (event_sink, _event_rx) = EventSink::channel(8);
         ComposeRequest {
             host: "ssh://rocky".into(),
             project: "immich".into(),
@@ -654,7 +769,7 @@ mod tests {
             action: RemoteComposeAction::Recreate("redis".into()),
             dockhand: Some("dockhand".into()),
         }
-        .execute(docker)
+        .execute(docker, CommandId(1), event_sink)
         .await
         .unwrap();
 

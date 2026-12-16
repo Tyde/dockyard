@@ -33,9 +33,10 @@ and `git log -5 --oneline` for newer work. The workflow file exists but there is
   `▲ N` appear inline on the single remote tab row only when drift or issues exist.
 - **Local Compose workflow & bidirectional jump are complete.** Live `--compose` files support
   conflict-checked atomic Save (Cmd/Ctrl+S or toolbar Save, backed by `TrackedFile`) and confirmed
-  single-service `Recreate <service>` (`docker compose up --detach <service>`). Double-clicking a
-  Compose project, service or container in Services (or clicking "Show in Compose" in the
-  inspector) jumps straight to its line across local, demo and multi-file SSH Compose tabs.
+  single-service `Recreate <service>` (`docker compose up --detach <service>`). Clicking a Compose
+  container or double-clicking a Compose project or service in Services (or clicking "Show in
+  Compose" in the inspector) jumps straight to its line across local, demo and multi-file SSH
+  Compose tabs.
 - **Live-vs-file Compose diff and Services tree context menus are complete.** `crates/diagnostics::drift`
   compares `image`, `mem_limit`, `restart` and running short-syntax `ports` against deployed
   containers (skipping interpolation, non-comparable forms and ports on stopped containers),
@@ -61,6 +62,12 @@ and `git log -5 --oneline` for newer work. The workflow file exists but there is
   a running container's digest differs from the local tag's current image, `depends_on`
   `service_healthy` validation with a one-click `Change condition to service_started` quick fix,
   and missing-healthcheck warnings for always-on (`always` / `unless-stopped`) published services.
+- **Live Compose CLI output console is complete.** Running `Compose Up`, `Recreate <service>`, or
+  `Down` (local `--compose`, SSH/Dockhand remote Compose, and `--fake`) streams stdout and stderr
+  in real time via `BackendEvent::CommandOutput` into a `Compose · <project>` tab in the bottom
+  panel (`crates/ui/src/compose_output.rs`), with ANSI/CR-aware formatting, status indicator,
+  `Show logs` / `Copy` / `Clear` / `Following` controls, `Show output` banner action, Search
+  Everywhere integration, and automatic reveal on failure.
 - **Multi-stack Compose hover fixes & Image Versions & Tags Overview panel are complete**:
   Fixed multi-stack hover failures (`crates/ui/src/editor.rs`, `crates/ui/src/editor/overlay.rs`,
   `crates/ui/src/remote.rs`, `crates/ui/src/shell.rs`, `crates/compose/src/hover.rs`,
@@ -162,8 +169,9 @@ The other workstreams below remain longer-term goals.
       10-minute lookback, child-process OOM findings and immediate restart-loop detection.
 - [x] Conflict-checked atomic Save (Cmd/Ctrl+S) and confirmed single-service `Recreate` for
       local `--compose` files, completing the OOM → `mem_limit` fix → save → recreate flow.
-- [x] Bidirectional Compose jump-to-definition from Services double-click and inspector "Show in
-      Compose" across local, demo and multi-file SSH Compose preview tabs.
+- [x] Bidirectional Compose jump-to-definition from Services container click or project/service
+      double-click and inspector "Show in Compose" across local, demo and multi-file SSH Compose
+      preview tabs.
 - [x] Search Everywhere palette (Cmd/Ctrl+K) over problems, resources, editor tabs and context
       actions; Cmd/Ctrl+1/4/6/7 panel shortcuts, tree status chips and keyboard navigation,
       log level filter and line copy, copyable inspector fields and shared button styles.

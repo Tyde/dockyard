@@ -31,6 +31,7 @@ pub enum Message {
     Cancel,
     TypeProject(String),
     DismissStatus,
+    ShowOutput,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,6 +75,7 @@ pub struct Controls {
     saving: bool,
     status: Status,
     just_saved: bool,
+    has_output: bool,
 }
 
 impl Controls {
@@ -89,6 +91,7 @@ impl Controls {
             saving: false,
             status: Status::Idle,
             just_saved: false,
+            has_output: false,
         }
     }
 
@@ -108,6 +111,7 @@ impl Controls {
             saving: false,
             status: Status::Idle,
             just_saved: false,
+            has_output: false,
         }
     }
 
@@ -126,6 +130,7 @@ impl Controls {
     pub fn saving(&mut self, file: &str) {
         self.saving = true;
         self.just_saved = false;
+        self.has_output = false;
         self.confirmation = None;
         self.typed_project.clear();
         self.status = Status::Pending {
@@ -137,6 +142,7 @@ impl Controls {
     pub fn saved(&mut self) {
         self.saving = false;
         self.just_saved = true;
+        self.has_output = false;
         self.status = Status::Success {
             summary: "Saved Compose file".into(),
             detail: format!("Saved changes for project {}.", self.project_name()),
@@ -146,6 +152,7 @@ impl Controls {
     pub fn save_failed(&mut self, detail: String) {
         self.saving = false;
         self.just_saved = false;
+        self.has_output = false;
         self.status = Status::Error {
             summary: "Could not save Compose file".into(),
             detail,
@@ -407,18 +414,27 @@ impl Controls {
                 T.text.primary,
             ),
         };
+        let detail_line = detail.lines().next().unwrap_or(detail);
         let mut status_row = row![
             text(summary)
                 .size(T.fonts.log_size)
                 .font(font_ui_semibold())
                 .color(color(summary_color)),
-            text(detail)
+            text(detail_line)
                 .size(T.fonts.log_size)
                 .color(color(detail_color)),
             Space::new().width(Length::Fill),
         ]
         .spacing(U * 2.)
         .align_y(Alignment::Center);
+        if self.has_output {
+            status_row = status_row.push(
+                button(text("Show output").size(T.fonts.log_size))
+                    .padding([U, U * 2.])
+                    .style(secondary_button_style)
+                    .on_press(Message::ShowOutput),
+            );
+        }
         if self.just_saved && enabled && !busy {
             let (cta_label, cta_msg) = match service {
                 Some(service) => (
@@ -461,9 +477,14 @@ impl Controls {
         )
     }
 
-    pub fn update(&mut self, msg: Message, enabled: bool) {
+    pub(crate) fn update(
+        &mut self,
+        msg: Message,
+        enabled: bool,
+        store: &Store,
+    ) -> Option<crate::compose_output::RunInfo> {
         match msg {
-            Message::Save => {}
+            Message::Save | Message::ShowOutput => {}
             Message::Up if enabled && !self.busy() => {
                 self.confirmation = Some(Intent::Up);
                 self.status = Status::Idle;
@@ -491,22 +512,22 @@ impl Controls {
                 if !self.busy() {
                     self.status = Status::Idle;
                     self.just_saved = false;
+                    self.has_output = false;
                 }
             }
             Message::Confirm if enabled && !self.busy() => {
-                let Some(intent) = self.confirmation.clone() else {
-                    return;
-                };
+                let intent = self.confirmation.clone()?;
                 if matches!(intent, Intent::Down) && self.typed_project != self.project_name() {
-                    return;
+                    return None;
                 }
-                self.send(intent);
+                return self.send(intent, store);
             }
             _ => {}
         }
+        None
     }
 
-    fn send(&mut self, intent: Intent) {
+    fn send(&mut self, intent: Intent, store: &Store) -> Option<crate::compose_output::RunInfo> {
         let id = crate::next_command_id();
         let command = match (&self.target, &intent) {
             (Target::Local(project), Intent::Up) => Command::ComposeUp(project.clone(), Vec::new()),
@@ -537,15 +558,39 @@ impl Controls {
             }
             Intent::Down => format!("Waiting for Compose down to complete for {project_name}."),
         };
+        let (action, command_line) = match &intent {
+            Intent::Up => (
+                "up".to_owned(),
+                format!("docker compose --project-name {project_name} up --detach"),
+            ),
+            Intent::Recreate(service) => (
+                format!("recreate {service}"),
+                format!("docker compose --project-name {project_name} up --detach {service}"),
+            ),
+            Intent::Down => (
+                "down".to_owned(),
+                format!("docker compose --project-name {project_name} down"),
+            ),
+        };
+        store.watch_command_output(id);
         match self.commands.try_send(CommandEnvelope { id, cmd: command }) {
             Ok(()) => {
                 self.pending = Some(id);
                 self.pending_intent = Some(intent);
+                self.has_output = true;
                 self.status = Status::Pending { summary, detail };
                 self.confirmation = None;
                 self.typed_project.clear();
+                Some(crate::compose_output::RunInfo {
+                    id,
+                    project: project_name,
+                    action,
+                    command_line,
+                })
             }
             Err(error) => {
+                store.forget_command_output(id);
+                self.has_output = false;
                 let detail = match error {
                     mpsc::error::TrySendError::Full(_) => "Command queue is full.".to_owned(),
                     mpsc::error::TrySendError::Closed(_) => {
@@ -556,6 +601,7 @@ impl Controls {
                     summary: "Could not send Compose command".into(),
                     detail,
                 };
+                None
             }
         }
     }
@@ -620,19 +666,22 @@ mod tests {
     #[tokio::test]
     async fn up_requires_confirmation_and_respects_disabled_state() {
         let (mut controls, mut rx) = controls();
-        controls.update(Message::Up, false);
+        let store = Store::new(Default::default());
+        controls.update(Message::Up, false, &store);
         assert!(rx.try_recv().is_err());
-        controls.update(Message::Up, true);
+        controls.update(Message::Up, true, &store);
         assert!(rx.try_recv().is_err());
-        controls.update(Message::Confirm, false);
+        controls.update(Message::Confirm, false, &store);
         assert!(rx.try_recv().is_err());
-        controls.update(Message::Confirm, true);
+        let run = controls.update(Message::Confirm, true, &store).unwrap();
         let command = rx.recv().await.unwrap();
+        assert_eq!(run.id, command.id);
         assert!(command.id.0 > u64::MAX / 2);
         assert!(matches!(command.cmd, Command::ComposeUp(_, _)));
         assert!(controls.pending.is_some());
+        assert!(controls.has_output);
+        assert!(store.take_command_output(command.id).is_some());
 
-        let store = Store::new(Default::default());
         store.apply(BackendEvent::CommandDone(command.id, Ok(())));
         assert_eq!(
             controls.refresh(&store),
@@ -644,6 +693,7 @@ mod tests {
     #[tokio::test]
     async fn recreate_service_confirms_dispatches_single_service_and_focuses_it() {
         let (mut controls, mut rx) = controls();
+        let store = Store::new(Default::default());
         controls.saved();
         assert!(matches!(controls.status, Status::Success { .. }));
         controls.save_failed("changed on disk".into());
@@ -652,14 +702,14 @@ mod tests {
             Status::Error { detail, .. } if detail == "changed on disk"
         ));
 
-        controls.update(Message::Recreate("redis".into()), false);
+        controls.update(Message::Recreate("redis".into()), false, &store);
         assert!(controls.confirmation.is_none());
-        controls.update(Message::Recreate("redis".into()), true);
+        controls.update(Message::Recreate("redis".into()), true, &store);
         assert_eq!(
             controls.confirmation,
             Some(Intent::Recreate("redis".into()))
         );
-        controls.update(Message::Confirm, true);
+        controls.update(Message::Confirm, true, &store);
         let command = rx.recv().await.unwrap();
         assert_eq!(
             command.cmd,
@@ -672,7 +722,6 @@ mod tests {
                 vec!["redis".into()]
             )
         );
-        let store = Store::new(Default::default());
         store.apply(BackendEvent::CommandDone(command.id, Ok(())));
         assert_eq!(
             controls.refresh(&store),
@@ -687,20 +736,20 @@ mod tests {
     #[tokio::test]
     async fn down_requires_exact_project_name_and_results_refresh_busy_state() {
         let (mut controls, mut rx) = controls();
-        controls.update(Message::Down, true);
-        controls.update(Message::Confirm, true);
+        let store = Store::new(Default::default());
+        controls.update(Message::Down, true, &store);
+        controls.update(Message::Confirm, true, &store);
         assert!(rx.try_recv().is_err());
-        controls.update(Message::TypeProject("dev-stackx".into()), true);
-        controls.update(Message::Confirm, true);
+        controls.update(Message::TypeProject("dev-stackx".into()), true, &store);
+        controls.update(Message::Confirm, true, &store);
         assert!(rx.try_recv().is_err());
-        controls.update(Message::TypeProject("dev-stack".into()), true);
-        controls.update(Message::Confirm, true);
+        controls.update(Message::TypeProject("dev-stack".into()), true, &store);
+        controls.update(Message::Confirm, true, &store);
         let command = rx.recv().await.unwrap();
         assert!(matches!(command.cmd, Command::ComposeDown(_)));
-        controls.update(Message::Up, true);
+        controls.update(Message::Up, true, &store);
         assert!(controls.confirmation.is_none());
 
-        let store = Store::new(Default::default());
         store.apply(BackendEvent::CommandDone(
             command.id,
             Err(BackendError::Failed("compose failed".into())),
@@ -711,13 +760,14 @@ mod tests {
             &controls.status,
             Status::Error { detail, .. } if detail == "failed: compose failed"
         ));
-        controls.update(Message::DismissStatus, true);
+        controls.update(Message::DismissStatus, true, &store);
         assert_eq!(controls.status, Status::Idle);
     }
 
     #[tokio::test]
     async fn remote_controls_dispatch_remote_compose_and_track_saving() {
         let (tx, mut rx) = mpsc::channel(4);
+        let store = Store::new(Default::default());
         let id = ResourceId::new(
             &dockyard_core::BackendId("docker:ssh://rocky".into()),
             dockyard_core::ResourceKind::ComposeProject,
@@ -726,29 +776,28 @@ mod tests {
         let mut controls = Controls::new_remote(id.clone(), "immich".into(), tx);
         controls.saving("compose.yaml");
         assert!(controls.busy());
-        controls.update(Message::Up, true);
+        controls.update(Message::Up, true, &store);
         assert!(controls.confirmation.is_none());
         controls.saved();
         assert!(!controls.busy());
         assert!(controls.just_saved);
 
-        controls.update(Message::Recreate("redis".into()), true);
-        controls.update(Message::Confirm, true);
+        controls.update(Message::Recreate("redis".into()), true, &store);
+        controls.update(Message::Confirm, true, &store);
         let cmd = rx.recv().await.unwrap();
         assert_eq!(
             cmd.cmd,
             Command::RemoteCompose(id.clone(), RemoteComposeAction::Recreate("redis".into()))
         );
-        let store = Store::new(Default::default());
         store.apply(BackendEvent::CommandDone(cmd.id, Ok(())));
         assert_eq!(
             controls.refresh(&store),
             Some(Focus::Service("immich".into(), "redis".into()))
         );
 
-        controls.update(Message::Down, true);
-        controls.update(Message::TypeProject("immich".into()), true);
-        controls.update(Message::Confirm, true);
+        controls.update(Message::Down, true, &store);
+        controls.update(Message::TypeProject("immich".into()), true, &store);
+        controls.update(Message::Confirm, true, &store);
         let cmd = rx.recv().await.unwrap();
         assert_eq!(
             cmd.cmd,

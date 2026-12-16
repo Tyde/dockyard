@@ -1,7 +1,8 @@
 use crate::{
-    T, color, compose, diagnostics, editor, font_code_medium, font_ui_medium, font_ui_semibold,
-    ghost_button_style, h_divider, inspector, lifecycle, logs, menu, primary_button_style,
-    problems, remote, search, secondary_button_style, terminal, tooltip_box, tree, v_divider,
+    T, color, compose, compose_output, diagnostics, editor, font_code_medium, font_ui_medium,
+    font_ui_semibold, ghost_button_style, h_divider, inspector, lifecycle, logs, menu,
+    primary_button_style, problems, remote, search, secondary_button_style, terminal, tooltip_box,
+    tree, v_divider,
 };
 use dockyard_core::{
     BackendId, ConnState, ExecSessionId, Health, ResourceId, ResourceKind, Store, StoreChange,
@@ -97,10 +98,17 @@ pub struct ComposeActions {
 
 pub type SaveFn = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
+pub struct LocalFile {
+    pub name: String,
+    pub source: String,
+    pub save: Option<SaveFn>,
+}
+
 pub struct LocalCompose {
     pub name: String,
     pub source: String,
     pub save: Option<SaveFn>,
+    pub extra_files: Vec<LocalFile>,
 }
 
 #[derive(Clone)]
@@ -114,6 +122,7 @@ enum Workspace {
         fake: bool,
         actions: Option<ComposeActions>,
         save: Option<SaveFn>,
+        extra_files: Vec<(String, Arc<str>, Option<SaveFn>)>,
     },
 }
 
@@ -137,6 +146,11 @@ pub fn run_compose(
             fake: docker.fake,
             actions,
             save: file.save,
+            extra_files: file
+                .extra_files
+                .into_iter()
+                .map(|f| (f.name, f.source.into(), f.save))
+                .collect(),
         }),
         Some(docker),
     )
@@ -224,9 +238,10 @@ struct Shell {
     editor: Option<editor::Editor>,
     remote: Option<remote::Preview>,
     fake: bool,
-    save: Option<SaveFn>,
+    saves: Vec<Option<SaveFn>>,
     save_error: Option<String>,
     controls: Option<compose::Controls>,
+    compose_output: compose_output::Console,
     terminals: Option<terminal::Tabs>,
     lifecycle: Option<lifecycle::Controls>,
     endpoint: Option<String>,
@@ -246,6 +261,7 @@ struct Shell {
     show_inspector: bool,
     show_logs: bool,
     show_problems: bool,
+    show_compose_output: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -263,6 +279,7 @@ enum Message {
     ShowDiff(Option<ResourceId>),
     Save,
     Compose(compose::Message),
+    ComposeOutput(compose_output::Message),
     Lifecycle(lifecycle::Message),
     Terminal(terminal::Message),
     Tree(tree::Message),
@@ -271,6 +288,8 @@ enum Message {
     Tool(Tool),
     Problems(problems::Message),
     ShowLogsTab,
+    ShowComposeOutputTab,
+    CloseComposeOutputTab,
     ShowTerminalTab(ExecSessionId),
     Search(search::Message),
     OpenSearch,
@@ -323,7 +342,11 @@ impl Shell {
                         break;
                     }
                     Some(StoreChange::Stats(_)) => stats = true,
-                    Some(StoreChange::Exec(_) | StoreChange::CommandDone(_)) => {}
+                    Some(
+                        StoreChange::Exec(_)
+                        | StoreChange::CommandOutput(_)
+                        | StoreChange::CommandDone(_),
+                    ) => {}
                     Some(StoreChange::Logs(_)) => logs = true,
                     Some(StoreChange::Lifecycle(_)) => {
                         resources = true;
@@ -352,11 +375,11 @@ impl Shell {
                 rx,
             ))
         });
-        let (editor, yaml, fake, actions, save) = match workspace {
+        let (editor, yaml, fake, actions, saves) = match workspace {
             Some(Workspace::Examples(providers, actions)) => {
                 let mut editor = editor::Editor::examples(providers);
                 let yaml = editor.start_yaml();
-                (Some(editor), yaml, true, actions, None)
+                (Some(editor), yaml, true, actions, Vec::new())
             }
             Some(Workspace::Compose {
                 name,
@@ -365,14 +388,23 @@ impl Shell {
                 fake,
                 actions,
                 save,
-            }) => (
-                Some(editor::Editor::compose(&name, &source, providers)),
-                Task::none(),
-                fake,
-                actions,
-                save,
-            ),
-            None | Some(Workspace::Remote(_)) => (None, Task::none(), false, None, None),
+                extra_files,
+            }) => {
+                let mut files = vec![(name, source.to_string())];
+                let mut saves = vec![save];
+                for (extra_name, extra_src, extra_save) in extra_files {
+                    files.push((extra_name, extra_src.to_string()));
+                    saves.push(extra_save);
+                }
+                (
+                    Some(editor::Editor::compose_files(files, providers)),
+                    Task::none(),
+                    fake,
+                    actions,
+                    saves,
+                )
+            }
+            None | Some(Workspace::Remote(_)) => (None, Task::none(), false, None, Vec::new()),
         };
         (
             Self {
@@ -381,7 +413,7 @@ impl Shell {
                 editor,
                 remote,
                 fake,
-                save,
+                saves,
                 save_error: None,
                 endpoint: docker
                     .as_ref()
@@ -390,6 +422,7 @@ impl Shell {
                 terminals: docker.clone().map(terminal::Tabs::new),
                 lifecycle: docker.map(lifecycle::Controls::new),
                 controls: actions.map(|a| compose::Controls::new(a.project, a.commands, fake)),
+                compose_output: Default::default(),
                 focus_target: None,
                 tree: Default::default(),
                 diagnostics: Default::default(),
@@ -406,6 +439,7 @@ impl Shell {
                 show_inspector: true,
                 show_logs: true,
                 show_problems: false,
+                show_compose_output: false,
             },
             Task::batch([
                 Task::done(Message::Refresh {
@@ -433,15 +467,21 @@ impl Shell {
         })
     }
     fn active_compose_dirty(&self) -> bool {
-        self.editor.as_ref().is_some_and(editor::Editor::dirty)
+        self.editor.as_ref().is_some_and(editor::Editor::any_dirty)
             || self.remote.as_ref().is_some_and(remote::Preview::any_dirty)
     }
     fn active_save_dirty(&self) -> bool {
-        self.editor.as_ref().is_some_and(editor::Editor::dirty)
+        self.editor
+            .as_ref()
+            .is_some_and(editor::Editor::active_dirty)
             || self
                 .remote
                 .as_ref()
                 .is_some_and(remote::Preview::active_dirty)
+    }
+    fn active_local_save(&self) -> Option<&SaveFn> {
+        let active = self.editor.as_ref()?.active_tab();
+        self.saves.get(active)?.as_ref()
     }
     fn actions_enabled(&self) -> bool {
         matches!(
@@ -471,13 +511,25 @@ impl Shell {
             && (self.editor.is_some() || self.remote.as_ref().is_some_and(remote::Preview::visible))
     }
 
+    fn open_panel(&mut self, panel: tree::Panel) {
+        if self.tree.set_panel(panel) {
+            self.tree
+                .refresh(&self.store, &self.backend, &self.diagnostics);
+        }
+    }
+
+    fn reveal_resource(&mut self, id: &ResourceId) {
+        self.open_panel(tree::Panel::for_kind(id.kind));
+        self.tree.reveal(id);
+    }
+
     fn select(&mut self, id: ResourceId, reveal: bool) -> Task<Message> {
         if self.store.get(&id).is_none() {
             return Task::none();
         }
         self.dismiss_editor_hover();
         if reveal {
-            self.tree.reveal(&id);
+            self.reveal_resource(&id);
         }
         let task = if let Some(remote) = &mut self.remote {
             remote.select(&self.store, &id).map(Message::Remote)
@@ -504,13 +556,16 @@ impl Shell {
             .as_ref()
             .map(editor::Editor::tab_names)
             .unwrap_or_default();
-        let dirty = self.editor.as_ref().is_some_and(editor::Editor::dirty);
+        let dirty = self
+            .editor
+            .as_ref()
+            .is_some_and(editor::Editor::active_dirty);
         let busy = self
             .active_compose_controls()
             .is_some_and(compose::Controls::busy);
         search::Context {
             editor_tabs,
-            can_save: (self.save.is_some() && dirty && !busy)
+            can_save: (self.active_local_save().is_some() && dirty && !busy)
                 || self
                     .remote
                     .as_ref()
@@ -534,6 +589,7 @@ impl Shell {
                     .remote
                     .as_ref()
                     .is_some_and(remote::Preview::has_diff_context),
+            has_compose_output: self.compose_output.has_run(),
         }
     }
 
@@ -602,6 +658,9 @@ impl Shell {
                 search::QuickAction::ToggleInspector => self.update(Message::Tool(Tool::Inspector)),
                 search::QuickAction::ToggleLogs => self.update(Message::Tool(Tool::Logs)),
                 search::QuickAction::ToggleProblems => self.update(Message::Tool(Tool::Problems)),
+                search::QuickAction::ShowComposeOutput => {
+                    self.update(Message::ShowComposeOutputTab)
+                }
                 search::QuickAction::ComposeUp => {
                     self.update(Message::Compose(compose::Message::Up))
                 }
@@ -1014,6 +1073,7 @@ impl Shell {
                 self.logs.select(&self.store, Some(&id));
                 self.show_logs = true;
                 self.show_problems = false;
+                self.show_compose_output = false;
                 Task::none()
             }
             menu::ContextAction::ShowDefinition(id) => self.update(Message::ShowDefinition(id)),
@@ -1048,13 +1108,14 @@ impl Shell {
         {
             return;
         }
-        if let (Some(save), Some(editor)) = (&self.save, &mut self.editor) {
-            if !editor.dirty() {
+        if let (Some(save), Some(editor)) = (self.active_local_save().cloned(), &mut self.editor) {
+            let active = editor.active_tab();
+            if !editor.active_dirty() {
                 return;
             }
-            match save(editor.text()) {
+            match save(editor.active_text()) {
                 Ok(()) => {
-                    editor.mark_saved();
+                    editor.mark_tab_saved(active);
                     editor.refresh(&self.store, &self.backend);
                     self.save_error = None;
                     if let Some(controls) = &mut self.controls {
@@ -1104,6 +1165,7 @@ impl Shell {
                     self.show_tree = true;
                     self.show_logs = true;
                     self.show_problems = false;
+                    self.show_compose_output = false;
                     if let Some(tabs) = &mut self.terminals {
                         tabs.show_logs();
                     }
@@ -1113,6 +1175,7 @@ impl Shell {
             Message::Logs(logs::Message::Problems) => {
                 self.show_problems = true;
                 self.show_logs = true;
+                self.show_compose_output = false;
             }
             Message::Problems(problems::Message::Open(problems::Target::Container(id))) => {
                 self.show_inspector = true;
@@ -1142,6 +1205,7 @@ impl Shell {
                     if matches!(msg, terminal::Message::Open(..)) {
                         self.show_logs = true;
                         self.show_problems = false;
+                        self.show_compose_output = false;
                     }
                     tabs.update(msg, &self.store, self.selected.as_ref(), enabled);
                 }
@@ -1154,14 +1218,51 @@ impl Shell {
             }
             Message::Save => self.save_compose(),
             Message::Compose(compose::Message::Save) => self.save_compose(),
+            Message::Compose(compose::Message::ShowOutput) => {
+                return self.update(Message::ShowComposeOutputTab);
+            }
             Message::Compose(msg) => {
                 self.focus_target = None;
                 let enabled = self.actions_enabled();
-                if let Some(controls) = &mut self.controls {
-                    controls.update(msg, enabled);
+                let run = if let Some(controls) = &mut self.controls {
+                    controls.update(msg, enabled, &self.store)
                 } else if let Some(remote) = &mut self.remote {
-                    remote.update_controls(msg, enabled);
+                    remote.update_controls(msg, enabled, &self.store)
+                } else {
+                    None
+                };
+                if let Some(run) = run {
+                    let task = self.compose_output.start(&self.store, run);
+                    self.show_logs = true;
+                    self.show_problems = false;
+                    self.show_compose_output = true;
+                    if let Some(tabs) = &mut self.terminals {
+                        tabs.show_logs();
+                    }
+                    return task.map(Message::ComposeOutput);
                 }
+            }
+            Message::ComposeOutput(msg) => {
+                let (action, task) = self.compose_output.update(msg);
+                match action {
+                    Some(compose_output::Action::Copy(text)) => {
+                        self.copied = Some(("compose output".into(), std::time::Instant::now()));
+                        return Task::batch([
+                            clipboard::write(text),
+                            task.map(Message::ComposeOutput),
+                        ]);
+                    }
+                    Some(compose_output::Action::ShowLogs) => {
+                        self.show_compose_output = false;
+                        self.show_logs = true;
+                        self.show_problems = false;
+                        if let Some(tabs) = &mut self.terminals {
+                            tabs.show_logs();
+                        }
+                    }
+                    None => {}
+                }
+                return task.map(Message::ComposeOutput);
             }
             Message::Refresh {
                 resources,
@@ -1180,6 +1281,16 @@ impl Shell {
                     && let Some(focus) = controls.refresh(&self.store)
                 {
                     self.focus_target = Some(focus);
+                }
+                let (finished, output_task) = self.compose_output.refresh(&self.store);
+                if finished == Some(compose_output::RunState::Failed) {
+                    self.compose_output.reopen_tab();
+                    self.show_logs = true;
+                    self.show_problems = false;
+                    self.show_compose_output = true;
+                    if let Some(tabs) = &mut self.terminals {
+                        tabs.show_logs();
+                    }
                 }
                 // Memory pressure depends on stats, so stats-only changes recompute findings and
                 // rebuild the tree only when a finding changed. With the editor enabled, stats
@@ -1220,7 +1331,9 @@ impl Shell {
                     select_task = self.select(id, true);
                     self.show_logs = true;
                     self.show_problems = false;
-                    if let Some(tabs) = &mut self.terminals {
+                    if !self.show_compose_output
+                        && let Some(tabs) = &mut self.terminals
+                    {
                         tabs.show_logs();
                     }
                 }
@@ -1264,7 +1377,7 @@ impl Shell {
                 if resources || logs {
                     self.logs.refresh(&self.store, &self.backend)
                 }
-                return select_task;
+                return Task::batch([select_task, output_task.map(Message::ComposeOutput)]);
             }
             Message::Remote(msg) => {
                 if let Some(remote) = &mut self.remote {
@@ -1278,7 +1391,7 @@ impl Shell {
             Message::Editor(editor::Message::Inspect(id)) => {
                 self.dismiss_editor_hover();
                 if self.store.get(&id).is_some() {
-                    self.tree.reveal(&id);
+                    self.reveal_resource(&id);
                     self.tree.set_selected(Some(&id));
                     if matches!(
                         id.kind,
@@ -1341,7 +1454,13 @@ impl Shell {
                         id.kind,
                         ResourceKind::ComposeProject | ResourceKind::ComposeService
                     );
-                    return self.select(id, false);
+                    let select_task = self.select(id.clone(), false);
+                    if id.kind == ResourceKind::Container
+                        && let Some(task) = self.jump_to_definition(&id)
+                    {
+                        return Task::batch([select_task, task]);
+                    }
+                    return select_task;
                 }
                 Some(tree::Action::Open(id)) => {
                     let select_task = self.select(id.clone(), false);
@@ -1371,7 +1490,7 @@ impl Shell {
                 Some(logs::Action::ClearScope) => return self.update(Message::All),
                 Some(logs::Action::Inspect(id)) => {
                     if self.store.get(&id).is_some() {
-                        self.tree.reveal(&id);
+                        self.reveal_resource(&id);
                         self.tree.set_selected(Some(&id));
                         self.selected = Some(id);
                         self.labels_expanded = false;
@@ -1516,17 +1635,39 @@ impl Shell {
                 self.logs.select(&self.store, None);
                 self.show_logs = true;
                 self.show_problems = false;
+                self.show_compose_output = false;
             }
             Message::ShowLogsTab => {
                 self.show_problems = false;
                 self.show_logs = true;
+                self.show_compose_output = false;
                 if let Some(tabs) = &mut self.terminals {
                     tabs.show_logs();
                 }
             }
+            Message::ShowComposeOutputTab => {
+                if self.compose_output.has_run() {
+                    self.compose_output.reopen_tab();
+                    self.show_problems = false;
+                    self.show_logs = true;
+                    self.show_compose_output = true;
+                    if let Some(tabs) = &mut self.terminals {
+                        tabs.show_logs();
+                    }
+                    return self
+                        .compose_output
+                        .snap_to_bottom()
+                        .map(Message::ComposeOutput);
+                }
+            }
+            Message::CloseComposeOutputTab => {
+                self.compose_output.dismiss_tab();
+                self.show_compose_output = false;
+            }
             Message::ShowTerminalTab(id) => {
                 self.show_problems = false;
                 self.show_logs = true;
+                self.show_compose_output = false;
                 if let Some(tabs) = &mut self.terminals {
                     tabs.update(
                         terminal::Message::Select(Some(id)),
@@ -1536,7 +1677,17 @@ impl Shell {
                     );
                 }
             }
-            Message::Tool(Tool::Services) => self.show_tree = !self.show_tree,
+            Message::Tool(
+                tool @ (Tool::Services | Tool::Images | Tool::Volumes | Tool::Networks),
+            ) => {
+                let panel = tool.panel().expect("panel tool");
+                if self.show_tree && self.tree.panel() == panel {
+                    self.show_tree = false;
+                } else {
+                    self.show_tree = true;
+                    self.open_panel(panel);
+                }
+            }
             Message::Tool(Tool::Inspector) => {
                 if self.compact() {
                     self.prefer_inspector = !self.prefer_inspector;
@@ -1547,10 +1698,14 @@ impl Shell {
             Message::Tool(Tool::Problems) => {
                 self.show_problems = !(self.show_problems && self.show_logs);
                 self.show_logs = self.show_problems;
+                if self.show_problems {
+                    self.show_compose_output = false;
+                }
             }
             Message::Tool(Tool::Logs) => {
-                let was_problems = std::mem::take(&mut self.show_problems);
-                self.show_logs = was_problems
+                let was_other = std::mem::take(&mut self.show_problems)
+                    || std::mem::take(&mut self.show_compose_output);
+                self.show_logs = was_other
                     || !self.show_logs
                     || self
                         .terminals
@@ -1560,10 +1715,37 @@ impl Shell {
                     tabs.show_logs();
                 }
             }
+            Message::Tool(Tool::ComposeOutput) => {
+                let showing_shell = self
+                    .terminals
+                    .as_ref()
+                    .is_some_and(terminal::Tabs::showing_shell);
+                if self.show_logs
+                    && !self.show_problems
+                    && !showing_shell
+                    && self.show_compose_output
+                    && self.compose_output.tab_open()
+                {
+                    self.show_logs = false;
+                } else if self.compose_output.has_run() {
+                    self.compose_output.reopen_tab();
+                    self.show_problems = false;
+                    self.show_logs = true;
+                    self.show_compose_output = true;
+                    if let Some(tabs) = &mut self.terminals {
+                        tabs.show_logs();
+                    }
+                    return self
+                        .compose_output
+                        .snap_to_bottom()
+                        .map(Message::ComposeOutput);
+                }
+            }
             Message::Tool(Tool::Terminal) => {
-                let was_problems = std::mem::take(&mut self.show_problems);
+                let was_other = std::mem::take(&mut self.show_problems)
+                    || std::mem::take(&mut self.show_compose_output);
                 if let Some(tabs) = &mut self.terminals {
-                    self.show_logs = was_problems || !self.show_logs || !tabs.showing_shell();
+                    self.show_logs = was_other || !self.show_logs || !tabs.showing_shell();
                     if !tabs.showing_shell() {
                         tabs.update(
                             terminal::Message::Select(tabs.last()),
@@ -1573,10 +1755,6 @@ impl Shell {
                         );
                     }
                 }
-            }
-            Message::Tool(Tool::Folder(kind)) => {
-                self.show_tree = true;
-                self.tree.focus_kind(kind);
             }
         }
         if let Some(controls) = &mut self.lifecycle {
@@ -1663,7 +1841,8 @@ impl Shell {
         let active_controls = self.active_compose_controls();
         let compose_dirty = self.active_compose_dirty();
         let save_dirty = self.active_save_dirty();
-        let can_save = self.save.is_some()
+        let local_can_save = self.active_local_save().is_some();
+        let can_save = local_can_save
             || self
                 .remote
                 .as_ref()
@@ -1700,7 +1879,7 @@ impl Shell {
             } else {
                 "Undo Compose edits to run"
             }
-        } else if self.save.is_some()
+        } else if local_can_save
             || self.fake
             || self.lifecycle.is_some()
             || self.remote.as_ref().is_some_and(remote::Preview::visible)
@@ -1730,7 +1909,7 @@ impl Shell {
                 ))
             }),
             compose_controls,
-            (active_controls.is_none() && self.save.is_some()).then(|| {
+            (active_controls.is_none() && local_can_save).then(|| {
                 let style = if save_dirty {
                     primary_button_style
                 } else {
@@ -1798,15 +1977,20 @@ impl Shell {
         } else {
             "Ctrl+"
         };
+        let left_active = |panel: tree::Panel| self.show_tree && self.tree.panel() == panel;
         let strip = column![
             tool(
                 Tool::Services,
                 format!("Services ({mod_key}1)"),
-                self.show_tree
+                left_active(tree::Panel::Services)
             ),
-            tool(Tool::Folder(ResourceKind::Image), "Images", false),
-            tool(Tool::Folder(ResourceKind::Volume), "Volumes", false),
-            tool(Tool::Folder(ResourceKind::Network), "Networks", false),
+            tool(Tool::Images, "Images", left_active(tree::Panel::Images)),
+            tool(Tool::Volumes, "Volumes", left_active(tree::Panel::Volumes)),
+            tool(
+                Tool::Networks,
+                "Networks",
+                left_active(tree::Panel::Networks)
+            ),
             Space::new().height(Fill),
             self.terminals
                 .as_ref()
@@ -1816,10 +2000,22 @@ impl Shell {
                     "Terminal",
                     self.show_logs && showing_shell && !self.show_problems
                 )),
+            self.compose_output.has_run().then(|| tool(
+                Tool::ComposeOutput,
+                "Compose Output",
+                self.show_logs
+                    && self.show_compose_output
+                    && self.compose_output.tab_open()
+                    && !showing_shell
+                    && !self.show_problems
+            )),
             tool(
                 Tool::Logs,
                 format!("Logs ({mod_key}4)"),
-                self.show_logs && !showing_shell && !self.show_problems
+                self.show_logs
+                    && !showing_shell
+                    && !self.show_problems
+                    && !(self.show_compose_output && self.compose_output.tab_open())
             ),
             tool(
                 Tool::Problems,
@@ -2097,7 +2293,10 @@ impl Shell {
         showing_shell: bool,
     ) -> Element<'a, Message> {
         let count = problems::count(problem_rows);
-        let logs_active = !self.show_problems && !showing_shell;
+        let compose_open = self.compose_output.tab_open();
+        let compose_active =
+            !self.show_problems && !showing_shell && self.show_compose_output && compose_open;
+        let logs_active = !self.show_problems && !showing_shell && !compose_active;
         let problems_active = self.show_problems;
 
         let mut tabs = row![bottom_tab(
@@ -2106,6 +2305,47 @@ impl Shell {
             Message::ShowLogsTab,
         )]
         .align_y(Center);
+
+        if compose_open && let Some((label, run_state)) = self.compose_output.tab_label() {
+            let (glyph, tint) = match run_state {
+                compose_output::RunState::Running => ("●", T.status.warn),
+                compose_output::RunState::Succeeded => ("\u{2713}", T.status.ok),
+                compose_output::RunState::Failed => ("\u{2717}", T.text.error),
+            };
+            let select_btn = button(
+                container(
+                    row![
+                        text(glyph).size(T.fonts.log_size).color(color(tint)),
+                        text(label).size(T.fonts.ui_size),
+                    ]
+                    .spacing(U)
+                    .align_y(Center),
+                )
+                .padding([0., U * 2.5])
+                .center_y(T.sizes.panel_header - U / 2.),
+            )
+            .padding(0)
+            .style(editor::tab_style(compose_active))
+            .on_press(Message::ShowComposeOutputTab);
+            let close_btn = button(text("×").size(T.fonts.ui_size))
+                .padding([U / 2., U * 1.5])
+                .style(ghost_button_style(false))
+                .on_press(Message::CloseComposeOutputTab);
+            tabs = tabs.push(
+                container(column![
+                    row![select_btn, close_btn].align_y(Center),
+                    editor::tab_underline(compose_active),
+                ])
+                .width(iced::Length::Shrink)
+                .style(move |_| {
+                    container::Style::default().background(color(if compose_active {
+                        T.bg.editor
+                    } else {
+                        T.bg.panel
+                    }))
+                }),
+            );
+        }
 
         if let Some(terminals) = &self.terminals {
             for (id, name, active) in terminals.tab_entries() {
@@ -2178,6 +2418,10 @@ impl Shell {
             .width(Fill)
             .align_y(Center)
             .into()
+        } else if compose_active {
+            self.compose_output
+                .toolbar_controls()
+                .map(Message::ComposeOutput)
         } else {
             self.logs.toolbar_controls().map(Message::Logs)
         };
@@ -2201,6 +2445,8 @@ impl Shell {
                 .and_then(terminal::Tabs::active_body)
         {
             term_body.map(Message::Terminal)
+        } else if compose_active {
+            self.compose_output.body_view().map(Message::ComposeOutput)
         } else {
             self.logs.body_view().map(Message::Logs)
         };
@@ -2297,11 +2543,26 @@ fn panel(_: &iced::Theme) -> container::Style {
 #[derive(Debug, Clone, Copy)]
 enum Tool {
     Services,
+    Images,
+    Volumes,
+    Networks,
     Inspector,
-    Folder(ResourceKind),
     Terminal,
+    ComposeOutput,
     Logs,
     Problems,
+}
+
+impl Tool {
+    fn panel(self) -> Option<tree::Panel> {
+        match self {
+            Self::Services => Some(tree::Panel::Services),
+            Self::Images => Some(tree::Panel::Images),
+            Self::Volumes => Some(tree::Panel::Volumes),
+            Self::Networks => Some(tree::Panel::Networks),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) fn tool_style(active: bool) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
@@ -2425,6 +2686,15 @@ impl canvas::Program<Message> for ToolIcon {
                     b.line_to(p(4.5, 10.));
                     line(b, 8., 10.5, 11.5, 10.5);
                 }
+                Tool::ComposeOutput => {
+                    b.move_to(p(2.5, 3.));
+                    b.line_to(p(6., 5.5));
+                    b.line_to(p(2.5, 8.));
+                    b.close();
+                    line(b, 8.5, 5.5, 14., 5.5);
+                    line(b, 2.5, 10.5, 14., 10.5);
+                    line(b, 2.5, 13.5, 11., 13.5);
+                }
                 Tool::Logs => {
                     for (i, x) in [14., 14., 11., 8.].into_iter().enumerate() {
                         let y = 3. + 3. * i as f32;
@@ -2437,7 +2707,7 @@ impl canvas::Program<Message> for ToolIcon {
                     line(b, 8., 4.5, 8., 9.);
                     line(b, 8., 11.5, 8., 12.);
                 }
-                Tool::Folder(ResourceKind::Image) => {
+                Tool::Images => {
                     b.move_to(p(8., 1.));
                     for (x, y) in [(14., 4.), (14., 12.), (8., 15.), (2., 12.), (2., 4.)] {
                         b.line_to(p(x, y))
@@ -2447,7 +2717,7 @@ impl canvas::Program<Message> for ToolIcon {
                     b.line_to(p(14., 4.));
                     line(b, 8., 7., 8., 15.);
                 }
-                Tool::Folder(ResourceKind::Volume) => {
+                Tool::Volumes => {
                     for y in [3., 8., 13.] {
                         b.move_to(p(2., y));
                         b.bezier_curve_to(p(2., y + 3.), p(14., y + 3.), p(14., y));
@@ -2458,7 +2728,7 @@ impl canvas::Program<Message> for ToolIcon {
                         line(b, x, 3., x, 13.);
                     }
                 }
-                Tool::Folder(_) => {
+                Tool::Networks => {
                     for (x, y) in [(8., 3.), (3., 13.), (13., 13.)] {
                         b.move_to(p(x + 1.5, y));
                         b.circle(p(x, y), bounds.width * 1.5 / 16.);
@@ -2513,6 +2783,7 @@ mod tests {
                 },
             }),
             save: None,
+            extra_files: Vec::new(),
         };
         let (mut shell, _) = Shell::boot(store.clone(), backend.id(), Some(workspace), None);
         assert!(!shell.actions_enabled());
@@ -2595,6 +2866,7 @@ mod tests {
                 },
             }),
             save: Some(save),
+            extra_files: Vec::new(),
         };
         let (mut shell, _) = Shell::boot(store.clone(), backend.id(), Some(workspace), None);
         let redis_container = backend
@@ -2695,6 +2967,165 @@ mod tests {
     }
 
     #[test]
+    fn left_strip_panels_switch_toggle_and_show_only_their_rows() {
+        let store = Store::new(Default::default());
+        let backend = FakeBackend::mockup(Default::default()).remove(0);
+        for snapshot in &backend.data().resources {
+            store.apply(BackendEvent::Upsert(snapshot.clone()));
+        }
+        let (mut shell, _) = Shell::boot(
+            store.clone(),
+            backend.id(),
+            Some(Workspace::Examples(vec![], None)),
+            None,
+        );
+        let _ = shell.update(Message::Refresh {
+            resources: true,
+            logs: false,
+            stats: false,
+        });
+        let project = store
+            .by_kind(&backend.id(), ResourceKind::ComposeProject)
+            .into_iter()
+            .next()
+            .unwrap();
+        let image = store
+            .by_kind(&backend.id(), ResourceKind::Image)
+            .into_iter()
+            .next()
+            .unwrap();
+        let volume = store
+            .by_kind(&backend.id(), ResourceKind::Volume)
+            .into_iter()
+            .next()
+            .unwrap();
+        let network = store
+            .by_kind(&backend.id(), ResourceKind::Network)
+            .into_iter()
+            .next()
+            .unwrap();
+
+        assert!(shell.show_tree);
+        assert_eq!(shell.tree.panel(), tree::Panel::Services);
+        assert_eq!(shell.tree.panel().title(), "Services");
+        assert!(shell.tree.contains(&project));
+        assert!(!shell.tree.contains(&image));
+        assert!(!shell.tree.contains(&volume));
+        assert!(!shell.tree.contains(&network));
+
+        for (tool, panel, id) in [
+            (Tool::Images, tree::Panel::Images, &image),
+            (Tool::Volumes, tree::Panel::Volumes, &volume),
+            (Tool::Networks, tree::Panel::Networks, &network),
+        ] {
+            let _ = shell.update(Message::Tool(tool));
+            assert!(shell.show_tree);
+            assert_eq!(shell.tree.panel(), panel);
+            assert_eq!(shell.tree.panel().title(), panel.title());
+            assert!(shell.tree.contains(id));
+            assert!(!shell.tree.contains(&project));
+        }
+
+        // Switching back to Services swaps the single left panel slot.
+        let _ = shell.update(Message::Tool(Tool::Services));
+        assert!(shell.show_tree);
+        assert_eq!(shell.tree.panel(), tree::Panel::Services);
+        assert!(shell.tree.contains(&project));
+        assert!(!shell.tree.contains(&image));
+
+        // Clicking the active icon closes the left panel; another icon reopens it.
+        let _ = shell.update(Message::Tool(Tool::Services));
+        assert!(!shell.show_tree);
+        let _ = shell.update(Message::Tool(Tool::Networks));
+        assert!(shell.show_tree);
+        assert_eq!(shell.tree.panel(), tree::Panel::Networks);
+        let _ = shell.update(Message::Tool(Tool::Networks));
+        assert!(!shell.show_tree);
+    }
+
+    #[test]
+    fn navigating_to_resources_opens_their_dedicated_left_panel() {
+        let store = Store::new(Default::default());
+        let backend = FakeBackend::mockup(Default::default()).remove(0);
+        for snapshot in &backend.data().resources {
+            store.apply(BackendEvent::Upsert(snapshot.clone()));
+        }
+        let (mut shell, _) = Shell::boot(
+            store.clone(),
+            backend.id(),
+            Some(Workspace::Examples(vec![], None)),
+            None,
+        );
+        let _ = shell.update(Message::Refresh {
+            resources: true,
+            logs: false,
+            stats: false,
+        });
+        let find = |kind, name: &str| {
+            store
+                .by_kind(&backend.id(), kind)
+                .into_iter()
+                .find(|id| store.get(id).is_some_and(|s| s.name == name))
+                .unwrap()
+        };
+        let container = find(ResourceKind::Container, "dev-stack-redis-1");
+        let image = find(ResourceKind::Image, "redis:7.4");
+        let volume = find(ResourceKind::Volume, "buildcache");
+        let network = find(ResourceKind::Network, "bridge");
+
+        for (id, panel) in [
+            (&container, tree::Panel::Services),
+            (&image, tree::Panel::Images),
+            (&volume, tree::Panel::Volumes),
+            (&network, tree::Panel::Networks),
+        ] {
+            shell.show_tree = true;
+            shell.open_panel(tree::Panel::Services);
+            let _ = shell.update(Message::Navigate(id.clone()));
+            assert_eq!(shell.tree.panel(), panel);
+            assert!(shell.show_tree);
+            assert!(shell.tree.contains(id));
+            assert_eq!(shell.selected.as_ref(), Some(id));
+        }
+
+        for (query, id, panel) in [
+            ("image redis:7.4", &image, tree::Panel::Images),
+            ("volume buildcache", &volume, tree::Panel::Volumes),
+            ("network bridge", &network, tree::Panel::Networks),
+        ] {
+            shell.show_tree = false;
+            shell.open_panel(tree::Panel::Services);
+            let _ = shell.update(Message::OpenSearch);
+            let _ = shell.update(Message::Search(search::Message::Query(query.into())));
+            let _ = shell.update(Message::Search(search::Message::Accept));
+            assert_eq!(shell.tree.panel(), panel);
+            assert!(shell.show_tree);
+            assert!(shell.tree.contains(id));
+            assert_eq!(shell.selected.as_ref(), Some(id));
+        }
+
+        // A status-bar container jump from a resource panel returns to Services.
+        let _ = shell.update(Message::Tool(Tool::Images));
+        assert_eq!(shell.tree.panel(), tree::Panel::Images);
+        let _ = shell.update(Message::NextStatus(0));
+        assert!(shell.show_tree);
+        assert_eq!(shell.tree.panel(), tree::Panel::Services);
+        assert!(shell.tree.contains(shell.selected.as_ref().unwrap()));
+
+        // Remote inspect and Problems selection switch the left panel by kind too.
+        shell.open_panel(tree::Panel::Services);
+        let _ = shell.update(Message::Editor(editor::Message::Inspect(volume.clone())));
+        assert_eq!(shell.tree.panel(), tree::Panel::Volumes);
+        assert!(shell.tree.contains(&volume));
+        let _ = shell.update(Message::Problems(problems::Message::Open(
+            problems::Target::Container(container.clone()),
+        )));
+        assert_eq!(shell.tree.panel(), tree::Panel::Services);
+        assert!(shell.tree.contains(&container));
+        assert_eq!(shell.selected.as_ref(), Some(&container));
+    }
+
+    #[test]
     fn problems_tool_toggles_and_rows_select_containers() {
         let store = Store::new(Default::default());
         let backend = FakeBackend::mockup(Default::default()).remove(0);
@@ -2738,7 +3169,7 @@ mod tests {
     }
 
     #[test]
-    fn double_click_and_show_definition_jump_to_compose_service() {
+    fn click_and_show_definition_jump_to_compose_service() {
         let store = Store::new(Default::default());
         let backend = FakeBackend::mockup(Default::default()).remove(0);
         for snapshot in &backend.data().resources {
@@ -2779,7 +3210,7 @@ mod tests {
         assert!(!shell.prefer_inspector);
         assert_eq!(shell.editor.as_ref().unwrap().active_tab(), 0);
 
-        // Double-click the redis row in Services tree while viewing tab 1.
+        // Clicking a Compose container row in Services jumps to its definition.
         let _ = shell.update(Message::Editor(editor::Message::Select(1)));
         shell.prefer_inspector = true;
         let _ = shell.update(Message::Tree(tree::Message::Filter("redis".into())));
@@ -2789,13 +3220,77 @@ mod tests {
         let redis_idx = (0..20)
             .find(|&i| matches!(shell.tree.update(tree::Message::Select(i)), Some(tree::Action::Select(ref id)) if id == &redis))
             .unwrap();
-        // Reset last_click so the next two clicks simulate a clean double-click.
         let _ = shell.update(Message::Tree(tree::Message::ClearFilter));
         let _ = shell.update(Message::Tree(tree::Message::Select(redis_idx)));
-        assert!(shell.prefer_inspector);
-        let _ = shell.update(Message::Tree(tree::Message::Select(redis_idx)));
         assert!(!shell.prefer_inspector);
+        assert_eq!(shell.selected.as_ref(), Some(&redis));
         assert_eq!(shell.editor.as_ref().unwrap().active_tab(), 0);
+    }
+
+    #[test]
+    fn clicking_project_or_standalone_container_does_not_jump_to_definition() {
+        let store = Store::new(Default::default());
+        let backend = FakeBackend::mockup(Default::default()).remove(0);
+        for snapshot in &backend.data().resources {
+            store.apply(BackendEvent::Upsert(snapshot.clone()));
+        }
+        let standalone = ResourceId::new(&backend.id(), ResourceKind::Container, "standalone");
+        let mut snapshot = backend
+            .data()
+            .resources
+            .iter()
+            .find(|r| r.name == "dev-stack-redis-1")
+            .unwrap()
+            .clone();
+        snapshot.id = standalone.clone();
+        snapshot.name = "standalone".into();
+        snapshot.parent = None;
+        store.apply(BackendEvent::Upsert(snapshot));
+        let (mut shell, _) = Shell::boot(
+            store.clone(),
+            backend.id(),
+            Some(Workspace::Examples(
+                vec![Arc::new(dockyard_compose::DemoServices)],
+                None,
+            )),
+            None,
+        );
+        let _ = shell.update(Message::Refresh {
+            resources: true,
+            logs: false,
+            stats: false,
+        });
+        let _ = shell.update(Message::Editor(editor::Message::Select(1)));
+        assert_eq!(shell.editor.as_ref().unwrap().active_tab(), 1);
+
+        let project_idx = (0..20)
+            .find(|&i| {
+                matches!(
+                    shell.tree.update(tree::Message::Select(i)),
+                    Some(tree::Action::Select(ref id)) if id.kind == ResourceKind::ComposeProject
+                )
+            })
+            .unwrap();
+        let _ = shell.update(Message::Tree(tree::Message::ClearFilter));
+        let _ = shell.update(Message::Tree(tree::Message::Select(project_idx)));
+        assert_eq!(
+            shell.selected.as_ref().map(|id| id.kind),
+            Some(ResourceKind::ComposeProject)
+        );
+        assert_eq!(shell.editor.as_ref().unwrap().active_tab(), 1);
+
+        let standalone_idx = (0..40)
+            .find(|&i| {
+                matches!(
+                    shell.tree.update(tree::Message::Select(i)),
+                    Some(tree::Action::Select(ref id)) if id == &standalone
+                )
+            })
+            .unwrap();
+        let _ = shell.update(Message::Tree(tree::Message::ClearFilter));
+        let _ = shell.update(Message::Tree(tree::Message::Select(standalone_idx)));
+        assert_eq!(shell.selected.as_ref(), Some(&standalone));
+        assert_eq!(shell.editor.as_ref().unwrap().active_tab(), 1);
     }
 
     #[test]
@@ -3168,13 +3663,106 @@ mod tests {
         });
         assert!(shell.actions_enabled());
 
-        // Confirm Recreate redis -> dispatches RemoteCompose.
+        // Confirm Recreate redis -> dispatches RemoteCompose and opens Compose Output tab.
         let _ = shell.update(Message::Compose(compose::Message::Recreate("redis".into())));
         let _ = shell.update(Message::Compose(compose::Message::Confirm));
         let compose_cmd = rx.try_recv().unwrap();
         assert_eq!(
             compose_cmd.cmd,
             Command::RemoteCompose(project, RemoteComposeAction::Recreate("redis".into()))
+        );
+        assert!(shell.compose_output.tab_open());
+        assert!(shell.show_compose_output);
+        assert!(shell.compose_output.is_running());
+
+        store.apply(BackendEvent::CommandOutput(
+            compose_cmd.id,
+            b"[+] Running 1/1\n \xe2\x9c\x94 Container dev-stack-redis-1  Recreated\n".to_vec(),
+        ));
+        store.apply(BackendEvent::CommandDone(compose_cmd.id, Ok(())));
+        let _ = shell.update(Message::Refresh {
+            resources: false,
+            logs: false,
+            stats: false,
+        });
+        assert!(!shell.compose_output.is_running());
+        assert!(shell.show_compose_output);
+        assert!(
+            shell
+                .compose_output
+                .all_text()
+                .contains("dev-stack-redis-1")
+        );
+    }
+
+    #[test]
+    fn compose_output_tab_switches_closes_reopens_and_surfaces_on_failure() {
+        use compose::Message::{Confirm, Up};
+        let store = Store::new(Default::default());
+        let backend = FakeBackend::mockup(Default::default()).remove(0);
+        store.apply(BackendEvent::Connection(
+            backend.id(),
+            backend.data().connection.clone(),
+        ));
+        let (commands, mut rx) = tokio::sync::mpsc::channel(2);
+        let workspace = Workspace::Compose {
+            name: "compose.yaml".into(),
+            source: "name: dev-stack\nservices: {}\n".into(),
+            fake: true,
+            providers: vec![],
+            actions: Some(ComposeActions {
+                commands,
+                endpoint: "Fixture".into(),
+                project: dockyard_core::ProjectRef {
+                    name: "dev-stack".into(),
+                    files: vec![],
+                    workdir: Default::default(),
+                },
+            }),
+            save: None,
+            extra_files: Vec::new(),
+        };
+        let (mut shell, _) = Shell::boot(store.clone(), backend.id(), Some(workspace), None);
+
+        let _ = shell.update(Message::Compose(Up));
+        let _ = shell.update(Message::Compose(Confirm));
+        let cmd = rx.try_recv().unwrap();
+        assert!(shell.compose_output.tab_open());
+        assert!(shell.show_compose_output);
+
+        // Switching to Logs or closing the tab hides Compose output, while ShowOutput reopens it.
+        let _ = shell.update(Message::ShowLogsTab);
+        assert!(!shell.show_compose_output);
+        let _ = shell.update(Message::CloseComposeOutputTab);
+        assert!(!shell.compose_output.tab_open());
+        let _ = shell.update(Message::Compose(compose::Message::ShowOutput));
+        assert!(shell.compose_output.tab_open());
+        assert!(shell.show_compose_output);
+
+        // Even if the user closed the tab while running, a failed command reopens and focuses it.
+        let _ = shell.update(Message::CloseComposeOutputTab);
+        assert!(!shell.compose_output.tab_open());
+        store.apply(BackendEvent::CommandOutput(
+            cmd.id,
+            b"Error response from daemon: port is already allocated\n".to_vec(),
+        ));
+        store.apply(BackendEvent::CommandDone(
+            cmd.id,
+            Err(dockyard_core::BackendError::Failed("port conflict".into())),
+        ));
+        let _ = shell.update(Message::Refresh {
+            resources: false,
+            logs: false,
+            stats: false,
+        });
+        assert!(shell.compose_output.tab_open());
+        assert!(shell.show_compose_output);
+        assert!(shell.show_logs);
+        assert!(
+            shell
+                .compose_output
+                .all_text()
+                .contains("port is already allocated")
         );
     }
 }

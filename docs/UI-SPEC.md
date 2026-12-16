@@ -8,8 +8,15 @@ but with Dockyard's own name and icon. Do not use JetBrains logos or trademarks.
 The sections below this summary describe the target design. Use the Phase 2 checklist in
 [WORKPLAN.md](WORKPLAN.md#phase-2-docker-usability-first) for implementation status.
 
-- Choose an Engine at launch. The toolbar shows the endpoint. The strip toggles Services
-  and output panels and jumps to Images, Volumes and Networks.
+- Choose an Engine at launch. The toolbar shows the endpoint. The left strip opens one left
+  panel at a time: Services (Cmd/Ctrl+1), Images, Volumes and Networks each open their own
+  titled panel with an active icon state. Clicking a different icon switches the single left
+  panel slot; clicking the active icon closes it. Services lists Compose projects, services and
+  standalone containers only (no Images/Volumes/Networks folders). Images, Volumes and Networks
+  list only their own resources with size/driver status and name filtering; status chips and
+  project collapse stay in Services. Navigating to a resource from Search Everywhere, status
+  counts, Problems, log inspect or remote selection switches the left panel to its kind
+  (containers/projects/services → Services). The bottom strip opens output panels.
 - The Services header filters by name or status and expands or collapses Compose projects.
   A single replica appears once under its service name. Clicking it opens the container,
   and searching its full container name still works. Multiple replicas remain expandable.
@@ -31,11 +38,18 @@ The sections below this summary describe the target design. Use the Phase 2 chec
   baseline before writing, and confirmed Up, `Recreate <service>` and Down apply changes on the
   remote host. An explicit local `--compose` file replaces the SSH workspace. Narrow windows
   have a toolbar switch between the editor and inspector.
-- Gutter arrows navigate from Compose files to Services; double-clicking a Compose project,
-  service or container in Services (or choosing "Show in Compose" in the inspector) jumps back to
-  its definition in the open local, demo or remote Compose tab. Compose Save (for live
+- Gutter arrows navigate from Compose files to Services; clicking a container that belongs to a
+  Compose stack, or double-clicking a Compose project or service, in Services (or choosing "Show
+  in Compose" in the inspector) jumps back to its definition in the open local, demo or remote
+  Compose tab. Standalone containers and single clicks on projects or services keep the editor
+  where it is. Compose Save (for live
   `--compose` files, Cmd/Ctrl+S), Up, `Recreate <service>` (when a service or container in the
-  project is selected) and Down are confirmed lifecycle controls. Demo and `--fake` edits stay in
+  project is selected) and Down are confirmed lifecycle controls. Running `Up`, `Recreate <service>`,
+  or `Down` opens a live **Compose** output console tab in the bottom panel (`Compose · <project>`)
+  streaming real-time stdout/stderr from the Compose CLI (or simulated CLI progress in `--fake`),
+  with status indicators, `Show logs`, `Copy`, `Clear`, auto-scroll follow/pause, and automatic
+  reveal on failure or via `Show output` in the status banner and `Show Compose output` in Search
+  Everywhere. Demo and `--fake` edits stay in
   memory; live `--compose` files check for external disk edits before saving. Only the embedded
   demo Compose tab can use the optional YAML language server.
 - Container Start, Stop and Restart require confirmation. Exec shell attaches an interactive
@@ -67,7 +81,7 @@ The sections below this summary describe the target design. Use the Phase 2 chec
   the tab row when drift exists, or use `Toggle Live Diff` in Search Everywhere) to open a grouped
   `- live` / `+ file` view with line jumps and `Use deployed` revert buttons.
 - Right-clicking a container, Compose service, Compose project, image, volume or network in
-  Services opens a clamped context menu with state-appropriate actions (`Exec shell`,
+  its left panel opens a clamped context menu with state-appropriate actions (`Exec shell`,
   `Start`/`Restart`/`Stop` routed through inspector confirmation, `Show logs`, `Show in Compose`,
   `View live diff`, `Recreate <service>`, `Compose Up`/`Down` through confirmation, `Reload remote YAML`,
   `Expand`/`Collapse`, `Inspect` and `Copy …`). Arrow keys move, Enter activates, Esc or a click

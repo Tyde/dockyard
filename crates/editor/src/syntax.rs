@@ -6,6 +6,23 @@ use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator, Tree};
 pub enum Language {
     Yaml,
     Dockerfile,
+    Dotenv,
+}
+
+/// Detect the syntax highlighting language for a file path.
+pub fn language_for_path(path: &str) -> Language {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    let lower = base.to_ascii_lowercase();
+    if lower == ".env" || lower.starts_with(".env.") || lower.ends_with(".env") {
+        Language::Dotenv
+    } else if lower == "dockerfile"
+        || lower.starts_with("dockerfile.")
+        || lower.ends_with(".dockerfile")
+    {
+        Language::Dockerfile
+    } else {
+        Language::Yaml
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,8 +64,8 @@ pub struct YamlLocation {
 
 pub struct Syntax {
     language: Language,
-    parser: Parser,
-    query: Query,
+    parser: Option<Parser>,
+    query: Option<Query>,
     tree: Option<Tree>,
 }
 
@@ -60,6 +77,14 @@ impl Syntax {
                 tree_sitter_yaml::HIGHLIGHTS_QUERY,
             ),
             Language::Dockerfile => (tree_sitter_containerfile::LANGUAGE, DOCKERFILE_QUERY),
+            Language::Dotenv => {
+                return Self {
+                    language,
+                    parser: None,
+                    query: None,
+                    tree: None,
+                };
+            }
         };
         let grammar_language = grammar.into();
         let mut parser = Parser::new();
@@ -69,24 +94,34 @@ impl Syntax {
         let query = Query::new(&grammar_language, source).expect("highlight query should compile");
         Self {
             language,
-            parser,
-            query,
+            parser: Some(parser),
+            query: Some(query),
             tree: None,
         }
     }
 
+    pub fn language(&self) -> Language {
+        self.language
+    }
+
     /// Return highlighted byte ranges, grouped by source line.
     pub fn highlight(&mut self, source: &str) -> Vec<Vec<(Range<usize>, Token)>> {
+        if self.language == Language::Dotenv {
+            return highlight_dotenv(source);
+        }
         let line_starts = line_starts(source);
         let mut lines = vec![Vec::new(); line_starts.len()];
-        let Some(tree) = self.parser.parse(source, None) else {
+        let (Some(parser), Some(query)) = (self.parser.as_mut(), self.query.as_ref()) else {
+            return lines;
+        };
+        let Some(tree) = parser.parse(source, None) else {
             return lines;
         };
         self.tree = Some(tree);
         let tree = self.tree.as_ref().expect("tree was just stored");
-        let names = self.query.capture_names();
+        let names = query.capture_names();
         let mut cursor = QueryCursor::new();
-        let mut captures = cursor.captures(&self.query, tree.root_node(), source.as_bytes());
+        let mut captures = cursor.captures(query, tree.root_node(), source.as_bytes());
         while let Some((matched, capture_index)) = captures.next() {
             let capture = &matched.captures()[*capture_index];
             let token = match names[capture.index as usize] {
@@ -139,7 +174,7 @@ impl Syntax {
 
     /// Return the nested YAML mapping keys enclosing a zero-based line and UTF-8 byte column.
     pub fn breadcrumb(&self, source: &str, line: usize, column: usize) -> Vec<String> {
-        if self.language == Language::Dockerfile {
+        if self.language != Language::Yaml {
             return Vec::new();
         }
         let Some(tree) = self.tree.as_ref() else {
@@ -168,7 +203,7 @@ impl Syntax {
 
     /// Return YAML mapping entries with their nested key paths and scalar value spans.
     pub fn mappings(&self, source: &str) -> Vec<Mapping> {
-        if self.language == Language::Dockerfile {
+        if self.language != Language::Yaml {
             return Vec::new();
         }
         let Some(tree) = self.tree.as_ref() else {
@@ -292,6 +327,71 @@ impl Syntax {
         }
         None
     }
+}
+
+fn highlight_dotenv(source: &str) -> Vec<Vec<(Range<usize>, Token)>> {
+    let mut lines = Vec::new();
+    for line in source.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let mut spans = Vec::new();
+        let lead = line.len() - line.trim_start().len();
+        let trimmed = &line[lead..];
+        if trimmed.is_empty() {
+            lines.push(spans);
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            spans.push((lead..line.len(), Token::Comment));
+            lines.push(spans);
+            continue;
+        }
+        let mut pos = lead;
+        if let Some(after) = trimmed
+            .strip_prefix("export ")
+            .or_else(|| trimmed.strip_prefix("export\t"))
+        {
+            spans.push((pos..pos + 6, Token::Key));
+            let ws = after.len() - after.trim_start().len();
+            pos += 7 + ws;
+        }
+        let rest = &line[pos..];
+        if let Some(eq) = rest.find('=') {
+            let key_raw = &rest[..eq];
+            let key_trimmed = key_raw.trim_end();
+            if !key_trimmed.is_empty() {
+                spans.push((pos..pos + key_trimmed.len(), Token::Key));
+            }
+            let val_start = pos + eq + 1;
+            let val_ws = line[val_start..].len() - line[val_start..].trim_start().len();
+            let val_pos = val_start + val_ws;
+            if val_pos < line.len() {
+                let val_raw = &line[val_pos..];
+                if val_raw.starts_with('\'') || val_raw.starts_with('"') {
+                    spans.push((val_pos..line.len(), Token::String));
+                } else {
+                    let bytes = val_raw.as_bytes();
+                    let comment_rel = bytes.iter().enumerate().find_map(|(idx, &b)| {
+                        (b == b'#' && idx > 0 && bytes[idx - 1].is_ascii_whitespace()).then_some(idx)
+                    });
+                    let code_end = val_pos + comment_rel.unwrap_or(val_raw.len());
+                    let val_code = line[val_pos..code_end].trim_end();
+                    if !val_code.is_empty() {
+                        let tok = if val_code.parse::<f64>().is_ok() {
+                            Token::Number
+                        } else {
+                            Token::String
+                        };
+                        spans.push((val_pos..val_pos + val_code.len(), tok));
+                    }
+                    if let Some(rel) = comment_rel {
+                        spans.push((val_pos + rel..line.len(), Token::Comment));
+                    }
+                }
+            }
+        }
+        lines.push(spans);
+    }
+    lines
 }
 
 fn collect_pair_path(start: tree_sitter::Node<'_>, source: &str) -> Vec<String> {
@@ -745,5 +845,41 @@ mod tests {
                 value: "café".into(),
             }
         );
+    }
+
+    #[test]
+    fn dotenv_language_detection_and_highlighting() {
+        assert_eq!(super::language_for_path("/stacks/app/.env"), Language::Dotenv);
+        assert_eq!(
+            super::language_for_path("/stacks/app/stack.env"),
+            Language::Dotenv
+        );
+        assert_eq!(
+            super::language_for_path("/stacks/app/.env.production"),
+            Language::Dotenv
+        );
+        assert_eq!(
+            super::language_for_path("/stacks/app/compose.yaml"),
+            Language::Yaml
+        );
+        assert_eq!(
+            super::language_for_path("/stacks/app/Dockerfile"),
+            Language::Dockerfile
+        );
+
+        let env_src = "# comment\nexport PORT=3010 # port\nHOST=localhost\n";
+        let mut syntax = Syntax::new(Language::Dotenv);
+        let lines = syntax.highlight(env_src);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0][0].1, Token::Comment);
+        assert_eq!(lines[1][0].1, Token::Key); // export
+        assert_eq!(lines[1][1].1, Token::Key); // PORT
+        assert_eq!(lines[1][2].1, Token::Number); // 3010
+        assert_eq!(lines[1][3].1, Token::Comment); // # port
+        assert_eq!(lines[2][0].1, Token::Key); // HOST
+        assert_eq!(lines[2][1].1, Token::String); // localhost
+        assert!(syntax.mappings(env_src).is_empty());
+        assert!(syntax.breadcrumb(env_src, 1, 0).is_empty());
+        assert_eq!(syntax.yaml_at(env_src, 12), None);
     }
 }

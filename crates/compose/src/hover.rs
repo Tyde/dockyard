@@ -9,8 +9,8 @@ use dockyard_diagnostics::{
     Finding, RestartHistory, Severity, container_findings, memory_limit_bytes,
 };
 use dockyard_editor::{
-    Document, HoverAction, HoverField, HoverInfo, HoverListItem, HoverSection, HoverSeverity,
-    ImageQuery, YamlLocation, YamlPart,
+    Document, EnvVarTarget, HoverAction, HoverField, HoverInfo, HoverListItem, HoverSection,
+    HoverSeverity, ImageQuery, YamlLocation, YamlPart,
 };
 
 const KIB: u64 = 1024;
@@ -132,7 +132,7 @@ pub(crate) fn provide_hover(
     let ctx = Context::build(doc, project_override, directory);
     let path: Vec<&str> = location.path.iter().map(String::as_str).collect();
 
-    match path.as_slice() {
+    let mut info = match path.as_slice() {
         ["name"] | ["services"] => Some(hover_project(&ctx, location)),
         ["version"] => Some(hover_version(&ctx, location)),
         ["networks"] => Some(hover_top_networks_overview(&ctx, location)),
@@ -190,7 +190,10 @@ pub(crate) fn provide_hover(
         ["services", svc, "labels", ..] => Some(hover_labels(&ctx, location, svc)),
         ["services", svc, "deploy", ..] => Some(hover_deploy(&ctx, location, svc)),
         _ => hover_spec_fallback(&ctx, location),
-    }
+    }?;
+
+    enrich_with_env_interpolation(&ctx, location, &mut info);
+    Some(info)
 }
 
 fn hover_project(ctx: &Context<'_>, location: &YamlLocation) -> HoverInfo {
@@ -555,7 +558,15 @@ fn hover_image(ctx: &Context<'_>, location: &YamlLocation, svc_name: &str) -> Ho
         .unwrap_or_default()
         .to_owned();
 
-    let parsed_yaml = parse_image_ref(&image_ref);
+    let interp = dockyard_editor::interpolate(&image_ref, ctx.doc.env);
+    let has_interp = !interp.refs.is_empty();
+    let resolved_image = (has_interp && !interp.has_unresolved).then(|| interp.value.clone());
+    let parsed_yaml = if has_interp {
+        None
+    } else {
+        parse_image_ref(&image_ref)
+    };
+    let parsed_resolved = resolved_image.as_deref().and_then(parse_image_ref);
     let containers = ctx.containers_of(svc_name);
     let deployed_image = containers
         .first()
@@ -567,14 +578,22 @@ fn hover_image(ctx: &Context<'_>, location: &YamlLocation, svc_name: &str) -> Ho
         .map(str::to_owned);
     let (parsed, query_ref, editable) = match parsed_yaml {
         Some(p) => (Some(p), image_ref.clone(), true),
-        None => match deployed_image
-            .as_deref()
-            .and_then(|live| parse_image_ref(live).map(|p| (p, live.to_owned())))
-        {
-            Some((p, live)) => (Some(p), live, false),
-            None => (None, image_ref.clone(), false),
+        None => match parsed_resolved {
+            Some(p) => (
+                Some(p),
+                resolved_image.clone().unwrap_or_default(),
+                false,
+            ),
+            None => match deployed_image
+                .as_deref()
+                .and_then(|live| parse_image_ref(live).map(|p| (p, live.to_owned())))
+            {
+                Some((p, live)) => (Some(p), live, false),
+                None => (None, image_ref.clone(), false),
+            },
         },
     };
+    let effective_image = resolved_image.as_deref().unwrap_or(&image_ref);
     let local_img = (!query_ref.is_empty())
         .then(|| ctx.find_image(&query_ref))
         .flatten();
@@ -587,6 +606,14 @@ fn hover_image(ctx: &Context<'_>, location: &YamlLocation, svc_name: &str) -> Ho
             value: image_ref.clone(),
             monospace: true,
             tone: None,
+        });
+    }
+    if has_interp {
+        fields.push(HoverField {
+            label: "Resolved".into(),
+            value: interp.display.clone(),
+            monospace: true,
+            tone: interp.has_unresolved.then_some(HoverSeverity::Warn),
         });
     }
     if let Some(p) = &parsed {
@@ -625,7 +652,7 @@ fn hover_image(ctx: &Context<'_>, location: &YamlLocation, svc_name: &str) -> Ho
     }
 
     if let Some(live) = &deployed_image {
-        let matches = normalize_image_for_match(live) == normalize_image_for_match(&image_ref);
+        let matches = normalize_image_for_match(live) == normalize_image_for_match(effective_image);
         fields.push(HoverField {
             label: "Deployed".into(),
             value: live.clone(),
@@ -676,14 +703,14 @@ fn hover_image(ctx: &Context<'_>, location: &YamlLocation, svc_name: &str) -> Ho
     }
 
     if let Some(live) = &deployed_image
-        && !image_ref.is_empty()
-        && !image_ref.contains('$')
-        && normalize_image_for_match(live) != normalize_image_for_match(&image_ref)
+        && !effective_image.is_empty()
+        && !effective_image.contains('$')
+        && normalize_image_for_match(live) != normalize_image_for_match(effective_image)
     {
         sections.push(HoverSection::Notice {
             severity: HoverSeverity::Warn,
             text: format!(
-                "Deployed container currently runs {live}. Recreate {svc_name} to switch to {image_ref}."
+                "Deployed container currently runs {live}. Recreate {svc_name} to switch to {effective_image}."
             ),
         });
     }
@@ -691,6 +718,33 @@ fn hover_image(ctx: &Context<'_>, location: &YamlLocation, svc_name: &str) -> Ho
     if let Some(doc) = spec::doc_for_path(&location.path) {
         sections.push(HoverSection::Description(doc.summary.to_owned()));
     }
+
+    let env_target = if has_interp
+        && !interp.has_unresolved
+        && interp.refs.len() == 1
+        && let Some((file, line)) = &interp.refs[0].source
+    {
+        let r = &interp.refs[0].range;
+        if *r == (0..image_ref.len()) {
+            Some(EnvVarTarget {
+                var_name: interp.refs[0].name.clone(),
+                file: file.clone(),
+                line: *line,
+                whole_image: true,
+            })
+        } else if r.end == image_ref.len() && image_ref[..r.start].ends_with(':') {
+            Some(EnvVarTarget {
+                var_name: interp.refs[0].name.clone(),
+                file: file.clone(),
+                line: *line,
+                whole_image: false,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let image_query = if parsed.is_some()
         && let Some(vr) = value_range
@@ -701,6 +755,7 @@ fn hover_image(ctx: &Context<'_>, location: &YamlLocation, svc_name: &str) -> Ho
             value_range: vr,
             quote,
             editable,
+            env_target,
         })
     } else {
         None
@@ -1920,7 +1975,8 @@ fn hover_environment(
 
     if let Some((var_name, raw_val)) = pair {
         let is_interp = raw_val.contains("${");
-        let sensitive = is_sensitive_env_name(&var_name) && !is_interp && !raw_val.is_empty();
+        let sensitive =
+            dockyard_editor::is_sensitive_env_name(&var_name) && !is_interp && !raw_val.is_empty();
         let display_val = if sensitive {
             "•••••••• (masked)".to_owned()
         } else if raw_val.is_empty() {
@@ -2011,20 +2067,217 @@ fn hover_env_file(ctx: &Context<'_>, location: &YamlLocation, _svc_name: &str) -
     let mut info = spec_fallback_or_generic(ctx, location, "Env");
     if let YamlPart::SequenceItem { value, .. } | YamlPart::Value { value, .. } = &location.part {
         info.title = value.clone();
+        let mut fields = vec![HoverField {
+            label: "Env file".into(),
+            value: value.clone(),
+            monospace: true,
+            tone: None,
+        }];
+        if let Some((full_path, entries)) = ctx.doc.env.file_entries(value) {
+            fields.push(HoverField {
+                label: "Status".into(),
+                value: format!(
+                    "Loaded · {} variable{}",
+                    entries.len(),
+                    if entries.len() == 1 { "" } else { "s" }
+                ),
+                monospace: false,
+                tone: Some(HoverSeverity::Ok),
+            });
+            info.sections.insert(
+                0,
+                HoverSection::Fields {
+                    title: None,
+                    items: fields,
+                },
+            );
+            if !entries.is_empty() {
+                let items = entries
+                    .iter()
+                    .take(10)
+                    .map(|e| {
+                        let detail = if dockyard_editor::is_sensitive_env_name(&e.key)
+                            && !e.value.is_empty()
+                        {
+                            "••••".to_owned()
+                        } else if e.value.is_empty() {
+                            "<empty>".to_owned()
+                        } else {
+                            e.value.clone()
+                        };
+                        HoverListItem {
+                            label: e.key.clone(),
+                            detail: Some(detail),
+                            tone: None,
+                            jump_line: None,
+                        }
+                    })
+                    .collect();
+                info.sections.insert(
+                    1,
+                    HoverSection::List {
+                        title: "Variables".into(),
+                        items,
+                    },
+                );
+            }
+            info.actions.push(HoverAction::OpenFile {
+                label: format!("Open {value}"),
+                path: full_path.to_owned(),
+                line: 0,
+            });
+        } else {
+            info.sections.insert(
+                0,
+                HoverSection::Fields {
+                    title: None,
+                    items: fields,
+                },
+            );
+        }
+    }
+    info
+}
+
+fn enrich_with_env_interpolation(
+    ctx: &Context<'_>,
+    location: &YamlLocation,
+    info: &mut HoverInfo,
+) {
+    let scalar = match &location.part {
+        YamlPart::Value { value, .. } | YamlPart::SequenceItem { value, .. } => {
+            Some(value.clone())
+        }
+        YamlPart::Key => {
+            let path: Vec<&str> = location.path.iter().map(String::as_str).collect();
+            if let ["services", svc, "environment", key] = path.as_slice() {
+                ctx.doc
+                    .mappings
+                    .iter()
+                    .find(|m| {
+                        m.path.len() == 4
+                            && m.path[0] == "services"
+                            && m.path[1] == *svc
+                            && m.path[2] == "environment"
+                            && m.path[3] == *key
+                    })
+                    .and_then(|m| m.value.clone())
+                    .and_then(|r| ctx.doc.source.get(r))
+                    .map(unquote)
+                    .map(str::to_owned)
+            } else {
+                None
+            }
+        }
+    };
+    let Some(scalar) = scalar else {
+        return;
+    };
+    let interp = dockyard_editor::interpolate(&scalar, ctx.doc.env);
+    if interp.refs.is_empty() {
+        return;
+    }
+
+    let has_resolved_field = info.sections.iter().any(|s| {
+        matches!(
+            s,
+            HoverSection::Fields { items, .. } if items.iter().any(|f| f.label == "Resolved")
+        )
+    });
+    if !has_resolved_field {
+        let resolved_field = HoverField {
+            label: "Resolved".into(),
+            value: interp.display.clone(),
+            monospace: true,
+            tone: interp.has_unresolved.then_some(HoverSeverity::Warn),
+        };
+        if let Some(HoverSection::Fields { items, .. }) = info
+            .sections
+            .iter_mut()
+            .find(|s| matches!(s, HoverSection::Fields { .. }))
+        {
+            items.push(resolved_field);
+        } else {
+            info.sections.insert(
+                0,
+                HoverSection::Fields {
+                    title: None,
+                    items: vec![resolved_field],
+                },
+            );
+        }
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::new();
+    let mut first_source: Option<(String, String, usize)> = None;
+    for var in &interp.refs {
+        if !seen.insert(var.name.clone()) {
+            continue;
+        }
+        let val_display = if var.masked {
+            "•••• (masked)".to_owned()
+        } else if let Some(val) = &var.resolved {
+            if val.is_empty() {
+                "<empty>".to_owned()
+            } else {
+                val.clone()
+            }
+        } else {
+            "unset".to_owned()
+        };
+        let detail = match (&var.source, var.used_default) {
+            (Some((file, line)), true) => {
+                let base = file.rsplit('/').next().unwrap_or(file.as_str());
+                format!("{val_display} ({base}:{}, default)", line + 1)
+            }
+            (Some((file, line)), false) => {
+                let base = file.rsplit('/').next().unwrap_or(file.as_str());
+                if first_source.is_none() {
+                    first_source = Some((var.name.clone(), file.clone(), *line));
+                }
+                format!("{val_display} ({base}:{})", line + 1)
+            }
+            (None, true) => format!("{val_display} (default)"),
+            (None, false) => "unset".to_owned(),
+        };
+        if let (Some((file, line)), true) = (&var.source, first_source.is_none()) {
+            first_source = Some((var.name.clone(), file.clone(), *line));
+        }
+        items.push(HoverListItem {
+            label: var.name.clone(),
+            detail: Some(detail),
+            tone: var.resolved.is_none().then_some(HoverSeverity::Warn),
+            jump_line: None,
+        });
+    }
+    if !items.is_empty() {
+        let insert_at = info
+            .sections
+            .iter()
+            .position(|s| matches!(s, HoverSection::Fields { .. }))
+            .map_or(0, |i| i + 1);
         info.sections.insert(
-            0,
-            HoverSection::Fields {
-                title: None,
-                items: vec![HoverField {
-                    label: "Env file".into(),
-                    value: value.clone(),
-                    monospace: true,
-                    tone: None,
-                }],
+            insert_at,
+            HoverSection::List {
+                title: "Variables".into(),
+                items,
             },
         );
     }
-    info
+    if let Some((var_name, path, line)) = first_source
+        && !info
+            .actions
+            .iter()
+            .any(|a| matches!(a, HoverAction::OpenFile { .. }))
+    {
+        let base = path.rsplit('/').next().unwrap_or(path.as_str());
+        info.actions.push(HoverAction::OpenFile {
+            label: format!("Edit {var_name} in {base}"),
+            path,
+            line,
+        });
+    }
 }
 
 fn hover_memory(ctx: &Context<'_>, location: &YamlLocation, svc_name: &str) -> HoverInfo {
@@ -2410,21 +2663,6 @@ fn detect_service_hostname_in_value(value: &str, index: &ComposeIndex) -> Option
     None
 }
 
-fn is_sensitive_env_name(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    const KEYWORDS: [&str; 8] = [
-        "PASSWORD",
-        "PASSWD",
-        "SECRET",
-        "TOKEN",
-        "API_KEY",
-        "PRIVATE_KEY",
-        "CREDENTIAL",
-        "AUTH",
-    ];
-    KEYWORDS.iter().any(|k| upper.contains(k))
-}
-
 struct ParsedPortDisplay {
     host_ip: Option<String>,
     host_port: Option<String>,
@@ -2603,6 +2841,7 @@ mod tests {
         let doc = Document {
             source,
             mappings: &mappings,
+            env: &dockyard_editor::EnvMap::default(),
             store,
             backend,
         };
@@ -2806,6 +3045,7 @@ mod tests {
         let doc = Document {
             source,
             mappings: &mappings,
+            env: &dockyard_editor::EnvMap::default(),
             store: &store,
             backend: &backend,
         };
@@ -2833,5 +3073,127 @@ mod tests {
         let q = img.image_query.expect("image query from deployed image");
         assert_eq!(q.image_ref, "shop/api:1.14.2");
         assert!(!q.editable);
+    }
+
+    #[test]
+    fn hover_surfaces_env_file_vars_interpolated_values_masked_secrets_and_open_action() {
+        let (store, backend) = demo_store();
+        let env = dockyard_editor::EnvMap::from_files(&[(
+            "/stacks/dev/.env".into(),
+            "API_TAG=1.14.2\nDB_PASSWORD=top-secret\n".into(),
+        )]);
+        let source = concat!(
+            "name: dev-stack\n",
+            "services:\n",
+            "  api:\n",
+            "    image: shop/api:${API_TAG}\n",
+            "    env_file:\n",
+            "      - .env\n",
+            "    environment:\n",
+            "      PASSWORD: ${DB_PASSWORD}\n",
+        );
+        let mut syntax = Syntax::new(Language::Yaml);
+        syntax.highlight(source);
+        let mappings = syntax.mappings(source);
+        let doc = Document {
+            source,
+            mappings: &mappings,
+            env: &env,
+            store: &store,
+            backend: &backend,
+        };
+        let hover_at_env = |needle: &str| {
+            let byte = source.find(needle).expect("needle") + 1;
+            let loc = syntax.yaml_at(source, byte).expect("yaml_at");
+            crate::DemoServices.hover(&doc, &loc).expect("hover info")
+        };
+
+        let img = hover_at_env("${API_TAG}");
+        assert_eq!(
+            img.image_query.as_ref().unwrap().image_ref,
+            "shop/api:1.14.2"
+        );
+        assert!(img.actions.iter().any(|a| matches!(
+            a,
+            HoverAction::OpenFile { path, line: 0, .. } if path == "/stacks/dev/.env"
+        )));
+
+        let env_file = hover_at_env(".env");
+        assert!(env_file.actions.iter().any(|a| matches!(
+            a,
+            HoverAction::OpenFile { path, line: 0, .. } if path == "/stacks/dev/.env"
+        )));
+        let env_file_str = format!("{:?}", env_file.sections);
+        assert!(env_file_str.contains("Loaded · 2 variables"));
+        assert!(!env_file_str.contains("top-secret"));
+
+        let pw = hover_at_env("${DB_PASSWORD}");
+        let pw_str = format!("{:?}", pw.sections);
+        assert!(!pw_str.contains("top-secret"));
+        assert!(pw_str.contains("••••"));
+        assert!(pw.actions.iter().any(|a| matches!(
+            a,
+            HoverAction::OpenFile { path, line: 1, .. } if path == "/stacks/dev/.env"
+        )));
+    }
+
+    #[test]
+    fn hover_image_populates_env_target_for_whole_image_and_tag_only_vars() {
+        let (store, backend) = demo_store();
+        let env = dockyard_editor::EnvMap::from_files(&[(
+            "/stacks/bookorbit/.env".into(),
+            "APP_IMAGE=ghcr.io/bookorbit/bookorbit@sha256:1534bc7d696179141875b0298ea79\nAPP_TAG=sha-1534bc\n".into(),
+        )]);
+        let source = concat!(
+            "services:\n",
+            "  app:\n",
+            "    image: ${APP_IMAGE}\n",
+            "  worker:\n",
+            "    image: ghcr.io/bookorbit/bookorbit:${APP_TAG}\n",
+        );
+        let mut syntax = Syntax::new(Language::Yaml);
+        syntax.highlight(source);
+        let mappings = syntax.mappings(source);
+        let doc = Document {
+            source,
+            mappings: &mappings,
+            env: &env,
+            store: &store,
+            backend: &backend,
+        };
+        let hover_at_env = |needle: &str| {
+            let byte = source.find(needle).expect("needle") + 1;
+            let loc = syntax.yaml_at(source, byte).expect("yaml_at");
+            crate::DemoServices.hover(&doc, &loc).expect("hover info")
+        };
+
+        let app_q = hover_at_env("${APP_IMAGE}").image_query.unwrap();
+        assert!(!app_q.editable);
+        assert!(app_q.can_apply());
+        assert_eq!(
+            app_q.env_target,
+            Some(EnvVarTarget {
+                var_name: "APP_IMAGE".into(),
+                file: "/stacks/bookorbit/.env".into(),
+                line: 0,
+                whole_image: true,
+            })
+        );
+        assert_eq!(
+            app_q.env_value_for_tag("v1.3.1"),
+            "ghcr.io/bookorbit/bookorbit:v1.3.1"
+        );
+
+        let worker_q = hover_at_env("${APP_TAG}").image_query.unwrap();
+        assert_eq!(
+            worker_q.env_target,
+            Some(EnvVarTarget {
+                var_name: "APP_TAG".into(),
+                file: "/stacks/bookorbit/.env".into(),
+                line: 1,
+                whole_image: false,
+            })
+        );
+        assert_eq!(worker_q.env_value_for_tag("v1.3.1"), "v1.3.1");
     }
 }

@@ -51,6 +51,7 @@ pub enum StoreChange {
     Logs(ResourceId),
     Lifecycle(ResourceId),
     Connection(BackendId),
+    CommandOutput(CommandId),
     CommandDone(CommandId),
     Exec(ExecSessionId),
 }
@@ -74,10 +75,12 @@ pub struct ExecBatch {
 }
 
 const EXEC_LIMIT: usize = 4 * 1024 * 1024;
+const COMMAND_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
 struct Inner {
     compose: HashMap<CommandId, Vec<ComposeFile>>,
+    command_output: HashMap<CommandId, Vec<u8>>,
     exec: HashMap<ExecSessionId, ExecBatch>,
     resources: HashMap<ResourceId, ResourceSnapshot>,
     first_seen: HashMap<ResourceId, u64>,
@@ -228,7 +231,10 @@ impl Store {
         for n in notes {
             if matches!(
                 n,
-                StoreChange::Logs(_) | StoreChange::Stats(_) | StoreChange::Lifecycle(_)
+                StoreChange::Logs(_)
+                    | StoreChange::Stats(_)
+                    | StoreChange::Lifecycle(_)
+                    | StoreChange::CommandOutput(_)
             ) && !seen.insert(n.clone())
             {
                 continue;
@@ -340,6 +346,18 @@ impl Store {
                     // The following CommandDone wakes the view. Ignore unwatched reads.
                     if let Some(slot) = g.compose.get_mut(&id) {
                         *slot = files;
+                    }
+                }
+                BackendEvent::CommandOutput(id, bytes) => {
+                    if let Some(buf) = g.command_output.get_mut(&id)
+                        && !bytes.is_empty()
+                    {
+                        let remaining = COMMAND_OUTPUT_LIMIT.saturating_sub(buf.len());
+                        if remaining > 0 {
+                            let take = bytes.len().min(remaining);
+                            buf.extend_from_slice(&bytes[..take]);
+                            notes.push(StoreChange::CommandOutput(id));
+                        }
                     }
                 }
                 BackendEvent::CommandDone(id, res) => {
@@ -511,6 +529,23 @@ impl Store {
     /// Discard a watched Compose inbox without consuming its files.
     pub fn forget_compose(&self, id: CommandId) {
         self.inner.write().compose.remove(&id);
+    }
+
+    /// Register a per-command output buffer before dispatching a command so live output is retained.
+    pub fn watch_command_output(&self, id: CommandId) {
+        self.inner.write().command_output.entry(id).or_default();
+    }
+
+    /// Drain buffered output bytes for `id` while keeping its inbox registered.
+    pub fn take_command_output(&self, id: CommandId) -> Option<Vec<u8>> {
+        let mut inner = self.inner.write();
+        let buf = inner.command_output.get_mut(&id)?;
+        Some(std::mem::take(buf))
+    }
+
+    /// Discard a watched command output inbox.
+    pub fn forget_command_output(&self, id: CommandId) {
+        self.inner.write().command_output.remove(&id);
     }
 
     pub fn command_result(&self, id: CommandId) -> Option<Result<(), BackendError>> {
@@ -1228,6 +1263,45 @@ mod compose_tests {
             store.take_compose(CommandId(5)),
             vec![file("/e/compose.yaml", "e")]
         );
+    }
+
+    #[test]
+    fn command_output_inboxes_drain_incrementally_cap_and_cleanup() {
+        let store = Store::new(StoreConfig::default());
+        let unwatched = CommandId(99);
+        store.apply(BackendEvent::CommandOutput(unwatched, b"ignored".to_vec()));
+        assert!(store.take_command_output(unwatched).is_none());
+
+        let id = CommandId(100);
+        store.watch_command_output(id);
+        assert_eq!(store.take_command_output(id), Some(Vec::new()));
+
+        let mut rx = store.subscribe();
+        store.apply_batch([
+            BackendEvent::CommandOutput(id, b"line 1\n".to_vec()),
+            BackendEvent::CommandOutput(id, b"line 2\n".to_vec()),
+        ]);
+        assert_eq!(rx.try_recv().unwrap(), StoreChange::CommandOutput(id));
+        assert!(rx.try_recv().is_err());
+
+        assert_eq!(
+            store.take_command_output(id),
+            Some(b"line 1\nline 2\n".to_vec())
+        );
+        assert_eq!(store.take_command_output(id), Some(Vec::new()));
+
+        store.apply(BackendEvent::CommandOutput(
+            id,
+            vec![b'x'; COMMAND_OUTPUT_LIMIT + 16],
+        ));
+        assert_eq!(
+            store.take_command_output(id).unwrap().len(),
+            COMMAND_OUTPUT_LIMIT
+        );
+
+        store.forget_command_output(id);
+        store.apply(BackendEvent::CommandOutput(id, b"late".to_vec()));
+        assert!(store.take_command_output(id).is_none());
     }
 }
 

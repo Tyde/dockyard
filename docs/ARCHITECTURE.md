@@ -232,6 +232,13 @@ If the server is absent or exits, the editor keeps local highlighting and diagno
 
 ## Contract changes
 
+- Phase 2–3 live Compose CLI output adds `BackendEvent::CommandOutput(CommandId, Vec<u8>)` (ordered
+  raw stdout/stderr bytes sent via lossless `EventSink::send`), `StoreChange::CommandOutput(CommandId)`
+  (coalesced per `CommandId` per batch), and per-command opt-in output inboxes
+  `Store::{watch_command_output, take_command_output, forget_command_output}` (capped at 4 MiB).
+  Local `dockyard_compose::runner::execute_streaming`, SSH `compose_ssh::compose`, Dockhand
+  `compose_dockhand`, and `FakeBackend` stream Compose `Up` / `Recreate` / `Down` output bytes
+  before `CommandDone`.
 - Phase 2 Docker lifecycle events add `LifecycleKind` (`Oom`, `Die`, `Restart`, `#[serde(other)] Unknown`),
   `LifecycleEvent { at, kind, exit_code, detail }`, `BackendEvent::Lifecycle(ResourceId, LifecycleEvent)`
   (sent via lossless `EventSink::send`), `StoreChange::Lifecycle(ResourceId)`, `StoreConfig::lifecycle_cap`

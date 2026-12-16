@@ -1,4 +1,4 @@
-use dockyard_core::{BackendError, Command, ProjectRef};
+use dockyard_core::{BackendError, BackendEvent, Command, CommandId, EventSink, ProjectRef};
 use std::{ffi::OsString, process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command as ProcessCommand};
 
@@ -7,14 +7,27 @@ const UP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const DOWN_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 
 /// Execute a Compose up/down request with Docker's native Compose plugin.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn execute(command: &Command, host: &str) -> Result<(), BackendError> {
-    execute_with(command, host, ProcessCommand::new("docker")).await
+    execute_streaming(command, host, CommandId(0), None).await
+}
+
+/// Execute a Compose up/down request and stream stdout/stderr chunks to `events`.
+pub async fn execute_streaming(
+    command: &Command,
+    host: &str,
+    id: CommandId,
+    events: Option<&EventSink>,
+) -> Result<(), BackendError> {
+    execute_with(command, host, ProcessCommand::new("docker"), id, events).await
 }
 
 async fn execute_with(
     command: &Command,
     host: &str,
     mut process: ProcessCommand,
+    id: CommandId,
+    events: Option<&EventSink>,
 ) -> Result<(), BackendError> {
     if host.trim().is_empty() {
         return Err(failed("Docker host must not be empty"));
@@ -47,20 +60,28 @@ async fn execute_with(
         .env_remove("DOCKER_CONTEXT")
         .env("DOCKER_HOST", host)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     let mut child = process
         .spawn()
         .map_err(|error| failed(format!("could not start docker compose: {error}")))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| failed("could not capture docker compose stdout"))?;
     let stderr = child
         .stderr
         .take()
         .ok_or_else(|| failed("could not capture docker compose stderr"))?;
     let timeout = if up { UP_TIMEOUT } else { DOWN_TIMEOUT };
-    // A CLI plugin can inherit stderr. Bound the drain as well as the wait.
-    let (status, stderr) = tokio::time::timeout(timeout, async {
-        tokio::join!(child.wait(), drain_tail(stderr))
+    // A CLI plugin can inherit pipes. Bound the drains as well as the wait.
+    let (status, _, stderr) = tokio::time::timeout(timeout, async {
+        tokio::join!(
+            child.wait(),
+            stream_pipe(stdout, id, events.cloned(), false),
+            stream_pipe(stderr, id, events.cloned(), true),
+        )
     })
     .await
     .map_err(|_| {
@@ -139,16 +160,28 @@ fn valid_service(service: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-async fn drain_tail(mut stderr: impl tokio::io::AsyncRead + Unpin) -> Vec<u8> {
+async fn stream_pipe(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+    id: CommandId,
+    events: Option<EventSink>,
+    keep_tail: bool,
+) -> Vec<u8> {
     let mut tail = Vec::new();
-    let mut buffer = [0; 1024];
+    let mut buffer = [0u8; 4096];
     loop {
-        match stderr.read(&mut buffer).await {
+        match reader.read(&mut buffer).await {
             Ok(0) | Err(_) => break,
             Ok(count) => {
-                tail.extend_from_slice(&buffer[..count]);
-                if tail.len() > STDERR_TAIL {
-                    tail.drain(..tail.len() - STDERR_TAIL);
+                if let Some(sink) = &events {
+                    let _ = sink
+                        .send(BackendEvent::CommandOutput(id, buffer[..count].to_vec()))
+                        .await;
+                }
+                if keep_tail {
+                    tail.extend_from_slice(&buffer[..count]);
+                    if tail.len() > STDERR_TAIL {
+                        tail.drain(..tail.len() - STDERR_TAIL);
+                    }
                 }
             }
         }
@@ -172,7 +205,7 @@ fn failed(message: impl Into<String>) -> BackendError {
 #[cfg(test)]
 mod tests {
     use super::{compose_args, valid_project_name, valid_service, validate_project};
-    use dockyard_core::{BackendError, ProjectRef};
+    use dockyard_core::{BackendError, BackendEvent, CommandId, EventSink, ProjectRef};
     use std::{env, path::PathBuf};
 
     #[cfg(unix)]
@@ -207,13 +240,59 @@ mod tests {
             &dockyard_core::Command::ComposeUp(project.clone(), vec![]),
             host,
             cli(),
+            CommandId(1),
+            None,
         )
         .await
         .unwrap();
-        let err = super::execute_with(&dockyard_core::Command::ComposeDown(project), host, cli())
-            .await
-            .unwrap_err();
+        let err = super::execute_with(
+            &dockyard_core::Command::ComposeDown(project),
+            host,
+            cli(),
+            CommandId(2),
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("fixture failure"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn streams_both_stdout_and_stderr_as_command_output() {
+        let workdir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let project = ProjectRef {
+            name: "demo".into(),
+            files: vec![workdir.join("Cargo.toml")],
+            workdir,
+        };
+        let mut process = tokio::process::Command::new("/bin/sh");
+        process
+            .arg("-c")
+            .arg("echo 'out line'; echo 'err line' >&2; exit 2")
+            .arg("fake-docker");
+        let (sink, mut rx) = EventSink::channel(16);
+        let err = super::execute_with(
+            &dockyard_core::Command::ComposeUp(project, vec![]),
+            "unix:///test.sock",
+            process,
+            CommandId(77),
+            Some(&sink),
+        )
+        .await
+        .unwrap_err();
+        drop(sink);
+        assert!(err.to_string().contains("err line"));
+        let mut combined = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let BackendEvent::CommandOutput(id, bytes) = ev {
+                assert_eq!(id, CommandId(77));
+                combined.extend_from_slice(&bytes);
+            }
+        }
+        let text = String::from_utf8(combined).unwrap();
+        assert!(text.contains("out line"));
+        assert!(text.contains("err line"));
     }
 
     #[test]

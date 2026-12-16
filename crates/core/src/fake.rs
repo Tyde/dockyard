@@ -16,7 +16,7 @@ use crate::event::{
     SinkClosed, StatsSample,
 };
 use crate::health::Health;
-use crate::ids::{BackendId, ExecSessionId, ResourceId, ResourceKind};
+use crate::ids::{BackendId, CommandId, ExecSessionId, ResourceId, ResourceKind};
 
 const MOCKUP_JSON: &str = include_str!("../fixtures/mockup.json");
 
@@ -144,13 +144,14 @@ impl FakeBackend {
     fn apply_command(
         &self,
         state: &mut HashMap<ResourceId, ResourceSnapshot>,
+        cmd_id: CommandId,
         cmd: &Command,
     ) -> Result<Vec<BackendEvent>, BackendError> {
         match cmd {
             Command::ComposeUp(project, services) => {
-                return self.compose_up(state, project, services);
+                return self.compose_up(state, cmd_id, project, services);
             }
-            Command::ComposeDown(project) => return self.compose_down(state, project),
+            Command::ComposeDown(project) => return self.compose_down(state, cmd_id, project),
             _ => {}
         }
         let Some(target) = cmd.target() else {
@@ -237,6 +238,7 @@ impl FakeBackend {
     fn compose_up(
         &self,
         state: &mut HashMap<ResourceId, ResourceSnapshot>,
+        cmd_id: CommandId,
         project: &ProjectRef,
         requested: &[String],
     ) -> Result<Vec<BackendEvent>, BackendError> {
@@ -338,6 +340,26 @@ impl FakeBackend {
         }
 
         let mut events = Vec::new();
+        let container_count = restored
+            .iter()
+            .filter(|s| s.id.kind == ResourceKind::Container)
+            .count();
+        let mut cli_out = format!(
+            "[+] Running {total}/{total}\n \u{2714} Network {name}_default  Created\n",
+            total = container_count + 1,
+            name = project.name
+        );
+        for snapshot in &restored {
+            if snapshot.id.kind == ResourceKind::Container {
+                let verb = if state.contains_key(&snapshot.id) {
+                    "Recreated"
+                } else {
+                    "Started"
+                };
+                cli_out.push_str(&format!(" \u{2714} Container {}  {verb}\n", snapshot.name));
+            }
+        }
+        events.push(BackendEvent::CommandOutput(cmd_id, cli_out.into_bytes()));
         for snapshot in restored {
             let id = snapshot.id.clone();
             state.insert(id.clone(), snapshot.clone());
@@ -361,6 +383,7 @@ impl FakeBackend {
     fn compose_down(
         &self,
         state: &mut HashMap<ResourceId, ResourceSnapshot>,
+        cmd_id: CommandId,
         project: &ProjectRef,
     ) -> Result<Vec<BackendEvent>, BackendError> {
         let project_id = self
@@ -379,7 +402,30 @@ impl FakeBackend {
         if !state.contains_key(&project_id) {
             return Ok(Vec::new());
         }
-        self.apply_command(state, &Command::Remove(project_id))
+        let mut containers: Vec<String> = state
+            .values()
+            .filter(|s| {
+                s.id.kind == ResourceKind::Container
+                    && s.parent
+                        .as_ref()
+                        .and_then(|svc| state.get(svc))
+                        .is_some_and(|svc| svc.parent.as_ref() == Some(&project_id))
+            })
+            .map(|s| s.name.clone())
+            .collect();
+        containers.sort();
+        let total = containers.len() + 1;
+        let mut cli_out = format!("[+] Running {total}/{total}\n");
+        for name in containers {
+            cli_out.push_str(&format!(" \u{2714} Container {name}  Removed\n"));
+        }
+        cli_out.push_str(&format!(
+            " \u{2714} Network {}_default  Removed\n",
+            project.name
+        ));
+        let mut events = vec![BackendEvent::CommandOutput(cmd_id, cli_out.into_bytes())];
+        events.extend(self.apply_command(state, cmd_id, &Command::Remove(project_id))?);
+        Ok(events)
     }
 
     fn tick_samples(
@@ -616,7 +662,7 @@ impl Backend for FakeBackend {
                         if !handle_shell_command(self, &env, &state, &events, &mut shells).await { return; }
                         continue;
                     }
-                    let result = self.apply_command(&mut state, &env.cmd);
+                    let result = self.apply_command(&mut state, env.id, &env.cmd);
                     let done = match result {
                         Ok(evs) => {
                             for ev in evs {
@@ -1166,6 +1212,35 @@ mod tests {
             h.store.get(&project).unwrap().health,
             Health::Degraded { ready: 4, want: 5 }
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn compose_commands_emit_command_output_before_done() {
+        let h = harness(FakeOptions::default()).await;
+        h.store.watch_command_output(CommandId(30));
+        h.send(
+            &docker(),
+            30,
+            Command::ComposeUp(project_ref("dev-stack"), vec!["redis".into()]),
+        )
+        .await;
+        assert_eq!(h.store.command_result(CommandId(30)), Some(Ok(())));
+        let up_out =
+            String::from_utf8(h.store.take_command_output(CommandId(30)).unwrap()).unwrap();
+        assert!(up_out.contains("dev-stack-redis-1"));
+        assert!(up_out.contains("Recreated"));
+
+        h.store.watch_command_output(CommandId(31));
+        h.send(
+            &docker(),
+            31,
+            Command::ComposeDown(project_ref("dev-stack")),
+        )
+        .await;
+        assert_eq!(h.store.command_result(CommandId(31)), Some(Ok(())));
+        let down_out =
+            String::from_utf8(h.store.take_command_output(CommandId(31)).unwrap()).unwrap();
+        assert!(down_out.contains("Removed"));
     }
 
     #[tokio::test(start_paused = true)]

@@ -120,7 +120,8 @@ impl DockerBackend {
         .await
         .map_err(reason)?;
         let (finished, mut exits) = mpsc::channel::<exec::Finished>(32);
-        let mut reads = tokio::task::JoinSet::new();
+        let mut reads: tokio::task::JoinSet<Vec<dockyard_core::ComposeFile>> =
+            tokio::task::JoinSet::new();
         let read_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_READS));
         let mut ops = tokio::task::JoinSet::new();
         let op_permits = Arc::new(tokio::sync::Semaphore::new(1));
@@ -138,11 +139,21 @@ impl DockerBackend {
                         Ok((task_id, files)) => (task_id, Ok(files)),
                         Err(err) => (err.id(), Err(())),
                     };
-                    let Some(id) = state.reads.remove(&task_id) else {
+                    let Some((id, project)) = state.reads.remove(&task_id) else {
                         continue;
                     };
                     let result = match result {
                         Ok(files) => {
+                            let env_paths: Vec<String> = files
+                                .iter()
+                                .filter(|f| {
+                                    f.source.is_ok()
+                                        && !f.path.ends_with(".yml")
+                                        && !f.path.ends_with(".yaml")
+                                })
+                                .map(|f| f.path.clone())
+                                .collect();
+                            state.compose_env_paths.insert(project, env_paths);
                             sink.send(BackendEvent::ComposeFiles(id, files))
                                 .await
                                 .map_err(reason)?;
@@ -182,7 +193,7 @@ impl DockerBackend {
                                         let _permit = permits.acquire_owned().await.ok();
                                         request.read(client).await
                                     });
-                                    state.reads.insert(handle.id(), envelope.id);
+                                    state.reads.insert(handle.id(), (envelope.id, project));
                                     continue;
                                 }
                                 Err(error) => Err(error),
@@ -190,7 +201,17 @@ impl DockerBackend {
                         }
                         Command::WriteCompose(write) => {
                             let host = self.host().unwrap_or_default();
-                            match compose_files::WriteRequest::new(host, write, &state.inventory) {
+                            let allowed_env = state
+                                .compose_env_paths
+                                .get(&write.project)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            match compose_files::WriteRequest::new(
+                                host,
+                                write,
+                                &state.inventory,
+                                allowed_env,
+                            ) {
                                 Ok(request) => {
                                     let permits = Arc::clone(&op_permits);
                                     let client = docker.clone();
@@ -215,9 +236,11 @@ impl DockerBackend {
                                 Ok(request) => {
                                     let permits = Arc::clone(&op_permits);
                                     let client = docker.clone();
+                                    let cmd_id = envelope.id;
+                                    let cmd_sink = sink.clone();
                                     let handle = ops.spawn(async move {
                                         let _permit = permits.acquire_owned().await.ok();
-                                        request.execute(client).await
+                                        request.execute(client, cmd_id, cmd_sink).await
                                     });
                                     state.ops.insert(handle.id(), envelope.id);
                                     continue;
@@ -358,7 +381,12 @@ impl Backend for DockerBackend {
             {
                 delay = Duration::from_secs(1);
             }
-            for (_, id) in state.reads.drain().chain(state.ops.drain()) {
+            for (_, id) in state
+                .reads
+                .drain()
+                .map(|(tid, (id, _))| (tid, id))
+                .chain(state.ops.drain())
+            {
                 if sink
                     .send(BackendEvent::CommandDone(
                         id,
@@ -525,8 +553,9 @@ impl Drop for Worker {
 
 #[derive(Default)]
 struct Session {
-    reads: HashMap<tokio::task::Id, dockyard_core::CommandId>,
+    reads: HashMap<tokio::task::Id, (dockyard_core::CommandId, ResourceId)>,
     ops: HashMap<tokio::task::Id, dockyard_core::CommandId>,
+    compose_env_paths: HashMap<ResourceId, Vec<String>>,
     connected_at: Option<tokio::time::Instant>,
     inventory: HashMap<ResourceId, ResourceSnapshot>,
     stats: HashMap<ResourceId, Worker>,

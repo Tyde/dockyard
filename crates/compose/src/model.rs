@@ -21,6 +21,7 @@ pub(crate) struct Service {
     pub has_healthcheck: bool,
     pub healthcheck_disabled: bool,
     pub depends_on: Vec<Dependency>,
+    pub env_files: Vec<(usize, String)>,
     /// Behind a profile or scaled to zero, so Compose may not create it.
     pub optional: bool,
 }
@@ -39,7 +40,7 @@ pub(crate) struct Ports {
     pub entry_ranges: Vec<Range<usize>>,
 }
 
-const FIELDS: [&str; 8] = [
+const FIELDS: [&str; 9] = [
     "mem_limit",
     "image",
     "restart",
@@ -48,6 +49,7 @@ const FIELDS: [&str; 8] = [
     "scale",
     "healthcheck",
     "depends_on",
+    "env_file",
 ];
 
 pub(crate) fn project_name(
@@ -90,6 +92,7 @@ impl Project {
             let mut dep_order: HashMap<&str, Vec<(&str, usize)>> = HashMap::new();
             let mut dep_seen: HashSet<(&str, &str)> = HashSet::new();
             let mut dep_conditions: HashMap<(&str, &str), (String, Range<usize>)> = HashMap::new();
+            let mut env_file_long: HashMap<&str, Vec<(usize, String)>> = HashMap::new();
             for mapping in doc.mappings {
                 match mapping.path.as_slice() {
                     [root, key] if root == "services" => {
@@ -134,6 +137,16 @@ impl Project {
                     }
                     [root, key, field, _] if root == "services" && field == "ports" => {
                         nested_ports.insert(key.as_str());
+                    }
+                    [root, key, field, prop]
+                        if root == "services" && field == "env_file" && prop == "path" =>
+                    {
+                        if let Some(val) = scalar(doc.source, mapping) {
+                            env_file_long
+                                .entry(key.as_str())
+                                .or_default()
+                                .push((mapping.line, val.to_owned()));
+                        }
                     }
                     [root, key, deploy, replicas]
                         if root == "services"
@@ -202,6 +215,28 @@ impl Project {
                     } else {
                         Vec::new()
                     };
+                    let env_files = if let Some(env_field) = field(key, "env_file") {
+                        if let Some(val) = scalar(doc.source, env_field) {
+                            vec![(env_field.line, val.to_owned())]
+                        } else if let Some(items) =
+                            sequence_scalars_with_ranges(doc.source, env_field.line)
+                        {
+                            items
+                                .into_iter()
+                                .map(|(item, range)| {
+                                    let item_line = doc.source[..range.start]
+                                        .bytes()
+                                        .filter(|b| *b == b'\n')
+                                        .count();
+                                    (item_line, unquote(&item).to_owned())
+                                })
+                                .collect()
+                        } else {
+                            env_file_long.remove(key.as_str()).unwrap_or_default()
+                        }
+                    } else {
+                        Vec::new()
+                    };
                     services.push(Service {
                         name: key.clone(),
                         line,
@@ -212,6 +247,7 @@ impl Project {
                         has_healthcheck,
                         healthcheck_disabled: hc_disabled,
                         depends_on,
+                        env_files,
                         optional: fields.contains_key(&(key.as_str(), "profiles"))
                             || zero_replicas.contains(key.as_str())
                             || field(key, "scale")
@@ -226,6 +262,33 @@ impl Project {
             services,
         }
     }
+}
+
+/// Extract uninterpolated `env_file:` paths declared in a Compose file.
+pub fn extract_env_files(source: &str) -> Vec<String> {
+    let mut syntax = dockyard_editor::Syntax::new(dockyard_editor::Language::Yaml);
+    syntax.highlight(source);
+    let mappings = syntax.mappings(source);
+    let env = dockyard_editor::EnvMap::default();
+    let store = dockyard_core::Store::new(Default::default());
+    let backend = dockyard_core::BackendId("local".into());
+    let doc = Document {
+        source,
+        mappings: &mappings,
+        env: &env,
+        store: &store,
+        backend: &backend,
+    };
+    let project = Project::parse(&doc, None);
+    let mut out = Vec::new();
+    for svc in project.services {
+        for (_, path) in svc.env_files {
+            if !path.is_empty() && !path.contains("${") && !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out
 }
 
 fn scalar<'a>(source: &'a str, mapping: &Mapping) -> Option<&'a str> {
@@ -916,6 +979,7 @@ mod tests {
             &Document {
                 source,
                 mappings: &syntax.mappings(source),
+                env: &dockyard_editor::EnvMap::default(),
                 store: &Store::new(Default::default()),
                 backend: &BackendId("test".into()),
             },
@@ -1030,6 +1094,7 @@ mod tests {
         let doc = Document {
             source,
             mappings: &syntax.mappings(source),
+            env: &dockyard_editor::EnvMap::default(),
             store: &Store::new(Default::default()),
             backend: &BackendId("test".into()),
         };

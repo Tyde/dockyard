@@ -1,7 +1,8 @@
 //! Container image reference parsing, version matching, and cached OCI/Docker Hub tag lookup.
 
 use dockyard_editor::{
-    ImageLookupFn, ImageTagEntry, ImageUpdateInfo, ImageUpdateStatus, TagCategory,
+    ClosestVersion, ImageLookupFn, ImageTagEntry, ImageUpdateInfo, ImageUpdateStatus, TagCategory,
+    VersionMatchKind,
 };
 use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Empty, Limited};
@@ -20,6 +21,7 @@ const CACHE_TTL: Duration = Duration::from_secs(600);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const DOCKER_HUB_REGISTRY: &str = "registry-1.docker.io";
+const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ParsedImage {
@@ -171,11 +173,13 @@ pub(crate) fn parse_tag_version(tag: &str) -> Option<TagVersion> {
     })
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct RawTag {
     name: String,
     updated: Option<String>,
     size_bytes: Option<u64>,
+    digest: Option<String>,
+    child_digests: Vec<String>,
 }
 
 fn display_registry(parsed: &ParsedImage) -> String {
@@ -201,17 +205,26 @@ pub(crate) fn evaluate_tags(
         .iter()
         .map(|t| RawTag {
             name: t.clone(),
-            updated: None,
-            size_bytes: None,
+            ..Default::default()
         })
         .collect();
     evaluate_tags_with_meta(parsed, &raw, source_note)
 }
 
+#[cfg(test)]
 fn evaluate_tags_with_meta(
     parsed: &ParsedImage,
     raw_tags: &[RawTag],
     source_note: Option<String>,
+) -> ImageUpdateInfo {
+    evaluate_tags_with_closest(parsed, raw_tags, source_note, None)
+}
+
+fn evaluate_tags_with_closest(
+    parsed: &ParsedImage,
+    raw_tags: &[RawTag],
+    source_note: Option<String>,
+    closest: Option<ClosestVersion>,
 ) -> ImageUpdateInfo {
     let registry = display_registry(parsed);
     let tags: Vec<String> = raw_tags
@@ -219,6 +232,67 @@ fn evaluate_tags_with_meta(
         .filter(|t| !is_artifact_tag(&t.name))
         .map(|t| t.name.clone())
         .collect();
+
+    if let Some(cv) = closest {
+        let rec = cv.tag.clone();
+        let rec_ver = parse_tag_version(&rec);
+        let mut newer_versions = vec![rec.clone()];
+        for candidate in [cv.previous.as_ref(), cv.next.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if !newer_versions.contains(candidate) && newer_versions.len() < 5 {
+                newer_versions.push(candidate.clone());
+            }
+        }
+        let newest_stable = canonical_stable_tags(raw_tags)
+            .into_iter()
+            .next_back()
+            .map(|(_, t)| t);
+        if let Some(newest) = newest_stable
+            && !newer_versions.contains(&newest)
+            && newer_versions.len() < 5
+        {
+            newer_versions.push(newest);
+        }
+
+        let current_label = if !parsed.tag.is_empty() {
+            parsed.tag.clone()
+        } else {
+            parsed
+                .digest
+                .as_deref()
+                .map(|d| d.chars().take(19).collect())
+                .unwrap_or_else(|| "@digest".into())
+        };
+        let all_tags = build_all_tags(
+            raw_tags,
+            &current_label,
+            Some(rec.as_str()),
+            rec_ver.as_ref(),
+        );
+        let has_newer = all_tags.iter().any(|t| t.category == TagCategory::Newer);
+        let status = if cv.kind == VersionMatchKind::ExactDigest && !has_newer {
+            ImageUpdateStatus::UpToDate
+        } else {
+            ImageUpdateStatus::UpdateAvailable
+        };
+        let note = Some(match source_note {
+            Some(extra) => format!("{} ({extra}).", cv.reason),
+            None => format!("{}.", cv.reason),
+        });
+        return ImageUpdateInfo {
+            status,
+            registry,
+            repository: parsed.display_repo.clone(),
+            current_tag: current_label,
+            recommended: Some(rec),
+            newer_versions,
+            all_tags,
+            closest_version: Some(cv),
+            note,
+        };
+    }
 
     if parsed.tag.is_empty() && parsed.digest.is_some() {
         return ImageUpdateInfo {
@@ -229,6 +303,7 @@ fn evaluate_tags_with_meta(
             recommended: None,
             newer_versions: Vec::new(),
             all_tags: build_all_tags(raw_tags, &parsed.tag, None, None),
+            closest_version: None,
             note: Some("Pinned by immutable digest.".into()),
         };
     }
@@ -269,6 +344,7 @@ fn evaluate_tags_with_meta(
             recommended: None,
             newer_versions,
             all_tags: build_all_tags(raw_tags, &parsed.tag, None, None),
+            closest_version: None,
             note: Some(match source_note {
                 Some(extra) => format!("{note} ({extra})"),
                 None => note.to_owned(),
@@ -285,6 +361,7 @@ fn evaluate_tags_with_meta(
             recommended: None,
             newer_versions: Vec::new(),
             all_tags: build_all_tags(raw_tags, &parsed.tag, None, None),
+            closest_version: None,
             note: Some(format!(
                 "Non-semver tag '{}'; automatic version comparison skipped.",
                 parsed.tag
@@ -321,6 +398,7 @@ fn evaluate_tags_with_meta(
             recommended: None,
             newer_versions: Vec::new(),
             all_tags: build_all_tags(raw_tags, &parsed.tag, None, Some(&current_ver)),
+            closest_version: None,
             note: Some(match source_note {
                 Some(extra) => format!("Newest matching tag in registry ({extra})."),
                 None => "Matches newest matching tag seen in registry.".into(),
@@ -374,6 +452,7 @@ fn evaluate_tags_with_meta(
         recommended,
         newer_versions,
         all_tags,
+        closest_version: None,
         note: Some(note),
     }
 }
@@ -467,6 +546,7 @@ pub fn fake_lookup() -> ImageLookupFn {
                     recommended: None,
                     newer_versions: Vec::new(),
                     all_tags: Vec::new(),
+                    closest_version: None,
                     note: Some("Could not parse image reference.".into()),
                 };
             };
@@ -491,6 +571,7 @@ pub fn fake_lookup() -> ImageLookupFn {
                     "latest",
                 ],
                 "shop/worker" => vec!["1.14.2", "1.14.5", "1.15.0", "latest"],
+                "bookorbit/bookorbit" => vec!["v1.2.0", "v1.3.0", "v1.3.1", "v1.4.0", "latest"],
                 "library/postgres" => vec![
                     "15.10-alpine",
                     "16",
@@ -522,8 +603,7 @@ pub fn fake_lookup() -> ImageLookupFn {
             .into_iter()
             .map(|name| RawTag {
                 name: name.to_owned(),
-                updated: None,
-                size_bytes: None,
+                ..Default::default()
             })
             .collect();
 
@@ -536,10 +616,37 @@ pub fn fake_lookup() -> ImageLookupFn {
                     recommended: None,
                     newer_versions: Vec::new(),
                     all_tags: Vec::new(),
+                    closest_version: None,
                     note: Some("Simulated registry has no catalog entry for this image.".into()),
                 };
             }
-            evaluate_tags_with_meta(&parsed, &tags, Some("simulated registry".into()))
+            let closest = if needs_closest_version(&parsed) {
+                let canonical = canonical_stable_tags(&tags);
+                canonical.get(canonical.len() / 2).map(|(_, tag)| {
+                    let idx = canonical.len() / 2;
+                    ClosestVersion {
+                        tag: tag.clone(),
+                        kind: VersionMatchKind::BuildDate,
+                        reason: "Built 2h before this commit".into(),
+                        previous: idx.checked_sub(1).map(|i| canonical[i].1.clone()),
+                        next: canonical.get(idx + 1).map(|(_, t)| t.clone()),
+                        image_created: Some("2026-12-10T12:00:00Z".into()),
+                        revision: parsed
+                            .digest
+                            .as_deref()
+                            .and_then(|d| d.strip_prefix("sha256:"))
+                            .map(|h| h.chars().take(12).collect()),
+                    }
+                })
+            } else {
+                None
+            };
+            evaluate_tags_with_closest(
+                &parsed,
+                &tags,
+                Some("simulated registry".into()),
+                closest,
+            )
         })
     })
 }
@@ -558,6 +665,7 @@ pub fn live_lookup() -> ImageLookupFn {
 struct LiveRegistry {
     client: Client<HttpsConnector<HttpConnector>, Empty<Bytes>>,
     cache: RwLock<HashMap<String, (Instant, Vec<RawTag>)>>,
+    resolved_cache: RwLock<HashMap<String, (Instant, ImageUpdateInfo)>>,
 }
 
 impl LiveRegistry {
@@ -578,6 +686,7 @@ impl LiveRegistry {
         Self {
             client,
             cache: RwLock::new(HashMap::new()),
+            resolved_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -591,9 +700,15 @@ impl LiveRegistry {
                 recommended: None,
                 newer_versions: Vec::new(),
                 all_tags: Vec::new(),
+                closest_version: None,
                 note: Some("Interpolated or invalid image reference.".into()),
             };
         };
+
+        let want_closest = needs_closest_version(&parsed);
+        if want_closest && let Some(cached) = self.cached_resolved(image_ref) {
+            return cached;
+        }
 
         let cache_key = format!(
             "{}/{}#{}",
@@ -603,33 +718,76 @@ impl LiveRegistry {
                 .map(|v| v.major.to_string())
                 .unwrap_or_default()
         );
-        if let Some(tags) = self.cached_tags(&cache_key) {
-            return evaluate_tags_with_meta(&parsed, &tags, None);
-        }
-
-        let major_prefix = parse_tag_version(&parsed.tag).map(|v| v.major);
-        let result = if parsed.registry == DOCKER_HUB_REGISTRY {
-            self.fetch_docker_hub(&parsed.repository, major_prefix)
-                .await
+        let mut oci_token: Option<String> = None;
+        let tags = if let Some(cached) = self.cached_tags(&cache_key) {
+            Ok(cached)
         } else {
-            fetch_oci_tags(&self.client, "https", &parsed.registry, &parsed.repository)
+            let major_prefix = parse_tag_version(&parsed.tag).map(|v| v.major);
+            let fetched = if parsed.registry == DOCKER_HUB_REGISTRY {
+                self.fetch_docker_hub(&parsed.repository, major_prefix)
+                    .await
+            } else {
+                fetch_oci_tags_with(
+                    "https",
+                    &parsed.registry,
+                    &parsed.repository,
+                    &mut oci_token,
+                    |method, url, accept, bearer| async move {
+                        send_request(
+                            &self.client,
+                            method,
+                            &url,
+                            accept.as_deref(),
+                            bearer.as_deref(),
+                        )
+                        .await
+                    },
+                )
                 .await
                 .map(|names| {
                     names
                         .into_iter()
                         .map(|name| RawTag {
                             name,
-                            updated: None,
-                            size_bytes: None,
+                            ..Default::default()
                         })
                         .collect()
                 })
+            };
+            if let Ok(tags) = &fetched {
+                self.store_tags(cache_key, tags.clone());
+            }
+            fetched
         };
 
-        match result {
+        match tags {
             Ok(tags) => {
-                self.store_tags(cache_key, tags.clone());
-                evaluate_tags_with_meta(&parsed, &tags, None)
+                let closest = if want_closest {
+                    resolve_closest_version_with(
+                        "https",
+                        &parsed,
+                        &tags,
+                        &mut oci_token,
+                        |method, url, accept, bearer| async move {
+                            send_request(
+                                &self.client,
+                                method,
+                                &url,
+                                accept.as_deref(),
+                                bearer.as_deref(),
+                            )
+                            .await
+                        },
+                    )
+                    .await
+                } else {
+                    None
+                };
+                let info = evaluate_tags_with_closest(&parsed, &tags, None, closest);
+                if want_closest {
+                    self.store_resolved(image_ref.to_owned(), info.clone());
+                }
+                info
             }
             Err(err) => ImageUpdateInfo {
                 status: ImageUpdateStatus::Unavailable,
@@ -639,6 +797,7 @@ impl LiveRegistry {
                 recommended: None,
                 newer_versions: Vec::new(),
                 all_tags: Vec::new(),
+                closest_version: None,
                 note: Some(err),
             },
         }
@@ -661,6 +820,23 @@ impl LiveRegistry {
         cache.insert(key, (Instant::now(), tags));
     }
 
+    fn cached_resolved(&self, key: &str) -> Option<ImageUpdateInfo> {
+        let cache = self.resolved_cache.read();
+        cache
+            .get(key)
+            .filter(|(at, _)| at.elapsed() < CACHE_TTL)
+            .map(|(_, info)| info.clone())
+    }
+
+    fn store_resolved(&self, key: String, info: ImageUpdateInfo) {
+        let mut cache = self.resolved_cache.write();
+        if cache.len() >= 256 {
+            let cutoff = Instant::now() - CACHE_TTL;
+            cache.retain(|_, (at, _)| *at > cutoff);
+        }
+        cache.insert(key, (Instant::now(), info));
+    }
+
     async fn fetch_docker_hub(
         &self,
         repo: &str,
@@ -672,12 +848,21 @@ impl LiveRegistry {
             results: Vec<HubTag>,
         }
         #[derive(Deserialize)]
+        struct HubImage {
+            #[serde(default)]
+            digest: Option<String>,
+        }
+        #[derive(Deserialize)]
         struct HubTag {
             name: String,
             #[serde(default)]
             last_updated: Option<String>,
             #[serde(default)]
             full_size: Option<u64>,
+            #[serde(default)]
+            digest: Option<String>,
+            #[serde(default)]
+            images: Vec<HubImage>,
         }
 
         let mut seen = HashSet::new();
@@ -700,6 +885,12 @@ impl LiveRegistry {
                                 name: entry.name,
                                 updated: entry.last_updated,
                                 size_bytes: entry.full_size,
+                                digest: entry.digest,
+                                child_digests: entry
+                                    .images
+                                    .into_iter()
+                                    .filter_map(|i| i.digest)
+                                    .collect(),
                             });
                         }
                     }
@@ -716,26 +907,729 @@ impl LiveRegistry {
     }
 }
 
-async fn fetch_oci_tags(
-    client: &Client<HttpsConnector<HttpConnector>, Empty<Bytes>>,
+fn needs_closest_version(parsed: &ParsedImage) -> bool {
+    (parsed.tag.is_empty() && parsed.digest.is_some())
+        || (!parsed.tag.is_empty()
+            && parsed.tag != "latest"
+            && parse_tag_version(&parsed.tag).is_none())
+}
+
+fn canonical_stable_tags(raw_tags: &[RawTag]) -> Vec<(TagVersion, String)> {
+    let mut best_by_tuple: BTreeMap<(u64, u64, u64), (TagVersion, String)> = BTreeMap::new();
+    for raw in raw_tags {
+        if is_artifact_tag(&raw.name) {
+            continue;
+        }
+        let Some(ver) = parse_tag_version(&raw.name) else {
+            continue;
+        };
+        if ver.is_prerelease {
+            continue;
+        }
+        let key = ver.tuple();
+        let replace = match best_by_tuple.get(&key) {
+            None => true,
+            Some((existing_ver, existing_tag)) => {
+                (existing_ver.suffix.is_empty(), existing_tag.len())
+                    < (ver.suffix.is_empty(), raw.name.len())
+                    || (existing_ver.suffix.is_empty() == ver.suffix.is_empty()
+                        && raw.name.len() < existing_tag.len())
+            }
+        };
+        if replace {
+            best_by_tuple.insert(key, (ver, raw.name.clone()));
+        }
+    }
+    best_by_tuple.into_values().collect()
+}
+
+#[derive(Clone, Debug, Default)]
+struct OciManifestMeta {
+    digest: Option<String>,
+    child_digests: Vec<String>,
+    created: Option<String>,
+    version_label: Option<String>,
+    revision: Option<String>,
+}
+
+async fn resolve_closest_version_with<F, Fut>(
+    scheme: &str,
+    parsed: &ParsedImage,
+    raw_tags: &[RawTag],
+    token: &mut Option<String>,
+    send: F,
+) -> Option<ClosestVersion>
+where
+    F: Fn(http::Method, String, Option<String>, Option<String>) -> Fut + Copy,
+    Fut: std::future::Future<Output = Result<(StatusCode, http::HeaderMap, Bytes), String>>,
+{
+    let stable = canonical_stable_tags(raw_tags);
+    if stable.is_empty() {
+        return None;
+    }
+
+    let target_ref = parsed.digest.as_deref().unwrap_or(parsed.tag.as_str());
+    let target_digest = parsed.digest.clone();
+
+    // Signal 1a: Instant in-memory digest match (Docker Hub tags carry manifest + arch digests).
+    if let Some(ref td) = target_digest {
+        let mut matched_idx = None;
+        for (idx, (_, tag_name)) in stable.iter().enumerate() {
+            if raw_tags.iter().any(|r| {
+                r.name == *tag_name
+                    && (r.digest.as_deref() == Some(td.as_str())
+                        || r.child_digests.iter().any(|cd| cd == td))
+            }) {
+                matched_idx = Some(idx);
+            }
+        }
+        if let Some(idx) = matched_idx {
+            return Some(build_closest_result(
+                &stable,
+                idx,
+                VersionMatchKind::ExactDigest,
+                "Exact digest match".into(),
+                None,
+                None,
+                raw_tags
+                    .iter()
+                    .find(|r| r.name == stable[idx].1)
+                    .and_then(|r| r.updated.clone()),
+                None,
+            ));
+        }
+    }
+
+    // Fetch OCI manifest + config metadata for the target commit/digest.
+    let target_meta = fetch_oci_manifest_meta_with(
+        scheme,
+        &parsed.registry,
+        &parsed.repository,
+        target_ref,
+        token,
+        send,
+    )
+    .await
+    .ok();
+
+    let effective_digest = target_digest
+        .clone()
+        .or_else(|| target_meta.as_ref().and_then(|m| m.digest.clone()));
+    let image_created = target_meta.as_ref().and_then(|m| m.created.clone());
+    let revision = target_meta.as_ref().and_then(|m| m.revision.clone());
+
+    // Signal 2 candidate: OCI version label matching a known semver tag.
+    let label_match = target_meta
+        .as_ref()
+        .and_then(|m| m.version_label.as_deref())
+        .and_then(|lbl| find_label_in_stable(&stable, lbl).map(|idx| (idx, lbl.to_owned())));
+
+    // If we have a version label match and a digest, probe that tag first for an exact digest match.
+    if let (Some((lbl_idx, _)), Some(eff_digest)) = (&label_match, &effective_digest)
+        && let Ok(probe) = fetch_oci_manifest_meta_with(
+            scheme,
+            &parsed.registry,
+            &parsed.repository,
+            &stable[*lbl_idx].1,
+            token,
+            send,
+        )
+        .await
+        && meta_matches_digest(&probe, eff_digest)
+    {
+        return Some(build_closest_result(
+            &stable,
+            *lbl_idx,
+            VersionMatchKind::ExactDigest,
+            "Exact digest match".into(),
+            None,
+            None,
+            image_created.or(probe.created),
+            revision.or(probe.revision),
+        ));
+    }
+
+    // Signal 1b: Probe up to 12 most recent stable tags via HEAD for exact digest match.
+    if let Some(eff_digest) = &effective_digest {
+        let probe_indices: Vec<usize> = (0..stable.len()).rev().take(12).collect();
+        // Ensure auth token is populated once before concurrent HEAD batching.
+        if token.is_none()
+            && let Some(&first_idx) = probe_indices.first()
+            && let Ok(head_dig) = head_oci_digest_with(
+                scheme,
+                &parsed.registry,
+                &parsed.repository,
+                &stable[first_idx].1,
+                token,
+                send,
+            )
+            .await
+            && head_dig.as_deref() == Some(eff_digest.as_str())
+        {
+            return Some(build_closest_result(
+                &stable,
+                first_idx,
+                VersionMatchKind::ExactDigest,
+                "Exact digest match".into(),
+                None,
+                None,
+                image_created,
+                revision,
+            ));
+        }
+
+        let start = if token.is_some() { 0 } else { 1 };
+        let remaining = &probe_indices[start.min(probe_indices.len())..];
+        let tok_snapshot = token.clone();
+        for chunk in remaining.chunks(4) {
+            let dig_0 = head_oci_digest_ro(
+                scheme,
+                &parsed.registry,
+                &parsed.repository,
+                &stable[chunk[0]].1,
+                tok_snapshot.as_deref(),
+                send,
+            );
+            let dig_1 = async {
+                if chunk.len() > 1 {
+                    head_oci_digest_ro(
+                        scheme,
+                        &parsed.registry,
+                        &parsed.repository,
+                        &stable[chunk[1]].1,
+                        tok_snapshot.as_deref(),
+                        send,
+                    )
+                    .await
+                } else {
+                    None
+                }
+            };
+            let dig_2 = async {
+                if chunk.len() > 2 {
+                    head_oci_digest_ro(
+                        scheme,
+                        &parsed.registry,
+                        &parsed.repository,
+                        &stable[chunk[2]].1,
+                        tok_snapshot.as_deref(),
+                        send,
+                    )
+                    .await
+                } else {
+                    None
+                }
+            };
+            let dig_3 = async {
+                if chunk.len() > 3 {
+                    head_oci_digest_ro(
+                        scheme,
+                        &parsed.registry,
+                        &parsed.repository,
+                        &stable[chunk[3]].1,
+                        tok_snapshot.as_deref(),
+                        send,
+                    )
+                    .await
+                } else {
+                    None
+                }
+            };
+            let (r0, r1, r2, r3) = tokio::join!(dig_0, dig_1, dig_2, dig_3);
+            for (pos, res) in [r0, r1, r2, r3].into_iter().enumerate() {
+                if pos < chunk.len() && res.as_deref() == Some(eff_digest.as_str()) {
+                    return Some(build_closest_result(
+                        &stable,
+                        chunk[pos],
+                        VersionMatchKind::ExactDigest,
+                        "Exact digest match".into(),
+                        None,
+                        None,
+                        image_created,
+                        revision,
+                    ));
+                }
+            }
+        }
+    }
+
+    // Signal 3: Build-date proximity using Docker Hub `updated` timestamps or O(log2 N) OCI binary search.
+    let target_ts = image_created
+        .as_deref()
+        .and_then(|s| s.parse::<jiff::Timestamp>().ok());
+
+    let mut best_before: Option<(usize, jiff::Timestamp)> = None;
+    let mut best_after: Option<(usize, jiff::Timestamp)> = None;
+
+    if let Some(target_ts) = target_ts {
+        let mut hub_timestamps: Vec<(usize, jiff::Timestamp)> = Vec::new();
+        for (idx, (_, tag_name)) in stable.iter().enumerate() {
+            if let Some(ts) = raw_tags
+                .iter()
+                .find(|r| r.name == *tag_name)
+                .and_then(|r| r.updated.as_deref())
+                .and_then(|u| u.parse::<jiff::Timestamp>().ok())
+            {
+                hub_timestamps.push((idx, ts));
+            }
+        }
+
+        if !hub_timestamps.is_empty() {
+            for (idx, ts) in hub_timestamps {
+                if ts <= target_ts {
+                    if best_before.is_none_or(|(_, prev)| ts >= prev) {
+                        best_before = Some((idx, ts));
+                    }
+                } else if best_after.is_none_or(|(_, prev)| ts <= prev) {
+                    best_after = Some((idx, ts));
+                }
+            }
+        } else {
+            let mut lo = 0usize;
+            let mut hi = stable.len();
+            let mut probes = 0usize;
+            while lo < hi && probes < 8 {
+                let mid = lo + (hi - lo) / 2;
+                probes += 1;
+                let Ok(meta) = fetch_oci_manifest_meta_with(
+                    scheme,
+                    &parsed.registry,
+                    &parsed.repository,
+                    &stable[mid].1,
+                    token,
+                    send,
+                )
+                .await
+                else {
+                    break;
+                };
+                if let Some(eff_digest) = &effective_digest
+                    && meta_matches_digest(&meta, eff_digest)
+                {
+                    return Some(build_closest_result(
+                        &stable,
+                        mid,
+                        VersionMatchKind::ExactDigest,
+                        "Exact digest match".into(),
+                        None,
+                        None,
+                        image_created.or(meta.created),
+                        revision.or(meta.revision),
+                    ));
+                }
+                let Some(mid_ts) = meta
+                    .created
+                    .as_deref()
+                    .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+                else {
+                    break;
+                };
+                if mid_ts <= target_ts {
+                    best_before = Some((mid, mid_ts));
+                    lo = mid + 1;
+                } else {
+                    best_after = Some((mid, mid_ts));
+                    hi = mid;
+                }
+            }
+        }
+    }
+
+    if let Some((idx, label)) = label_match {
+        let prev_override = best_before
+            .map(|(i, _)| i)
+            .filter(|&i| i != idx)
+            .map(|i| stable[i].1.clone());
+        let next_override = best_after
+            .map(|(i, _)| i)
+            .filter(|&i| i != idx)
+            .map(|i| stable[i].1.clone());
+        return Some(build_closest_result(
+            &stable,
+            idx,
+            VersionMatchKind::ImageLabel,
+            format!("Matches image version label ({label})"),
+            prev_override,
+            next_override,
+            image_created,
+            revision,
+        ));
+    }
+
+    if let Some(target_ts) = target_ts {
+        let chosen = match (best_before, best_after) {
+            (Some((bi, bts)), Some((ai, ats))) => {
+                let d_before = target_ts.as_second().saturating_sub(bts.as_second()).abs();
+                let d_after = ats.as_second().saturating_sub(target_ts.as_second()).abs();
+                if d_before <= d_after {
+                    Some((bi, bts, false))
+                } else {
+                    Some((ai, ats, true))
+                }
+            }
+            (Some((bi, bts)), None) => Some((bi, bts, false)),
+            (None, Some((ai, ats))) => Some((ai, ats, true)),
+            (None, None) => None,
+        };
+        if let Some((idx, tag_ts, _)) = chosen {
+            let reason = format_date_proximity(
+                tag_ts,
+                target_ts,
+                idx + 1 == stable.len() && best_after.is_none(),
+                idx == 0 && best_before.is_none(),
+            );
+            let prev_override = best_before
+                .map(|(i, _)| i)
+                .filter(|&i| i != idx)
+                .map(|i| stable[i].1.clone());
+            let next_override = best_after
+                .map(|(i, _)| i)
+                .filter(|&i| i != idx)
+                .map(|i| stable[i].1.clone());
+            return Some(build_closest_result(
+                &stable,
+                idx,
+                VersionMatchKind::BuildDate,
+                reason,
+                prev_override,
+                next_override,
+                image_created,
+                revision,
+            ));
+        }
+    }
+
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_closest_result(
+    stable: &[(TagVersion, String)],
+    idx: usize,
+    kind: VersionMatchKind,
+    reason: String,
+    prev_override: Option<String>,
+    next_override: Option<String>,
+    image_created: Option<String>,
+    revision: Option<String>,
+) -> ClosestVersion {
+    let previous = prev_override.or_else(|| idx.checked_sub(1).map(|i| stable[i].1.clone()));
+    let next = next_override.or_else(|| stable.get(idx + 1).map(|(_, t)| t.clone()));
+    ClosestVersion {
+        tag: stable[idx].1.clone(),
+        kind,
+        reason,
+        previous,
+        next,
+        image_created,
+        revision,
+    }
+}
+
+fn find_label_in_stable(stable: &[(TagVersion, String)], label: &str) -> Option<usize> {
+    let cleaned = label.trim();
+    if let Some(pos) = stable.iter().position(|(_, t)| {
+        t == cleaned
+            || t.strip_prefix('v') == Some(cleaned)
+            || cleaned.strip_prefix('v') == Some(t.as_str())
+    }) {
+        return Some(pos);
+    }
+    let ver = parse_tag_version(cleaned)?;
+    stable.iter().position(|(sv, _)| sv.tuple() == ver.tuple())
+}
+
+fn meta_matches_digest(meta: &OciManifestMeta, target_digest: &str) -> bool {
+    meta.digest.as_deref() == Some(target_digest)
+        || meta.child_digests.iter().any(|d| d == target_digest)
+}
+
+fn format_date_proximity(
+    tag_ts: jiff::Timestamp,
+    target_ts: jiff::Timestamp,
+    is_newest_edge: bool,
+    is_earliest_edge: bool,
+) -> String {
+    let diff = tag_ts.as_second() - target_ts.as_second();
+    let abs = diff.abs();
+    let delta = if abs < 3600 {
+        let mins = (abs / 60).max(1);
+        format!("{mins}m")
+    } else if abs < 86_400 {
+        format!("{}h", abs / 3600)
+    } else {
+        format!("{}d", abs / 86_400)
+    };
+    let dir = if abs < 3600 {
+        return if is_newest_edge {
+            "Newest release · built within 1h of this commit".into()
+        } else if is_earliest_edge {
+            "Earliest release · built within 1h of this commit".into()
+        } else {
+            "Built within 1h of this commit".into()
+        };
+    } else if diff < 0 {
+        format!("{delta} before this commit")
+    } else {
+        format!("{delta} after this commit")
+    };
+    if is_newest_edge {
+        format!("Newest release · built {dir}")
+    } else if is_earliest_edge {
+        format!("Earliest release · built {dir}")
+    } else {
+        format!("Built {dir}")
+    }
+}
+
+async fn oci_authed_request<F, Fut>(
+    method: http::Method,
+    url: &str,
+    accept: Option<&str>,
+    token: &mut Option<String>,
+    send: F,
+) -> Result<(StatusCode, http::HeaderMap, Bytes), String>
+where
+    F: Fn(http::Method, String, Option<String>, Option<String>) -> Fut + Copy,
+    Fut: std::future::Future<Output = Result<(StatusCode, http::HeaderMap, Bytes), String>>,
+{
+    #[derive(Deserialize)]
+    struct TokenResponse {
+        token: Option<String>,
+        access_token: Option<String>,
+    }
+
+    let (status, headers, body) = send(
+        method.clone(),
+        url.to_owned(),
+        accept.map(str::to_owned),
+        token.clone(),
+    )
+    .await?;
+    if status != StatusCode::UNAUTHORIZED {
+        return Ok((status, headers, body));
+    }
+    let Some(challenge) = headers
+        .get(http::header::WWW_AUTHENTICATE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return Ok((status, headers, body));
+    };
+    let Some(token_url) = parse_bearer_challenge(challenge) else {
+        return Ok((status, headers, body));
+    };
+    let (t_status, _, t_body) = send(http::Method::GET, token_url, None, None).await?;
+    if !t_status.is_success() {
+        return Err(format!("Registry returned HTTP {}", t_status.as_u16()));
+    }
+    let token_res: TokenResponse =
+        serde_json::from_slice(&t_body).map_err(|e| format!("Invalid auth JSON: {e}"))?;
+    let acquired = token_res
+        .token
+        .or(token_res.access_token)
+        .ok_or_else(|| "Registry auth response omitted token".to_owned())?;
+    *token = Some(acquired);
+    send(
+        method,
+        url.to_owned(),
+        accept.map(str::to_owned),
+        token.clone(),
+    )
+    .await
+}
+
+async fn head_oci_digest_with<F, Fut>(
     scheme: &str,
     registry: &str,
     repo: &str,
-) -> Result<Vec<String>, String> {
-    fetch_oci_tags_with(scheme, registry, repo, |url, bearer| async move {
-        send_get(client, &url, bearer.as_deref()).await
-    })
+    reference: &str,
+    token: &mut Option<String>,
+    send: F,
+) -> Result<Option<String>, String>
+where
+    F: Fn(http::Method, String, Option<String>, Option<String>) -> Fut + Copy,
+    Fut: std::future::Future<Output = Result<(StatusCode, http::HeaderMap, Bytes), String>>,
+{
+    let url = format!("{scheme}://{registry}/v2/{repo}/manifests/{reference}");
+    let (status, headers, _) =
+        oci_authed_request(http::Method::HEAD, &url, Some(MANIFEST_ACCEPT), token, send).await?;
+    if !status.is_success() {
+        return Err(format!("Registry returned HTTP {}", status.as_u16()));
+    }
+    Ok(headers
+        .get("docker-content-digest")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned))
+}
+
+async fn head_oci_digest_ro<F, Fut>(
+    scheme: &str,
+    registry: &str,
+    repo: &str,
+    reference: &str,
+    token: Option<&str>,
+    send: F,
+) -> Option<String>
+where
+    F: Fn(http::Method, String, Option<String>, Option<String>) -> Fut + Copy,
+    Fut: std::future::Future<Output = Result<(StatusCode, http::HeaderMap, Bytes), String>>,
+{
+    let url = format!("{scheme}://{registry}/v2/{repo}/manifests/{reference}");
+    let (status, headers, _) = send(
+        http::Method::HEAD,
+        url,
+        Some(MANIFEST_ACCEPT.to_owned()),
+        token.map(str::to_owned),
+    )
     .await
+    .ok()?;
+    if !status.is_success() {
+        return None;
+    }
+    headers
+        .get("docker-content-digest")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+}
+
+async fn fetch_oci_manifest_meta_with<F, Fut>(
+    scheme: &str,
+    registry: &str,
+    repo: &str,
+    reference: &str,
+    token: &mut Option<String>,
+    send: F,
+) -> Result<OciManifestMeta, String>
+where
+    F: Fn(http::Method, String, Option<String>, Option<String>) -> Fut + Copy,
+    Fut: std::future::Future<Output = Result<(StatusCode, http::HeaderMap, Bytes), String>>,
+{
+    let url = format!("{scheme}://{registry}/v2/{repo}/manifests/{reference}");
+    let (status, headers, body) =
+        oci_authed_request(http::Method::GET, &url, Some(MANIFEST_ACCEPT), token, send).await?;
+    if !status.is_success() {
+        return Err(format!("Registry returned HTTP {}", status.as_u16()));
+    }
+    let top_digest = headers
+        .get("docker-content-digest")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+        .or_else(|| reference.starts_with("sha256:").then(|| reference.to_owned()));
+
+    let val: serde_json::Value =
+        serde_json::from_slice(&body).map_err(|e| format!("Invalid manifest JSON: {e}"))?;
+
+    let mut meta = OciManifestMeta {
+        digest: top_digest,
+        ..Default::default()
+    };
+    extract_oci_annotations(&val["annotations"], &mut meta);
+
+    let config_digest = if let Some(manifests) = val["manifests"].as_array() {
+        for m in manifests {
+            if let Some(d) = m["digest"].as_str() {
+                meta.child_digests.push(d.to_owned());
+            }
+        }
+        let chosen = select_platform_manifest(manifests)
+            .and_then(|m| m["digest"].as_str())
+            .map(str::to_owned);
+        if let Some(child_ref) = chosen {
+            let child_url = format!("{scheme}://{registry}/v2/{repo}/manifests/{child_ref}");
+            let (c_status, _, c_body) = oci_authed_request(
+                http::Method::GET,
+                &child_url,
+                Some(MANIFEST_ACCEPT),
+                token,
+                send,
+            )
+            .await?;
+            if c_status.is_success()
+                && let Ok(c_val) = serde_json::from_slice::<serde_json::Value>(&c_body)
+            {
+                extract_oci_annotations(&c_val["annotations"], &mut meta);
+                c_val["config"]["digest"].as_str().map(str::to_owned)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        val["config"]["digest"].as_str().map(str::to_owned)
+    };
+
+    if let Some(cfg_digest) = config_digest {
+        let blob_url = format!("{scheme}://{registry}/v2/{repo}/blobs/{cfg_digest}");
+        let (b_status, _, b_body) =
+            oci_authed_request(http::Method::GET, &blob_url, None, token, send).await?;
+        if b_status.is_success()
+            && let Ok(cfg) = serde_json::from_slice::<serde_json::Value>(&b_body)
+        {
+            if meta.created.is_none() {
+                meta.created = cfg["created"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+            }
+            extract_oci_annotations(&cfg["config"]["Labels"], &mut meta);
+        }
+    }
+
+    Ok(meta)
+}
+
+fn select_platform_manifest(manifests: &[serde_json::Value]) -> Option<&serde_json::Value> {
+    let runnable = |m: &&serde_json::Value| {
+        let arch = m["platform"]["architecture"].as_str().unwrap_or("");
+        !arch.is_empty() && arch != "unknown"
+    };
+    manifests
+        .iter()
+        .find(|m| {
+            m["platform"]["os"].as_str() == Some("linux")
+                && m["platform"]["architecture"].as_str() == Some("amd64")
+        })
+        .or_else(|| {
+            manifests.iter().find(|m| {
+                m["platform"]["os"].as_str() == Some("linux")
+                    && m["platform"]["architecture"].as_str() == Some("arm64")
+            })
+        })
+        .or_else(|| manifests.iter().find(runnable))
+        .or_else(|| manifests.first())
+}
+
+fn extract_oci_annotations(obj: &serde_json::Value, meta: &mut OciManifestMeta) {
+    if meta.created.is_none() {
+        meta.created = obj["org.opencontainers.image.created"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+    if meta.version_label.is_none() {
+        meta.version_label = obj["org.opencontainers.image.version"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+    if meta.revision.is_none() {
+        meta.revision = obj["org.opencontainers.image.revision"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
 }
 
 async fn fetch_oci_tags_with<F, Fut>(
     scheme: &str,
     registry: &str,
     repo: &str,
-    get: F,
+    token: &mut Option<String>,
+    send: F,
 ) -> Result<Vec<String>, String>
 where
-    F: Fn(String, Option<String>) -> Fut,
+    F: Fn(http::Method, String, Option<String>, Option<String>) -> Fut + Copy,
     Fut: std::future::Future<Output = Result<(StatusCode, http::HeaderMap, Bytes), String>>,
 {
     #[derive(Deserialize)]
@@ -743,44 +1637,54 @@ where
         #[serde(default)]
         tags: Vec<String>,
     }
-    #[derive(Deserialize)]
-    struct TokenResponse {
-        token: Option<String>,
-        access_token: Option<String>,
-    }
 
-    let url = format!("{scheme}://{registry}/v2/{repo}/tags/list?n=500");
-    let (status, headers, body) = get(url.clone(), None).await?;
-    if status == StatusCode::OK {
+    let mut url = format!("{scheme}://{registry}/v2/{repo}/tags/list?n=500");
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for _ in 0..4 {
+        let (status, headers, body) =
+            oci_authed_request(http::Method::GET, &url, None, token, send).await?;
+        if !status.is_success() {
+            return Err(format!("Registry returned HTTP {}", status.as_u16()));
+        }
         let parsed: OciTags =
             serde_json::from_slice(&body).map_err(|e| format!("Invalid registry JSON: {e}"))?;
-        return Ok(parsed.tags);
-    }
-    if status == StatusCode::UNAUTHORIZED
-        && let Some(challenge) = headers
-            .get(http::header::WWW_AUTHENTICATE)
+        for tag in parsed.tags {
+            if seen.insert(tag.clone()) {
+                out.push(tag);
+            }
+            if out.len() >= 2000 {
+                return Ok(out);
+            }
+        }
+        let Some(next_url) = headers
+            .get(http::header::LINK)
             .and_then(|v| v.to_str().ok())
-        && let Some(token_url) = parse_bearer_challenge(challenge)
-    {
-        let (t_status, _, t_body) = get(token_url, None).await?;
-        if !t_status.is_success() {
-            return Err(format!("Registry returned HTTP {}", t_status.as_u16()));
-        }
-        let token_res: TokenResponse =
-            serde_json::from_slice(&t_body).map_err(|e| format!("Invalid auth JSON: {e}"))?;
-        let token = token_res
-            .token
-            .or(token_res.access_token)
-            .ok_or_else(|| "Registry auth response omitted token".to_owned())?;
-        let (l_status, _, l_body) = get(url, Some(token)).await?;
-        if !l_status.is_success() {
-            return Err(format!("Registry returned HTTP {}", l_status.as_u16()));
-        }
-        let parsed: OciTags =
-            serde_json::from_slice(&l_body).map_err(|e| format!("Invalid registry JSON: {e}"))?;
-        return Ok(parsed.tags);
+            .and_then(|link| parse_next_link(link, &url))
+        else {
+            break;
+        };
+        url = next_url;
     }
-    Err(format!("Registry returned HTTP {}", status.as_u16()))
+    Ok(out)
+}
+
+fn parse_next_link(header: &str, current_url: &str) -> Option<String> {
+    for part in header.split(',') {
+        let mut segments = part.split(';');
+        let target = segments.next()?.trim();
+        let is_next = segments.any(|s| {
+            let trimmed = s.trim();
+            trimmed.eq_ignore_ascii_case("rel=\"next\"") || trimmed.eq_ignore_ascii_case("rel=next")
+        });
+        if is_next
+            && let Some(inner) = target.strip_prefix('<').and_then(|s| s.strip_suffix('>'))
+        {
+            let base = url::Url::parse(current_url).ok()?;
+            return base.join(inner).ok().map(String::from);
+        }
+    }
+    None
 }
 
 pub(crate) fn parse_bearer_challenge(header: &str) -> Option<String> {
@@ -824,44 +1728,76 @@ async fn get_json<T: serde::de::DeserializeOwned>(
     url: &str,
     bearer: Option<&str>,
 ) -> Result<T, String> {
-    let (status, _, body) = send_get(client, url, bearer).await?;
+    let (status, _, body) = send_request(client, http::Method::GET, url, None, bearer).await?;
     if !status.is_success() {
         return Err(format!("Registry returned HTTP {}", status.as_u16()));
     }
     serde_json::from_slice(&body).map_err(|e| format!("Invalid registry JSON: {e}"))
 }
 
-async fn send_get(
+async fn send_request(
     client: &Client<HttpsConnector<HttpConnector>, Empty<Bytes>>,
+    mut method: http::Method,
     url: &str,
+    accept: Option<&str>,
     bearer: Option<&str>,
 ) -> Result<(StatusCode, http::HeaderMap, Bytes), String> {
-    let mut builder = Request::builder()
-        .method("GET")
-        .uri(url)
-        .header(http::header::USER_AGENT, "dockyard/0.1")
-        .header(http::header::ACCEPT, "application/json");
-    if let Some(token) = bearer {
-        builder = builder.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
-    }
-    let req = builder
-        .body(Empty::new())
-        .map_err(|e| format!("Invalid registry URL: {e}"))?;
+    let mut current_url = url.to_owned();
+    let mut current_bearer = bearer.map(str::to_owned);
+    for _ in 0..=3 {
+        let mut builder = Request::builder()
+            .method(method.clone())
+            .uri(&current_url)
+            .header(http::header::USER_AGENT, "dockyard/0.1")
+            .header(
+                http::header::ACCEPT,
+                accept.unwrap_or("application/json"),
+            );
+        if let Some(token) = &current_bearer {
+            builder = builder.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let req = builder
+            .body(Empty::new())
+            .map_err(|e| format!("Invalid registry URL: {e}"))?;
 
-    let resp = tokio::time::timeout(REQUEST_TIMEOUT, client.request(req))
+        let resp = tokio::time::timeout(REQUEST_TIMEOUT, client.request(req))
+            .await
+            .map_err(|_| "Registry request timed out".to_owned())?
+            .map_err(|e| format!("Registry unreachable: {e}"))?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        if matches!(
+            status,
+            StatusCode::MOVED_PERMANENTLY
+                | StatusCode::FOUND
+                | StatusCode::SEE_OTHER
+                | StatusCode::TEMPORARY_REDIRECT
+                | StatusCode::PERMANENT_REDIRECT
+        ) && let Some(location) = headers
+            .get(http::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            && let Ok(base) = url::Url::parse(&current_url)
+            && let Ok(next) = base.join(location)
+        {
+            if next.host_str() != base.host_str() {
+                current_bearer = None;
+            }
+            if status == StatusCode::SEE_OTHER {
+                method = http::Method::GET;
+            }
+            current_url = next.into();
+            continue;
+        }
+        let collected = tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            Limited::new(resp.into_body(), MAX_BODY_BYTES).collect(),
+        )
         .await
-        .map_err(|_| "Registry request timed out".to_owned())?
-        .map_err(|e| format!("Registry unreachable: {e}"))?;
-    let status = resp.status();
-    let headers = resp.headers().clone();
-    let collected = tokio::time::timeout(
-        REQUEST_TIMEOUT,
-        Limited::new(resp.into_body(), MAX_BODY_BYTES).collect(),
-    )
-    .await
-    .map_err(|_| "Registry response timed out".to_owned())?
-    .map_err(|e| format!("Failed reading registry response: {e}"))?;
-    Ok((status, headers, collected.to_bytes()))
+        .map_err(|_| "Registry response timed out".to_owned())?
+        .map_err(|e| format!("Failed reading registry response: {e}"))?;
+        return Ok((status, headers, collected.to_bytes()));
+    }
+    Err("Too many registry redirects".into())
 }
 
 #[cfg(test)]
@@ -947,8 +1883,13 @@ mod tests {
         use hyper_util::rt::TokioIo;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let tags = fetch_oci_tags_with("http", "mock.registry", "org/app", |url, bearer| {
-            async move {
+        let mut token = None;
+        let tags = fetch_oci_tags_with(
+            "http",
+            "mock.registry",
+            "org/app",
+            &mut token,
+            |method, url, _accept, bearer| async move {
                 let (client_io, mut server_io) = tokio::io::duplex(4096);
                 let parsed_url: http::Uri = url.parse().unwrap();
                 let path = parsed_url
@@ -957,6 +1898,7 @@ mod tests {
                     .unwrap_or("/")
                     .to_owned();
 
+                let path_for_server = path.clone();
                 tokio::spawn(async move {
                     let mut buf = [0_u8; 2048];
                     let n = server_io.read(&mut buf).await.unwrap();
@@ -976,10 +1918,17 @@ mod tests {
                             body.len()
                         );
                         server_io.write_all(resp.as_bytes()).await.unwrap();
-                    } else {
-                        let body = r#"{"name":"org/app","tags":["v1.0.0","v1.1.0","v2.0.0"]}"#;
+                    } else if path_for_server.contains("page=2") {
+                        let body = r#"{"name":"org/app","tags":["v2.0.0"]}"#;
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        server_io.write_all(resp.as_bytes()).await.unwrap();
+                    } else {
+                        let body = r#"{"name":"org/app","tags":["v1.0.0","v1.1.0"]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nLink: </v2/org/app/tags/list?page=2>; rel=\"next\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         );
                         server_io.write_all(resp.as_bytes()).await.unwrap();
@@ -994,7 +1943,7 @@ mod tests {
                     let _ = conn.await;
                 });
                 let mut builder = Request::builder()
-                    .method("GET")
+                    .method(method)
                     .uri(path)
                     .header(http::header::HOST, "mock.registry");
                 if let Some(tok) = bearer {
@@ -1006,11 +1955,12 @@ mod tests {
                 let headers = resp.headers().clone();
                 let body = resp.into_body().collect().await.unwrap().to_bytes();
                 Ok((status, headers, body))
-            }
-        })
+            },
+        )
         .await
         .unwrap();
         assert_eq!(tags, ["v1.0.0", "v1.1.0", "v2.0.0"]);
+        assert_eq!(token.as_deref(), Some("secret-tok"));
     }
 
     #[tokio::test]
@@ -1019,43 +1969,39 @@ mod tests {
         let raw = vec![
             RawTag {
                 name: "7.2.6".into(),
-                updated: None,
-                size_bytes: None,
+                ..Default::default()
             },
             RawTag {
                 name: "7.4".into(),
                 updated: Some("2026-12-01T00:00:00Z".into()),
                 size_bytes: Some(120_000_000),
+                ..Default::default()
             },
             RawTag {
                 name: "7.4.3".into(),
                 updated: Some("2026-12-10T00:00:00Z".into()),
                 size_bytes: Some(125_000_000),
+                ..Default::default()
             },
             RawTag {
                 name: "7.4.3-alpine".into(),
-                updated: None,
-                size_bytes: None,
+                ..Default::default()
             },
             RawTag {
                 name: "8.0.0-rc1".into(),
-                updated: None,
-                size_bytes: None,
+                ..Default::default()
             },
             RawTag {
                 name: "latest".into(),
-                updated: None,
-                size_bytes: None,
+                ..Default::default()
             },
             RawTag {
                 name: "sha256-deadbeef.sig".into(),
-                updated: None,
-                size_bytes: None,
+                ..Default::default()
             },
             RawTag {
                 name: "sha256-deadbeef.att".into(),
-                updated: None,
-                size_bytes: None,
+                ..Default::default()
             },
         ];
         let info = evaluate_tags_with_meta(&parsed, &raw, None);
@@ -1094,5 +2040,217 @@ mod tests {
         assert_eq!(fake_info.registry, "docker.io");
         assert_eq!(fake_info.recommended.as_deref(), Some("7.4.3"));
         assert!(fake_info.all_tags.len() >= 8);
+    }
+
+    #[tokio::test]
+    async fn resolves_closest_version_by_exact_digest_label_and_binary_date_search() {
+        let tags: Vec<RawTag> = ["v1.0.0", "v1.1.0", "v1.2.0", "v1.3.0", "v1.4.0"]
+            .into_iter()
+            .map(|name| RawTag {
+                name: name.into(),
+                ..Default::default()
+            })
+            .collect();
+
+        // 1. Exact digest match (multi-arch OCI index + child digest + attestation skipped).
+        let parsed_digest =
+            parse_image_ref("ghcr.io/bookorbit/bookorbit@sha256:1534bc").unwrap();
+        let mut token = Some("tok".into());
+        let exact = resolve_closest_version_with(
+            "https",
+            &parsed_digest,
+            &tags,
+            &mut token,
+            |method, url, _, _| async move {
+                let json = |val: serde_json::Value, digest: Option<&str>| {
+                    let mut h = http::HeaderMap::new();
+                    if let Some(d) = digest {
+                        h.insert("docker-content-digest", d.parse().unwrap());
+                    }
+                    Ok((
+                        StatusCode::OK,
+                        h,
+                        Bytes::from(serde_json::to_vec(&val).unwrap()),
+                    ))
+                };
+                if url.ends_with("/manifests/sha256:1534bc") {
+                    return json(
+                        serde_json::json!({
+                            "manifests": [
+                                {"digest": "sha256:attest", "platform": {"architecture": "unknown", "os": "unknown"}},
+                                {"digest": "sha256:amd64_1534", "platform": {"architecture": "amd64", "os": "linux"}}
+                            ]
+                        }),
+                        Some("sha256:1534bc"),
+                    );
+                }
+                if url.ends_with("/manifests/sha256:amd64_1534") {
+                    return json(
+                        serde_json::json!({"config": {"digest": "sha256:cfg_target"}}),
+                        Some("sha256:amd64_1534"),
+                    );
+                }
+                if url.ends_with("/blobs/sha256:cfg_target") {
+                    return json(
+                        serde_json::json!({
+                            "created": "2026-12-05T12:00:00Z",
+                            "config": {"Labels": {"org.opencontainers.image.revision": "abcdef123456"}}
+                        }),
+                        None,
+                    );
+                }
+                if method == http::Method::HEAD && url.ends_with("/manifests/v1.3.0") {
+                    return json(serde_json::json!({}), Some("sha256:1534bc"));
+                }
+                json(serde_json::json!({}), Some("sha256:other"))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(exact.tag, "v1.3.0");
+        assert_eq!(exact.kind, VersionMatchKind::ExactDigest);
+        assert_eq!(exact.previous.as_deref(), Some("v1.2.0"));
+        assert_eq!(exact.next.as_deref(), Some("v1.4.0"));
+        assert_eq!(exact.revision.as_deref(), Some("abcdef123456"));
+
+        // 2. Build-date binary search when commit digest has no matching tag.
+        let mut token = Some("tok".into());
+        let by_date = resolve_closest_version_with(
+            "https",
+            &parsed_digest,
+            &tags,
+            &mut token,
+            |method, url, _, _| async move {
+                let json = |val: serde_json::Value, digest: Option<&str>| {
+                    let mut h = http::HeaderMap::new();
+                    if let Some(d) = digest {
+                        h.insert("docker-content-digest", d.parse().unwrap());
+                    }
+                    Ok((
+                        StatusCode::OK,
+                        h,
+                        Bytes::from(serde_json::to_vec(&val).unwrap()),
+                    ))
+                };
+                if method == http::Method::HEAD {
+                    return json(serde_json::json!({}), Some("sha256:different"));
+                }
+                if url.ends_with("/manifests/sha256:1534bc") {
+                    return json(
+                        serde_json::json!({"config": {"digest": "sha256:cfg_commit"}}),
+                        Some("sha256:1534bc"),
+                    );
+                }
+                if url.ends_with("/blobs/sha256:cfg_commit") {
+                    return json(
+                        serde_json::json!({"created": "2026-12-05T10:00:00Z"}),
+                        None,
+                    );
+                }
+                for (tag, cfg, date) in [
+                    ("v1.0.0", "sha256:c0", "2026-12-01T00:00:00Z"),
+                    ("v1.1.0", "sha256:c1", "2026-12-02T00:00:00Z"),
+                    ("v1.2.0", "sha256:c2", "2026-12-05T08:00:00Z"),
+                    ("v1.3.0", "sha256:c3", "2026-12-08T00:00:00Z"),
+                    ("v1.4.0", "sha256:c4", "2026-12-10T00:00:00Z"),
+                ] {
+                    if url.ends_with(&format!("/manifests/{tag}")) {
+                        return json(
+                            serde_json::json!({"config": {"digest": cfg}}),
+                            Some("sha256:tag_dig"),
+                        );
+                    }
+                    if url.ends_with(&format!("/blobs/{cfg}")) {
+                        return json(serde_json::json!({"created": date}), None);
+                    }
+                }
+                json(serde_json::json!({}), None)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(by_date.tag, "v1.2.0");
+        assert_eq!(by_date.kind, VersionMatchKind::BuildDate);
+        assert_eq!(by_date.previous.as_deref(), Some("v1.1.0"));
+        assert_eq!(by_date.next.as_deref(), Some("v1.3.0"));
+        assert!(by_date.reason.contains("2h before this commit"));
+
+        // 3. OCI version label match.
+        let mut token = Some("tok".into());
+        let by_label = resolve_closest_version_with(
+            "https",
+            &parsed_digest,
+            &tags,
+            &mut token,
+            |method, url, _, _| async move {
+                let json = |val: serde_json::Value, digest: Option<&str>| {
+                    let mut h = http::HeaderMap::new();
+                    if let Some(d) = digest {
+                        h.insert("docker-content-digest", d.parse().unwrap());
+                    }
+                    Ok((
+                        StatusCode::OK,
+                        h,
+                        Bytes::from(serde_json::to_vec(&val).unwrap()),
+                    ))
+                };
+                if method == http::Method::HEAD {
+                    return json(serde_json::json!({}), Some("sha256:other"));
+                }
+                if url.ends_with("/manifests/sha256:1534bc") {
+                    return json(
+                        serde_json::json!({"config": {"digest": "sha256:cfg_lbl"}}),
+                        Some("sha256:1534bc"),
+                    );
+                }
+                if url.ends_with("/blobs/sha256:cfg_lbl") {
+                    return json(
+                        serde_json::json!({
+                            "config": {"Labels": {"org.opencontainers.image.version": "1.1.0"}}
+                        }),
+                        None,
+                    );
+                }
+                json(
+                    serde_json::json!({"config": {"digest": "sha256:other_cfg"}}),
+                    Some("sha256:other"),
+                )
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(by_label.tag, "v1.1.0");
+        assert_eq!(by_label.kind, VersionMatchKind::ImageLabel);
+        assert!(by_label.reason.contains("1.1.0"));
+
+        // 4. Docker Hub in-memory digest & updated timestamps.
+        let hub_parsed = parse_image_ref("bookorbit/app@sha256:hub_child").unwrap();
+        let hub_tags = vec![
+            RawTag {
+                name: "1.0.0".into(),
+                updated: Some("2026-12-01T00:00:00Z".into()),
+                digest: Some("sha256:hub_100".into()),
+                ..Default::default()
+            },
+            RawTag {
+                name: "1.1.0".into(),
+                updated: Some("2026-12-05T00:00:00Z".into()),
+                digest: Some("sha256:hub_index".into()),
+                child_digests: vec!["sha256:hub_child".into()],
+                ..Default::default()
+            },
+        ];
+        let mut none_tok = None;
+        let hub_match = resolve_closest_version_with(
+            "https",
+            &hub_parsed,
+            &hub_tags,
+            &mut none_tok,
+            |_, _, _, _| async { unreachable!("in-memory hub match avoids HTTP") },
+        )
+        .await
+        .unwrap();
+        assert_eq!(hub_match.tag, "1.1.0");
+        assert_eq!(hub_match.kind, VersionMatchKind::ExactDigest);
     }
 }

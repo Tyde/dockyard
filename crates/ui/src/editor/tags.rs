@@ -6,7 +6,9 @@ use crate::{
     ghost_button_style, h_divider, link_button_style, primary_button_style, secondary_button_style,
 };
 use dockyard_core::{BackendId, ResourceKind, Store};
-use dockyard_editor::{ImageQuery, ImageTagEntry, ImageUpdateInfo, ImageUpdateStatus, TagCategory};
+use dockyard_editor::{
+    ImageQuery, ImageTagEntry, ImageUpdateInfo, ImageUpdateStatus, TagCategory, VersionMatchKind,
+};
 use iced::widget::{
     Space, button, column, container, mouse_area, row, scrollable, text, text_input,
 };
@@ -226,7 +228,13 @@ impl TagsPanel {
         let (status_label, status_color) = match self.info.status {
             ImageUpdateStatus::Loading => ("Checking…", T.text.secondary),
             ImageUpdateStatus::UpToDate => ("Up to date", T.status.ok),
-            ImageUpdateStatus::UpdateAvailable => ("Update available", T.status.warn),
+            ImageUpdateStatus::UpdateAvailable => {
+                if self.info.closest_version.is_some() {
+                    ("Closest version", T.text.link_on_panel)
+                } else {
+                    ("Update available", T.status.warn)
+                }
+            }
             ImageUpdateStatus::MutableTag => ("Mutable tag", T.status.warn),
             ImageUpdateStatus::Unavailable => ("Unavailable", T.text.muted),
         };
@@ -290,26 +298,58 @@ impl TagsPanel {
         .align_y(Alignment::Center);
 
         if !read_only
-            && self.query.editable
+            && self.query.can_apply()
             && let Some(rec) = &self.info.recommended
         {
+            let label = if let Some(env_target) = &self.query.env_target {
+                format!("Update {} to {rec}", env_target.var_name)
+            } else if self.info.closest_version.is_some() {
+                format!("Switch to {rec}")
+            } else {
+                format!("Update to {rec}")
+            };
             summary_row = summary_row.push(
-                button(
-                    text(format!("Update to {rec}"))
-                        .size(T.fonts.log_size)
-                        .font(font_ui_medium()),
-                )
-                .padding([U * 0.75, U * 2.0])
-                .style(primary_button_style)
-                .on_press(Message::ImageTagsApply(rec.clone())),
+                button(text(label).size(T.fonts.log_size).font(font_ui_medium()))
+                    .padding([U * 0.75, U * 2.0])
+                    .style(primary_button_style)
+                    .on_press(Message::ImageTagsApply(rec.clone())),
             );
-        } else if !self.query.editable {
+        } else if !self.query.can_apply() {
             summary_row = summary_row.push(
                 text("Interpolated image ref · copy a tag to update your variable")
                     .size(11.0)
                     .color(color(T.text.muted)),
             );
-        } else if let Some(note) = &self.info.note {
+        }
+        if let Some(closest) = &self.info.closest_version {
+            let (kind_label, kind_bg, kind_fg) = match closest.kind {
+                VersionMatchKind::ExactDigest => ("Exact match", T.bg.ok, T.status.ok),
+                VersionMatchKind::ImageLabel => ("Version label", T.bg.selection, T.text.primary),
+                VersionMatchKind::BuildDate => {
+                    ("Closest by date", T.bg.warn, T.text.warn_card_title)
+                }
+            };
+            let mut detail = closest.reason.clone();
+            if let Some(prev) = &closest.previous {
+                detail.push_str(&format!(" · Prev: {prev}"));
+            }
+            if let Some(next) = &closest.next {
+                detail.push_str(&format!(" · Next: {next}"));
+            }
+            summary_row = summary_row.push(
+                row![
+                    pill_badge(kind_label, kind_bg, kind_fg),
+                    text(detail)
+                        .size(11.0)
+                        .color(color(T.text.muted))
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                ]
+                .spacing(U)
+                .align_y(Alignment::Center),
+            );
+        } else if self.query.can_apply()
+            && let Some(note) = &self.info.note
+        {
             summary_row = summary_row.push(
                 text(note.clone())
                     .size(11.0)
@@ -623,7 +663,17 @@ impl TagsPanel {
             match entry.category {
                 TagCategory::Current => r = r.push(pill_badge("Current", T.bg.ok, T.status.ok)),
                 TagCategory::Recommended => {
-                    r = r.push(pill_badge("Recommended", T.bg.warn, T.text.warn_card_title));
+                    let badge = if self
+                        .info
+                        .closest_version
+                        .as_ref()
+                        .is_some_and(|c| c.tag == entry.tag)
+                    {
+                        "Closest"
+                    } else {
+                        "Recommended"
+                    };
+                    r = r.push(pill_badge(badge, T.bg.warn, T.text.warn_card_title));
                 }
                 TagCategory::Newer => {
                     r = r.push(pill_badge("Newer", T.bg.selection, T.text.primary));
@@ -674,7 +724,8 @@ impl TagsPanel {
                 );
             }
 
-            let can_apply = !read_only && self.query.editable && entry.tag != self.info.current_tag;
+            let can_apply =
+                !read_only && self.query.can_apply() && entry.tag != self.info.current_tag;
             if can_apply {
                 r = r.push(
                     button(text("Use").size(11.0).font(font_ui_medium()))
@@ -973,6 +1024,7 @@ mod tests {
             value_range: 0..9,
             quote: None,
             editable: true,
+            env_target: None,
         };
         let info = ImageUpdateInfo {
             status: ImageUpdateStatus::UpdateAvailable,
@@ -1031,6 +1083,7 @@ mod tests {
                     size_bytes: None,
                 },
             ],
+            closest_version: None,
             note: None,
         };
         TagsPanel::new(0, query, "redis:7.4".into(), info, local_tags)

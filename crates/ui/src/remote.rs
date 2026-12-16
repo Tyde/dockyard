@@ -190,12 +190,15 @@ impl Preview {
         }
     }
 
-    pub fn update_controls(&mut self, msg: compose::Message, enabled: bool) {
-        if let Some(index) = self.active
-            && let Some(p) = self.tabs.get_mut(index)
-        {
-            p.controls.update(msg, enabled);
-        }
+    pub(crate) fn update_controls(
+        &mut self,
+        msg: compose::Message,
+        enabled: bool,
+        store: &Store,
+    ) -> Option<crate::compose_output::RunInfo> {
+        let index = self.active?;
+        let p = self.tabs.get_mut(index)?;
+        p.controls.update(msg, enabled, store)
     }
 
     pub fn issues(&self) -> Option<(String, Vec<(usize, String)>)> {
@@ -740,6 +743,26 @@ impl Preview {
         let mut controls = row![].spacing(U * 1.5).align_y(iced::Alignment::Center);
         if let (Some(index), Some(p)) = (self.active, self.current()) {
             if let Some(editor) = &p.editor {
+                if editor.has_interpolations() || editor.showing_resolved() {
+                    let showing_resolved = editor.showing_resolved();
+                    controls = controls.push(tooltip(
+                        button(
+                            text("Resolved")
+                                .size(T.fonts.log_size)
+                                .font(font_ui_medium())
+                                .color(color(if showing_resolved {
+                                    T.text.on_accent
+                                } else {
+                                    T.text.link_on_panel
+                                })),
+                        )
+                        .padding([U, U * 2.])
+                        .style(ghost_button_style(showing_resolved))
+                        .on_press(Message::Editor(p.request, editor::Message::ToggleResolved)),
+                        tooltip_box("Preview Compose file with env values virtually inserted"),
+                        tooltip::Position::Bottom,
+                    ));
+                }
                 let diff_count = editor.diff_count();
                 let showing_diff = editor.showing_diff();
                 if diff_count > 0 || showing_diff {
@@ -823,7 +846,8 @@ impl Preview {
                     container(
                         text(stale)
                             .size(T.fonts.log_size)
-                            .color(color(T.text.warn_card_title)),
+                            .color(color(T.text.warn_card_title))
+                            .wrapping(text::Wrapping::WordOrGlyph),
                     )
                     .padding([U * 1.5, U * 3.])
                     .width(Fill)
@@ -849,7 +873,8 @@ impl Preview {
             let mut err_col = column![
                 text(p.errors.join("\n"))
                     .size(T.fonts.log_size)
-                    .color(color(T.text.error)),
+                    .color(color(T.text.error))
+                    .wrapping(text::Wrapping::WordOrGlyph),
             ]
             .spacing(U);
             if self.can_reload(store) {
@@ -1406,8 +1431,9 @@ mod tests {
 
         // Remote Compose Recreate confirms and dispatches Command::RemoteCompose.
         f.preview
-            .update_controls(compose::Message::Recreate("api".into()), true);
-        f.preview.update_controls(compose::Message::Confirm, true);
+            .update_controls(compose::Message::Recreate("api".into()), true, &f.store);
+        f.preview
+            .update_controls(compose::Message::Confirm, true, &f.store);
         let compose_cmd = f.rx.try_recv().unwrap();
         assert_eq!(
             compose_cmd.cmd,
@@ -1462,7 +1488,7 @@ mod tests {
             req1,
             editor::Message::ImageVersions(
                 "redis:7.4".into(),
-                ImageUpdateInfo {
+                Box::new(ImageUpdateInfo {
                     status: ImageUpdateStatus::UpdateAvailable,
                     registry: "docker.io".into(),
                     repository: "redis".into(),
@@ -1470,8 +1496,9 @@ mod tests {
                     recommended: Some("7.4.3".into()),
                     newer_versions: vec!["7.4.3".into()],
                     all_tags: Vec::new(),
+                    closest_version: None,
                     note: None,
-                },
+                }),
             ),
         ));
 
@@ -1518,5 +1545,63 @@ mod tests {
         // and the subsequent `HoverAt` bumped it to 3.
         f.send(Message::Editor(req2, editor::Message::HoverShow(3)));
         assert!(f.preview.hover_open());
+    }
+
+    #[test]
+    fn remote_env_file_loads_populates_inlays_and_saves_via_write_compose() {
+        use iced::widget::text_editor::{Action, Edit};
+        let mut f = fixture();
+        let _ = f.preview.select(&f.store, &f.project);
+        let req = f.rx.try_recv().unwrap().id;
+        f.store.apply(BackendEvent::ComposeFiles(
+            req,
+            vec![
+                ComposeFile {
+                    path: "/stack/compose.yaml".into(),
+                    source: Ok(
+                        "services:\n  api:\n    image: app:${TAG}\n    env_file: [stack.env]\n"
+                            .into(),
+                    ),
+                },
+                ComposeFile {
+                    path: "/stack/stack.env".into(),
+                    source: Ok("TAG=1.0.0\n".into()),
+                },
+            ],
+        ));
+        f.store.apply(BackendEvent::CommandDone(req, Ok(())));
+        f.preview.refresh(&f.store, false);
+
+        let editor = f.preview.tabs[0].editor.as_ref().unwrap();
+        assert_eq!(
+            editor.tab_names(),
+            ["/stack/compose.yaml", "/stack/stack.env"]
+        );
+        assert!(editor.has_interpolations());
+
+        // Switch to stack.env tab, edit TAG, and save via WriteCompose.
+        f.send(Message::Tab(0, 1));
+        f.send(Message::Editor(
+            req,
+            editor::Message::Action(Action::SelectAll),
+        ));
+        f.send(Message::Editor(
+            req,
+            editor::Message::Action(Action::Edit(Edit::Paste(Arc::new("TAG=2.0.0\n".into())))),
+        ));
+        assert!(f.preview.active_dirty());
+        assert!(f.preview.can_save(&f.store));
+
+        f.preview.save_active(&f.store);
+        let write_env = f.rx.try_recv().unwrap();
+        assert_eq!(
+            write_env.cmd,
+            Command::WriteCompose(ComposeWrite {
+                project: f.project.clone(),
+                path: "/stack/stack.env".into(),
+                expected: "TAG=1.0.0\n".into(),
+                content: "TAG=2.0.0\n".into(),
+            })
+        );
     }
 }
