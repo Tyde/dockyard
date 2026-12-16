@@ -262,12 +262,31 @@ impl Preview {
             .is_some_and(editor::Editor::hover_open)
     }
 
+    pub fn tags_open(&self) -> bool {
+        self.current()
+            .and_then(|p| p.editor.as_ref())
+            .is_some_and(editor::Editor::tags_open)
+    }
+
     pub fn dismiss_hover(&mut self) {
         if let Some(index) = self.active
             && let Some(editor) = self.tabs.get_mut(index).and_then(|p| p.editor.as_mut())
         {
             editor.dismiss_hover();
         }
+    }
+
+    pub fn close_tags(&mut self, store: &Store) -> Task<Message> {
+        if let Some(index) = self.active
+            && let Some(p) = self.tabs.get_mut(index)
+            && let Some(editor) = p.editor.as_mut()
+        {
+            let request = p.request;
+            return editor
+                .update(editor::Message::CloseImageTags, store, &p.id.backend)
+                .map(move |m| Message::Editor(request, m));
+        }
+        Task::none()
     }
 
     pub fn has_diff_context(&self) -> bool {
@@ -341,6 +360,12 @@ impl Preview {
 
     /// Releases every inbox and closes all tabs. The shell no longer needs it.
     fn activate(&mut self, index: usize) {
+        if let Some(prev) = self.active
+            && prev != index
+            && let Some(editor) = self.tabs.get_mut(prev).and_then(|p| p.editor.as_mut())
+        {
+            editor.dismiss_hover();
+        }
         if let Some(p) = self.tabs.get_mut(index) {
             self.clock += 1;
             p.activated = self.clock;
@@ -411,9 +436,9 @@ impl Preview {
         }
     }
 
-    pub fn select(&mut self, store: &Store, selected: &ResourceId) {
+    pub fn select(&mut self, store: &Store, selected: &ResourceId) -> Task<Message> {
         let Some(id) = project(store, selected) else {
-            return;
+            return Task::none();
         };
         if let Some(index) = self.tabs.iter().position(|p| p.id == id) {
             self.activate(index);
@@ -421,10 +446,17 @@ impl Preview {
             if p.unsent && p.editor.is_none() && !p.pending && connected(store, &id) {
                 self.fetch(store, index);
             }
-            return;
+            let p = &self.tabs[index];
+            if let Some(editor) = &p.editor {
+                let request = p.request;
+                return editor
+                    .scroll_to_active()
+                    .map(move |m| Message::Editor(request, m));
+            }
+            return Task::none();
         }
         if store.first_seen_version(&id).is_none() || !connected(store, &id) {
-            return;
+            return Task::none();
         }
         let tab = Project {
             id: id.clone(),
@@ -466,6 +498,7 @@ impl Preview {
             };
             self.close(store, oldest);
         }
+        Task::none()
     }
 
     pub fn refresh(&mut self, store: &Store, resources: bool) -> Option<compose::Focus> {
@@ -544,7 +577,20 @@ impl Preview {
 
     pub fn update(&mut self, msg: Message, store: &Store) -> (Option<ResourceId>, Task<Message>) {
         match msg {
-            Message::Activate(i) => self.click(i),
+            Message::Activate(i) => {
+                self.click(i);
+                if let Some(p) = self.tabs.get(i)
+                    && let Some(editor) = &p.editor
+                {
+                    let request = p.request;
+                    return (
+                        None,
+                        editor
+                            .scroll_to_active()
+                            .map(move |m| Message::Editor(request, m)),
+                    );
+                }
+            }
             Message::Tab(i, file) => {
                 self.click(i);
                 if let Some(p) = self.tabs.get_mut(i)
@@ -934,7 +980,7 @@ mod tests {
     #[test]
     fn child_selection_keeps_tabs_and_late_files_cannot_replace_the_latest_request() {
         let mut f = fixture();
-        f.preview.select(&f.store, &f.container.clone());
+        let _ = f.preview.select(&f.store, &f.container.clone());
         let first = f.rx.try_recv().unwrap();
         assert_eq!(first.cmd, Command::ReadCompose(f.project.clone()));
         // The pending request cannot be reloaded while it is in flight.
@@ -960,7 +1006,7 @@ mod tests {
             .apply(BackendEvent::ComposeFiles(CommandId(u64::MAX), vec![]));
         f.store.apply(BackendEvent::CommandDone(second.id, Ok(())));
         f.preview.refresh(&f.store, false);
-        f.preview.select(&f.store, &f.service.clone());
+        let _ = f.preview.select(&f.store, &f.service.clone());
         assert!(f.rx.try_recv().is_err());
         let current = f.preview.current().unwrap();
         assert!(current.editor.is_some());
@@ -972,12 +1018,12 @@ mod tests {
     #[test]
     fn unrelated_selection_keeps_the_tabs() {
         let mut f = fixture();
-        f.preview.select(&f.store, &f.project.clone());
+        let _ = f.preview.select(&f.store, &f.project.clone());
         f.rx.try_recv().unwrap();
         for kind in [ResourceKind::Image, ResourceKind::Container] {
             for id in f.store.by_kind(&f.backend, kind) {
                 if project(&f.store, &id).is_none() {
-                    f.preview.select(&f.store, &id);
+                    let _ = f.preview.select(&f.store, &id);
                 }
             }
         }
@@ -991,26 +1037,26 @@ mod tests {
         let mut f = fixture();
         let other = f.add_project("other");
         let third = f.add_project("third");
-        f.preview.select(&f.store, &f.project.clone());
-        f.preview.select(&f.store, &other);
+        let _ = f.preview.select(&f.store, &f.project.clone());
+        let _ = f.preview.select(&f.store, &other);
         assert_eq!(f.preview.tabs.len(), 1);
         assert_eq!(f.preview.tabs[0].id, other);
         f.send(Message::Pin(0));
-        f.preview.select(&f.store, &third);
+        let _ = f.preview.select(&f.store, &third);
         assert_eq!(f.preview.tabs.len(), 2);
         assert_eq!(f.preview.active, Some(1));
         while f.rx.try_recv().is_ok() {}
         // Activating an open tab by project row or by child sends nothing.
-        f.preview.select(&f.store, &other);
+        let _ = f.preview.select(&f.store, &other);
         assert_eq!(f.preview.active, Some(0));
-        f.preview.select(&f.store, &third);
+        let _ = f.preview.select(&f.store, &third);
         assert_eq!(f.preview.active, Some(1));
         assert!(f.rx.try_recv().is_err());
         // A resource of a closed project opens a new preview next to the active tab.
-        f.preview.select(&f.store, &f.container.clone());
+        let _ = f.preview.select(&f.store, &f.container.clone());
         assert_eq!(f.preview.tabs.len(), 2);
         assert_eq!(f.preview.tabs[1].id, f.project);
-        f.preview.select(&f.store, &f.service.clone());
+        let _ = f.preview.select(&f.store, &f.service.clone());
         assert!(f.rx.try_recv().is_ok());
         assert!(f.rx.try_recv().is_err());
     }
@@ -1020,11 +1066,11 @@ mod tests {
         let mut f = fixture();
         let a = f.add_project("a");
         let b = f.add_project("b");
-        f.preview.select(&f.store, &a);
+        let _ = f.preview.select(&f.store, &a);
         f.send(Message::Pin(0));
-        f.preview.select(&f.store, &b);
+        let _ = f.preview.select(&f.store, &b);
         f.send(Message::Pin(1));
-        f.preview.select(&f.store, &f.project.clone());
+        let _ = f.preview.select(&f.store, &f.project.clone());
         assert_eq!(f.preview.tabs.len(), 3);
         let request = f.preview.tabs[2].request;
         f.send(Message::Activate(1));
@@ -1049,7 +1095,7 @@ mod tests {
     #[test]
     fn removal_and_disconnect_mark_the_tab_stale_and_reload_clears_it() {
         let mut f = fixture();
-        f.preview.select(&f.store, &f.project.clone());
+        let _ = f.preview.select(&f.store, &f.project.clone());
         let request = f.rx.try_recv().unwrap().id;
         f.answer(request);
         assert!(f.preview.current().unwrap().editor.is_some());
@@ -1088,7 +1134,7 @@ mod tests {
         let mut f = fixture();
         let ids: Vec<_> = (0..11).map(|i| f.add_project(&format!("p{i}"))).collect();
         for id in &ids {
-            f.preview.select(&f.store, id);
+            let _ = f.preview.select(&f.store, id);
             let last = f.preview.active.unwrap();
             f.send(Message::Pin(last));
         }
@@ -1101,7 +1147,7 @@ mod tests {
     fn one_tab_per_file_selects_files_pins_by_double_click_and_closes_whole_stack() {
         let mut f = fixture();
         let other = f.add_project("other");
-        f.preview.select(&f.store, &f.project.clone());
+        let _ = f.preview.select(&f.store, &f.project.clone());
         let request = f.rx.try_recv().unwrap().id;
         // A stack without files shows a single placeholder tab.
         assert!(f.preview.current().unwrap().editor.is_none());
@@ -1128,7 +1174,7 @@ mod tests {
         );
         assert_eq!(shorten(&"x".repeat(30), 28).chars().count(), 29);
         f.send(Message::Pin(0));
-        f.preview.select(&f.store, &other);
+        let _ = f.preview.select(&f.store, &other);
         f.rx.try_recv().unwrap();
         assert_eq!(f.preview.active, Some(1));
         assert!(f.preview.view(&f.store).is_some());
@@ -1155,11 +1201,11 @@ mod tests {
         let a = f.add_project("a");
         let b = f.add_project("b");
 
-        f.preview.select(&f.store, &a);
+        let _ = f.preview.select(&f.store, &a);
         let req_a = f.rx.try_recv().unwrap().id;
         f.send(Message::Pin(0));
 
-        f.preview.select(&f.store, &b);
+        let _ = f.preview.select(&f.store, &b);
         let req_b = f.rx.try_recv().unwrap().id;
         assert_ne!(req_a, req_b);
         assert_eq!(f.preview.tabs.len(), 2);
@@ -1218,15 +1264,15 @@ mod tests {
         let b = f.add_project("b");
         let c = f.add_project("c");
 
-        f.preview.select(&f.store, &a);
+        let _ = f.preview.select(&f.store, &a);
         let req_a = f.rx.try_recv().unwrap().id;
         f.send(Message::Pin(0));
 
-        f.preview.select(&f.store, &b);
+        let _ = f.preview.select(&f.store, &b);
         let req_b = f.rx.try_recv().unwrap().id;
 
         // Selecting C replaces the unpinned preview tab B while A stays pending.
-        f.preview.select(&f.store, &c);
+        let _ = f.preview.select(&f.store, &c);
         let req_c = f.rx.try_recv().unwrap().id;
         assert_eq!(f.preview.tabs.len(), 2);
         assert!(f.preview.tabs[0].pending);
@@ -1258,7 +1304,7 @@ mod tests {
     fn focus_definition_activates_stack_file_and_jumps_to_service() {
         let mut f = fixture();
         let other = f.add_project("other");
-        f.preview.select(&f.store, &f.project.clone());
+        let _ = f.preview.select(&f.store, &f.project.clone());
         let req_main = f.rx.try_recv().unwrap().id;
         f.store.apply(BackendEvent::ComposeFiles(
             req_main,
@@ -1277,7 +1323,7 @@ mod tests {
         f.preview.refresh(&f.store, false);
         f.send(Message::Pin(0));
 
-        f.preview.select(&f.store, &other);
+        let _ = f.preview.select(&f.store, &other);
         let req_other = f.rx.try_recv().unwrap().id;
         f.answer(req_other);
         assert_eq!(f.preview.active, Some(1));
@@ -1297,7 +1343,7 @@ mod tests {
     fn editing_remote_tab_auto_pins_saves_with_baseline_and_runs_compose() {
         use iced::widget::text_editor::{Action, Edit};
         let mut f = fixture();
-        f.preview.select(&f.store, &f.project.clone());
+        let _ = f.preview.select(&f.store, &f.project.clone());
         let req = f.rx.try_recv().unwrap().id;
         let initial = "services:\n  api:\n    image: shop/api:1.14.2\n".to_owned();
         f.store.apply(BackendEvent::ComposeFiles(
@@ -1376,5 +1422,101 @@ mod tests {
             f.preview.refresh(&f.store, false),
             Some(compose::Focus::Service("dev-stack".into(), "api".into()))
         );
+    }
+
+    #[test]
+    fn hover_works_across_multiple_remote_stacks_and_dismisses_on_switch() {
+        use dockyard_editor::{ImageUpdateInfo, ImageUpdateStatus};
+
+        let mut f = fixture();
+        let other = f.add_project("other");
+        let third = f.add_project("third");
+
+        let answer_yaml = |f: &mut Fixture, req: CommandId, yaml: &str| {
+            f.store.apply(BackendEvent::ComposeFiles(
+                req,
+                vec![ComposeFile {
+                    path: "/app/compose.yml".into(),
+                    source: Ok(yaml.to_owned()),
+                }],
+            ));
+            f.store.apply(BackendEvent::CommandDone(req, Ok(())));
+            f.preview.refresh(&f.store, false);
+        };
+
+        // Stack 1 (dev-stack, no top-level `name:` key)
+        let _ = f.preview.select(&f.store, &f.project.clone());
+        let req1 = f.rx.try_recv().unwrap().id;
+        let yaml1 = "services:\n  redis:\n    image: redis:7.4\n";
+        answer_yaml(&mut f, req1, yaml1);
+        f.send(Message::Pin(0));
+
+        let col1 = "    image: ".len();
+        f.send(Message::Editor(
+            req1,
+            editor::Message::HoverAt { line: 2, col: col1 },
+        ));
+        f.send(Message::Editor(req1, editor::Message::HoverShow(1)));
+        assert!(f.preview.hover_open());
+        f.send(Message::Editor(
+            req1,
+            editor::Message::ImageVersions(
+                "redis:7.4".into(),
+                ImageUpdateInfo {
+                    status: ImageUpdateStatus::UpdateAvailable,
+                    registry: "docker.io".into(),
+                    repository: "redis".into(),
+                    current_tag: "7.4".into(),
+                    recommended: Some("7.4.3".into()),
+                    newer_versions: vec!["7.4.3".into()],
+                    all_tags: Vec::new(),
+                    note: None,
+                },
+            ),
+        ));
+
+        // Stack 2 (`other`): switching dismisses stack 1's hover, and hover works on stack 2.
+        let _ = f.preview.select(&f.store, &other);
+        assert!(!f.preview.hover_open());
+        let req2 = f.rx.try_recv().unwrap().id;
+        let yaml2 = "services:\n  web:\n    image: nginx:1.27\n";
+        answer_yaml(&mut f, req2, yaml2);
+        f.send(Message::Pin(1));
+        assert!(!f.preview.tabs[0].editor.as_ref().unwrap().hover_open());
+
+        f.send(Message::Editor(
+            req2,
+            editor::Message::HoverAt { line: 2, col: col1 },
+        ));
+        f.send(Message::Editor(req2, editor::Message::HoverShow(1)));
+        assert!(f.preview.hover_open());
+
+        // Stack 3 (`third`): preview tab also supports hover & dismisses stack 2's hover.
+        let _ = f.preview.select(&f.store, &third);
+        assert!(!f.preview.hover_open());
+        assert!(!f.preview.tabs[1].editor.as_ref().unwrap().hover_open());
+        let req3 = f.rx.try_recv().unwrap().id;
+        let yaml3 = "services:\n  db:\n    image: postgres:16-alpine\n";
+        answer_yaml(&mut f, req3, yaml3);
+
+        f.send(Message::Editor(
+            req3,
+            editor::Message::HoverAt { line: 2, col: col1 },
+        ));
+        f.send(Message::Editor(req3, editor::Message::HoverShow(1)));
+        assert!(f.preview.hover_open());
+
+        // Switching back to stack 2 dismisses stack 3's hover and lets stack 2 hover again.
+        let _ = f.preview.select(&f.store, &other);
+        assert!(!f.preview.hover_open());
+        assert!(!f.preview.tabs[2].editor.as_ref().unwrap().hover_open());
+        f.send(Message::Editor(
+            req2,
+            editor::Message::HoverAt { line: 2, col: col1 },
+        ));
+        // `dismiss_hover()` when switching to stack 3 bumped generation from 1 -> 2,
+        // and the subsequent `HoverAt` bumped it to 3.
+        f.send(Message::Editor(req2, editor::Message::HoverShow(3)));
+        assert!(f.preview.hover_open());
     }
 }

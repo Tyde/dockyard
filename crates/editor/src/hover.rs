@@ -68,12 +68,16 @@ pub enum HoverAction {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageQuery {
-    /// Original reference in the Compose file (unquoted), e.g. `redis:7.4`.
+    /// Original reference in the Compose file (unquoted), e.g. `redis:7.4`,
+    /// or the deployed container's image reference when the YAML value uses `${VAR}`.
     pub image_ref: String,
     /// Byte range of the scalar value in the source document.
     pub value_range: Range<usize>,
     /// Original quote character (`'` or `"`), if the YAML scalar was quoted.
     pub quote: Option<char>,
+    /// False when the YAML value uses interpolation (`${VAR}`) so UI offers browsing/copying
+    /// without overwriting the variable expression.
+    pub editable: bool,
 }
 
 impl ImageQuery {
@@ -107,15 +111,37 @@ pub enum ImageUpdateStatus {
     Unavailable,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TagCategory {
+    Current,
+    Recommended,
+    Newer,
+    Stable,
+    Prerelease,
+    Channel,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageTagEntry {
+    pub tag: String,
+    pub category: TagCategory,
+    pub variant: Option<String>,
+    pub major: Option<u64>,
+    pub updated: Option<String>,
+    pub size_bytes: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageUpdateInfo {
     pub status: ImageUpdateStatus,
+    pub registry: String,
     pub repository: String,
     pub current_tag: String,
     /// Recommended newer tag on the same major/variant track, if any.
     pub recommended: Option<String>,
     /// Up to 5 strictly newer tags (recommended first, plus latest per newer minor/major).
     pub newer_versions: Vec<String>,
+    pub all_tags: Vec<ImageTagEntry>,
     pub note: Option<String>,
 }
 
@@ -123,10 +149,12 @@ impl ImageUpdateInfo {
     pub fn loading(repository: impl Into<String>, current_tag: impl Into<String>) -> Self {
         Self {
             status: ImageUpdateStatus::Loading,
+            registry: String::new(),
             repository: repository.into(),
             current_tag: current_tag.into(),
             recommended: None,
             newer_versions: Vec::new(),
+            all_tags: Vec::new(),
             note: Some("Checking registry for newer tags…".into()),
         }
     }
@@ -161,6 +189,7 @@ mod tests {
             image_ref: "redis:7.4".into(),
             value_range: 0..9,
             quote: None,
+            editable: true,
         };
         assert_eq!(plain.replacement_for_tag("7.4.3"), "redis:7.4.3");
 
@@ -168,6 +197,7 @@ mod tests {
             image_ref: "nginx".into(),
             value_range: 0..5,
             quote: None,
+            editable: true,
         };
         assert_eq!(untagged.replacement_for_tag("1.27.3"), "nginx:1.27.3");
 
@@ -175,6 +205,7 @@ mod tests {
             image_ref: "localhost:5000/shop/api".into(),
             value_range: 0..23,
             quote: Some('"'),
+            editable: true,
         };
         assert_eq!(
             custom_port_untagged.replacement_for_tag("1.15.0"),
@@ -185,6 +216,7 @@ mod tests {
             image_ref: "ghcr.io/org/app:v1.2.0".into(),
             value_range: 0..22,
             quote: Some('\''),
+            editable: true,
         };
         assert_eq!(
             custom_port_tagged.replacement_for_tag("v1.3.1"),
@@ -195,6 +227,7 @@ mod tests {
             image_ref: "postgres:16-alpine@sha256:abcdef".into(),
             value_range: 0..31,
             quote: None,
+            editable: true,
         };
         assert_eq!(
             with_digest.replacement_for_tag("16.8-alpine"),

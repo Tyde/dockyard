@@ -471,16 +471,19 @@ impl Shell {
             && (self.editor.is_some() || self.remote.as_ref().is_some_and(remote::Preview::visible))
     }
 
-    fn select(&mut self, id: ResourceId, reveal: bool) {
+    fn select(&mut self, id: ResourceId, reveal: bool) -> Task<Message> {
         if self.store.get(&id).is_none() {
-            return;
+            return Task::none();
         }
+        self.dismiss_editor_hover();
         if reveal {
             self.tree.reveal(&id);
         }
-        if let Some(remote) = &mut self.remote {
-            remote.select(&self.store, &id);
-        }
+        let task = if let Some(remote) = &mut self.remote {
+            remote.select(&self.store, &id).map(Message::Remote)
+        } else {
+            Task::none()
+        };
         if matches!(
             id.kind,
             ResourceKind::Container | ResourceKind::ComposeService | ResourceKind::ComposeProject
@@ -492,6 +495,7 @@ impl Shell {
         self.labels_expanded = false;
         self.copied = None;
         self.focus_target = None;
+        task
     }
 
     fn search_context(&self) -> search::Context {
@@ -541,6 +545,11 @@ impl Shell {
                 .is_some_and(remote::Preview::hover_open)
     }
 
+    fn editor_tags_open(&self) -> bool {
+        self.editor.as_ref().is_some_and(editor::Editor::tags_open)
+            || self.remote.as_ref().is_some_and(remote::Preview::tags_open)
+    }
+
     fn dismiss_editor_hover(&mut self) {
         if let Some(editor) = &mut self.editor {
             editor.dismiss_hover();
@@ -575,8 +584,7 @@ impl Shell {
                 );
                 self.show_tree = true;
                 self.show_inspector = true;
-                self.select(id, true);
-                Task::none()
+                self.select(id, true)
             }
             search::Target::ProblemContainer(id) => self.update(Message::Problems(
                 problems::Message::Open(problems::Target::Container(id)),
@@ -714,7 +722,7 @@ impl Shell {
 
     fn open_context_menu(&mut self, id: ResourceId, pos: Point) {
         self.dismiss_editor_hover();
-        self.select(id.clone(), false);
+        let _ = self.select(id.clone(), false);
         let Some(snap) = self.store.get(&id) else {
             return;
         };
@@ -1023,10 +1031,9 @@ impl Shell {
                 Task::none()
             }
             menu::ContextAction::Inspect(id) => {
-                self.select(id, false);
                 self.show_inspector = true;
                 self.prefer_inspector = true;
-                Task::none()
+                self.select(id, false)
             }
             menu::ContextAction::Copy(label, value) => {
                 self.update(Message::CopyField(label, value))
@@ -1083,7 +1090,7 @@ impl Shell {
                     self.prefer_inspector = false;
                 }
             }
-            Message::Navigate(id) => self.select(id, true),
+            Message::Navigate(id) => return self.select(id, true),
             Message::NextStatus(group) => {
                 let ids = &self.counts[group];
                 if !ids.is_empty() {
@@ -1091,7 +1098,7 @@ impl Shell {
                         .iter()
                         .position(|id| Some(id) == self.selected.as_ref())
                         .map_or(0, |i| (i + 1) % ids.len());
-                    self.select(ids[index].clone(), true);
+                    let id = ids[index].clone();
                     self.show_inspector = true;
                     self.prefer_inspector = true;
                     self.show_tree = true;
@@ -1100,6 +1107,7 @@ impl Shell {
                     if let Some(tabs) = &mut self.terminals {
                         tabs.show_logs();
                     }
+                    return self.select(id, true);
                 }
             }
             Message::Logs(logs::Message::Problems) => {
@@ -1107,9 +1115,9 @@ impl Shell {
                 self.show_logs = true;
             }
             Message::Problems(problems::Message::Open(problems::Target::Container(id))) => {
-                self.select(id, true);
                 self.show_inspector = true;
                 self.prefer_inspector = true;
+                return self.select(id, true);
             }
             Message::Problems(problems::Message::Open(problems::Target::File(index))) => {
                 if self.editor.is_some() {
@@ -1207,8 +1215,9 @@ impl Shell {
                     }
                     None => None,
                 };
+                let mut select_task = Task::none();
                 if let Some(id) = focus {
-                    self.select(id, true);
+                    select_task = self.select(id, true);
                     self.show_logs = true;
                     self.show_problems = false;
                     if let Some(tabs) = &mut self.terminals {
@@ -1255,6 +1264,7 @@ impl Shell {
                 if resources || logs {
                     self.logs.refresh(&self.store, &self.backend)
                 }
+                return select_task;
             }
             Message::Remote(msg) => {
                 if let Some(remote) = &mut self.remote {
@@ -1331,18 +1341,19 @@ impl Shell {
                         id.kind,
                         ResourceKind::ComposeProject | ResourceKind::ComposeService
                     );
-                    self.select(id, false);
+                    return self.select(id, false);
                 }
                 Some(tree::Action::Open(id)) => {
-                    self.select(id.clone(), false);
+                    let select_task = self.select(id.clone(), false);
                     if let Some(task) = self.jump_to_definition(&id) {
-                        return task;
+                        return Task::batch([select_task, task]);
                     }
                     self.tree.toggle_resource(&id);
                     self.prefer_inspector = !matches!(
                         id.kind,
                         ResourceKind::ComposeProject | ResourceKind::ComposeService
                     );
+                    return select_task;
                 }
                 Some(tree::Action::ContextMenu(id, pos)) => self.open_context_menu(id, pos),
                 None => {}
@@ -1450,6 +1461,17 @@ impl Shell {
                             return self.open_search();
                         }
                         _ => {}
+                    }
+                    return Task::none();
+                }
+                if self.editor_tags_open() && key == Key::Named(Named::Escape) {
+                    if let Some(editor) = &mut self.editor {
+                        return editor
+                            .update(editor::Message::CloseImageTags, &self.store, &self.backend)
+                            .map(Message::Editor);
+                    }
+                    if let Some(remote) = &mut self.remote {
+                        return remote.close_tags(&self.store).map(Message::Remote);
                     }
                     return Task::none();
                 }
@@ -1826,7 +1848,7 @@ impl Shell {
                 self.tree
                     .view(
                         self.selected.as_ref(),
-                        !(self.search.open || self.menu.is_open()),
+                        !(self.search.open || self.menu.is_open() || self.editor_tags_open()),
                     )
                     .map(Message::Tree),
             );
@@ -2583,7 +2605,7 @@ mod tests {
             .unwrap()
             .id
             .clone();
-        shell.select(redis_container.clone(), false);
+        let _ = shell.select(redis_container.clone(), false);
         assert_eq!(shell.selected_compose_service().as_deref(), Some("redis"));
 
         // Edit makes buffer dirty and disables Compose actions.
@@ -2707,7 +2729,7 @@ mod tests {
             panic!("expected a runtime row first: {rows:?}");
         };
         let other = shell.counts[1].first().cloned().unwrap();
-        shell.select(other, false);
+        let _ = shell.select(other, false);
         let _ = shell.update(Message::Problems(problems::Message::Open(
             problems::Target::Container(id.clone()),
         )));
@@ -2841,9 +2863,9 @@ mod tests {
             .into_iter()
             .next()
             .unwrap();
-        shell.select(redis.clone(), false);
+        let _ = shell.select(redis.clone(), false);
         assert_eq!(shell.logs.scope(), Some("dev-stack-redis-1"));
-        shell.select(image.clone(), false);
+        let _ = shell.select(image.clone(), false);
         assert_eq!(shell.selected.as_ref(), Some(&image));
         assert_eq!(shell.logs.scope(), Some("dev-stack-redis-1"));
     }
@@ -3095,7 +3117,7 @@ mod tests {
             stats: false,
         });
 
-        shell.select(redis.clone(), false);
+        let _ = shell.select(redis.clone(), false);
         let read_cmd = rx.try_recv().unwrap();
         let initial = "services:\n  redis:\n    image: redis:7.4\n    mem_limit: 64m\n".to_owned();
         store.apply(BackendEvent::ComposeFiles(

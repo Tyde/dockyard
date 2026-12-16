@@ -4,7 +4,7 @@
 
 Phase 1 is complete. Phase 2 continues with Docker and Compose, and Phase 3 cross-workstream
 features have started. Keep Kubernetes on hold.
-The latest commit before this milestone is `078efb0` on local `main`. Check `git status --short --branch`
+The latest commit before this milestone is `386101e` on local `main`. Check `git status --short --branch`
 and `git log -5 --oneline` for newer work. The workflow file exists but there is no remote or active CI.
 
 - Start with [CLAUDE.md](../CLAUDE.md), the [current UI](UI-SPEC.md#current-docker-ui) and
@@ -61,6 +61,18 @@ and `git log -5 --oneline` for newer work. The workflow file exists but there is
   a running container's digest differs from the local tag's current image, `depends_on`
   `service_healthy` validation with a one-click `Change condition to service_started` quick fix,
   and missing-healthcheck warnings for always-on (`always` / `unless-stopped`) published services.
+- **Multi-stack Compose hover fixes & Image Versions & Tags Overview panel are complete**:
+  Fixed multi-stack hover failures (`crates/ui/src/editor.rs`, `crates/ui/src/editor/overlay.rs`,
+  `crates/ui/src/remote.rs`, `crates/ui/src/shell.rs`, `crates/compose/src/hover.rs`,
+  `crates/editor/src/syntax.rs`) by keeping a stable 2-child `stack!` inside `Editor::view()`,
+  keying `Overlay`'s cursor tracker by `(editor_id, version)`, dismissing/syncing scroll across stack
+  switches, populating `project_name` on stacks without a top-level `name:`, replacing `.unwrap()`
+  spec fallbacks, and falling back to deployed container images for interpolated `image:` refs.
+  Added the modal Image Versions & Tags Overview panel (`crates/ui/src/editor/tags.rs`,
+  `crates/compose/src/registry.rs`, `crates/editor/src/hover.rs`) opened via `Browse all N tags ↗`
+  / `Browse tags…` in the image tooltip, with text/category/variant filters, major-track / Channels /
+  Pre-release grouping, local Docker tag merging, `Refresh`, `Copy`, and one-click `Use` tag
+  updates with undo.
 - **Suggested next steps, pending user direction**: (1) manual native-window visual check on
   `ssh://rocky` and `--fake` for Search Everywhere, Live diff, tree context menus, single remote
   tab row, concurrent fetches, zerolog/Pino/Postgres log colours, quieted old exits,
@@ -76,7 +88,7 @@ and `git log -5 --oneline` for newer work. The workflow file exists but there is
   or push, or Kubernetes backend. Both local `--compose` files and SSH Compose stacks support
   conflict-checked Save and confirmed Up / Recreate / Down (with local `--compose` able to target
   a remote Engine). Exec opens a real shell immediately on a live container.
-- At this milestone the local build, formatting, strict Clippy and 264 workspace tests passed
+- At this milestone the local build, formatting, strict Clippy and 271 workspace tests passed
   (1 opt-in language server test ignored). All 5 Docker stand-in integration tests (`replay`,
   `lifecycle`, `exec`), the Dockhand archive/exec stand-in test, and `sh crates/docker/tests/ssh-replay.sh`
   passed. The read-only Rocky `integration` and `compose_files` suites passed earlier at `91ace26`.
@@ -182,6 +194,13 @@ joint ticket with one named owner.
       live host-port collisions, unpinned `:latest` / implicit-latest tags, `FindingKind::StaleImage`
       local tag drift, and missing health checks (broken `depends_on` `service_healthy` with
       `service_started` quick fix, plus always-on published services). Covered by unit tests; no
+      native-window visual pass yet.
+- [x] Multi-stack Compose hover fixes (`crates/ui/src/{editor,remote,shell}.rs`,
+      `crates/ui/src/editor/overlay.rs`, `crates/compose/src/hover.rs`,
+      `crates/editor/src/syntax.rs`) and modal Image Versions & Tags Overview panel
+      (`crates/ui/src/editor/tags.rs`, `crates/compose/src/registry.rs`, `crates/editor/src/hover.rs`)
+      with search/category/variant filters, major-track grouping, local Docker tag merge,
+      `Refresh`, `Copy`, and one-click `Use` tag updates with undo. Covered by unit tests; no
       native-window visual pass yet.
 
 ## Phase 4: hardening

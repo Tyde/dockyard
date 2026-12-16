@@ -83,7 +83,11 @@ The sections below this summary describe the target design. Use the Phase 2 chec
   (network driver/subnet/connected containers, volume mountpoints, service health/CPU/memory/ports,
   host-port collision checks, sensitive env masking & URL service detection), Compose Specification
   docs, cross-file jump links, overlapping diagnostics with quick fixes, and cached OCI/Docker Hub
-  image tag lookup (simulated offline in `--fake`) with clickable tag update buttons.
+  image tag lookup (simulated offline in `--fake`) with clickable tag update buttons. Clicking
+  `Browse all N tags ↗` / `Browse tags…` in an image hover tooltip opens the modal Image Versions &
+  Tags Overview panel (filterable by text, category, and variant; grouped by major track /
+  Channels / Pre-release; merging local Docker tags; supporting `Refresh`, `Copy`, and one-click
+  `Use` tag updates with undo).
 - Compose diagnostics also flag host-port collisions (intra-file and against running containers),
   unpinned `:latest` or implicit-latest image tags, stale local image tags (`stale image` warning in
   the tree, inspector, Problems panel, and Compose editor when a running container uses an older

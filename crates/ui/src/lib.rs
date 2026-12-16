@@ -223,7 +223,7 @@ pub(crate) fn v_divider<'a, M: 'a>(height: f32) -> iced::Element<'a, M> {
         .into()
 }
 
-fn filter_style(_: &iced::Theme, status: text_input::Status) -> text_input::Style {
+pub(crate) fn filter_style(_: &iced::Theme, status: text_input::Status) -> text_input::Style {
     text_input::Style {
         background: color(T.bg.editor).into(),
         border: iced::Border {

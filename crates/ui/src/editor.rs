@@ -1,6 +1,7 @@
 //! The native editor owns shaping, selection, clipboard and viewport state per tab.
 mod hover;
 mod overlay;
+mod tags;
 mod yaml;
 use crate::{
     T, color, font_code, font_ui_medium, font_ui_semibold, ghost_button_style, h_divider,
@@ -19,7 +20,10 @@ use iced::{
 };
 use iced::{Size, Task};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{ops::Range, sync::Arc};
+
+static NEXT_EDITOR_ID: AtomicU64 = AtomicU64::new(1);
 
 const U: f32 = T.sizes.unit;
 const GUTTER: f32 = U * 16.5;
@@ -258,11 +262,13 @@ pub(crate) fn tab_style(
 }
 
 pub struct Editor {
+    id: u64,
     tabs: Vec<Tab>,
     active: usize,
     providers: Vec<Arc<dyn Provider>>,
     yaml: yaml::Yaml,
     hover: hover::HoverState,
+    tags_panel: Option<tags::TagsPanel>,
     read_only: bool,
     external_tabs: bool,
 }
@@ -298,6 +304,14 @@ pub enum Message {
     HoverReplace(Range<usize>, String),
     HoverCopy(String),
     ImageVersions(String, dockyard_editor::ImageUpdateInfo),
+    OpenImageTags(dockyard_editor::ImageQuery),
+    CloseImageTags,
+    ImageTagsFilter(String),
+    ImageTagsCategory(tags::CategoryFilter),
+    ImageTagsVariant(Option<String>),
+    ImageTagsRefresh,
+    ImageTagsApply(String),
+    ImageTagsCopy(String),
 }
 
 fn binding(
@@ -351,11 +365,13 @@ fn binding(
 impl Editor {
     pub fn examples(providers: Vec<Arc<dyn Provider>>) -> Self {
         Self {
+            id: NEXT_EDITOR_ID.fetch_add(1, Ordering::Relaxed),
             tabs: EXAMPLES.map(Tab::new).into(),
             active: 0,
             providers,
             yaml: Default::default(),
             hover: Default::default(),
+            tags_panel: None,
             read_only: false,
             external_tabs: false,
         }
@@ -363,11 +379,13 @@ impl Editor {
 
     pub fn compose(name: &str, source: &str, providers: Vec<Arc<dyn Provider>>) -> Self {
         Self {
+            id: NEXT_EDITOR_ID.fetch_add(1, Ordering::Relaxed),
             tabs: vec![Tab::new((name, Language::Yaml, source))],
             active: 0,
             providers,
             yaml: Default::default(),
             hover: Default::default(),
+            tags_panel: None,
             read_only: false,
             external_tabs: false,
         }
@@ -380,6 +398,7 @@ impl Editor {
             "remote editor requires at least one file"
         );
         Self {
+            id: NEXT_EDITOR_ID.fetch_add(1, Ordering::Relaxed),
             tabs: files
                 .into_iter()
                 .map(|(name, source)| Tab::new((&name, Language::Yaml, &source)))
@@ -388,6 +407,7 @@ impl Editor {
             providers,
             yaml: Default::default(),
             hover: Default::default(),
+            tags_panel: None,
             read_only: false,
             external_tabs: true,
         }
@@ -505,6 +525,7 @@ impl Editor {
         let (index, line) = self.find_definition(target)?;
         self.yaml.dismiss();
         self.hover.dismiss();
+        self.tags_panel = None;
         self.active = index;
         self.tabs[index].show_diff = false;
         self.tabs[index].jump_line(line);
@@ -518,8 +539,17 @@ impl Editor {
         self.hover.is_open()
     }
 
+    pub fn tags_open(&self) -> bool {
+        self.tags_panel.is_some()
+    }
+
     pub fn dismiss_hover(&mut self) {
         self.hover.dismiss();
+        self.tags_panel = None;
+    }
+
+    pub fn scroll_to_active(&self) -> Task<Message> {
+        operation::scroll_to(SCROLL_ID, self.tabs[self.active].scroll)
     }
 
     pub fn has_diff_context(&self) -> bool {
@@ -687,7 +717,14 @@ impl Editor {
                 | Message::HoverDismiss
                 | Message::HoverNoop
                 | Message::HoverCopy(_)
-                | Message::ImageVersions(..) => {}
+                | Message::ImageVersions(..)
+                | Message::OpenImageTags(..)
+                | Message::CloseImageTags
+                | Message::ImageTagsFilter(_)
+                | Message::ImageTagsCategory(_)
+                | Message::ImageTagsVariant(_)
+                | Message::ImageTagsRefresh
+                | Message::ImageTagsCopy(_) => {}
                 _ => return Task::none(),
             }
         }
@@ -748,15 +785,87 @@ impl Editor {
                 return iced::clipboard::write(value);
             }
             Message::ImageVersions(image_ref, info) => {
-                self.hover.on_image_versions(image_ref, info);
+                self.hover
+                    .on_image_versions(image_ref.clone(), info.clone());
+                if let Some(panel) = &mut self.tags_panel
+                    && panel.query.image_ref == image_ref
+                {
+                    panel.set_info(info);
+                }
                 return Task::none();
+            }
+            Message::OpenImageTags(query) => {
+                self.hover.dismiss();
+                let tab = &self.tabs[self.active];
+                let original_scalar = tab
+                    .source
+                    .get(query.value_range.clone())
+                    .unwrap_or_default()
+                    .to_owned();
+                let local_tags = tags::collect_local_tags(store, backend, &query.image_ref);
+                let (info, fetch_task) = match self.hover.cached_image(&query.image_ref) {
+                    Some(cached) => (cached, Task::none()),
+                    None => (
+                        dockyard_editor::ImageUpdateInfo::loading(&query.image_ref, ""),
+                        self.hover
+                            .fetch_image(query.image_ref.clone(), &self.providers),
+                    ),
+                };
+                self.tags_panel = Some(tags::TagsPanel::new(
+                    self.active,
+                    query,
+                    original_scalar,
+                    info,
+                    local_tags,
+                ));
+                return Task::batch([fetch_task, operation::focus(tags::FILTER_ID)]);
+            }
+            Message::CloseImageTags => {
+                self.tags_panel = None;
+                return operation::focus(INPUT_ID);
+            }
+            Message::ImageTagsFilter(filter) => {
+                if let Some(panel) = &mut self.tags_panel {
+                    panel.filter = filter;
+                }
+                return Task::none();
+            }
+            Message::ImageTagsCategory(cat) => {
+                if let Some(panel) = &mut self.tags_panel {
+                    panel.category = cat;
+                }
+                return Task::none();
+            }
+            Message::ImageTagsVariant(variant) => {
+                if let Some(panel) = &mut self.tags_panel {
+                    panel.variant = variant;
+                }
+                return Task::none();
+            }
+            Message::ImageTagsRefresh => {
+                if let Some(panel) = &mut self.tags_panel {
+                    let key = panel.query.image_ref.clone();
+                    self.hover.invalidate_image(&key);
+                    panel.set_info(dockyard_editor::ImageUpdateInfo::loading(&key, ""));
+                    return self.hover.fetch_image(key, &self.providers);
+                }
+                return Task::none();
+            }
+            Message::ImageTagsCopy(value) => {
+                if let Some(panel) = &mut self.tags_panel {
+                    panel.mark_copied(value.clone());
+                }
+                return iced::clipboard::write(value);
             }
             _ => {}
         }
         let tab = &mut self.tabs[self.active];
         let applying = matches!(
             message,
-            Message::Apply(_) | Message::Accept | Message::HoverReplace(..)
+            Message::Apply(_)
+                | Message::Accept
+                | Message::HoverReplace(..)
+                | Message::ImageTagsApply(_)
         );
         let old = tab.spans.clone();
         let cursor = tab.content.cursor();
@@ -794,6 +903,7 @@ impl Editor {
             }
             Message::Inspect(_) => {
                 self.hover.dismiss();
+                self.tags_panel = None;
                 return Task::none();
             }
             Message::Save => return Task::none(), // handled by the shell
@@ -805,6 +915,7 @@ impl Editor {
             Message::Select(index) => {
                 self.yaml.dismiss();
                 self.hover.dismiss();
+                self.tags_panel = None;
                 self.active = index;
                 self.refresh(store, backend);
                 return operation::scroll_to(SCROLL_ID, self.tabs[index].scroll);
@@ -814,6 +925,7 @@ impl Editor {
                     tab.show_diff = false;
                     self.yaml.dismiss();
                     self.hover.dismiss();
+                    self.tags_panel = None;
                     tab.problem = index;
                     tab.jump(d.range.start);
                     return Task::batch([tab.reveal(), operation::focus(INPUT_ID)]);
@@ -824,23 +936,42 @@ impl Editor {
                     && let Some(fix) = &d.fix
                 {
                     self.hover.dismiss();
+                    self.tags_panel = None;
                     tab.replace(d.range.clone(), &fix.replacement.clone());
                 }
             }
             Message::HoverReplace(range, replacement) => {
                 self.hover.dismiss();
+                self.tags_panel = None;
                 tab.replace(range, &replacement);
+            }
+            Message::ImageTagsApply(tag) => {
+                if !self.read_only
+                    && let Some(panel) = self.tags_panel.take()
+                    && panel.query.editable
+                    && panel.tab == self.active
+                    && tab.source.get(panel.query.value_range.clone())
+                        == Some(panel.original_scalar.as_str())
+                {
+                    self.hover.dismiss();
+                    let replacement = panel.query.replacement_for_tag(&tag);
+                    tab.replace(panel.query.value_range, &replacement);
+                } else {
+                    self.tags_panel = None;
+                }
             }
             Message::ToggleDiff => {
                 tab.show_diff = !tab.show_diff;
                 self.yaml.dismiss();
                 self.hover.dismiss();
+                self.tags_panel = None;
                 return Task::none();
             }
             Message::JumpLine(line) => {
                 tab.show_diff = false;
                 self.yaml.dismiss();
                 self.hover.dismiss();
+                self.tags_panel = None;
                 tab.jump_line(line);
                 return Task::batch([tab.reveal(), operation::focus(INPUT_ID)]);
             }
@@ -852,21 +983,25 @@ impl Editor {
                     .and_then(|d| d.revert.clone())
                 {
                     self.hover.dismiss();
+                    self.tags_panel = None;
                     tab.replace(range, &replacement);
                 }
             }
             Message::Action(action) => {
                 if action.is_edit() {
                     self.hover.dismiss();
+                    self.tags_panel = None;
                 }
                 tab.perform(action);
             }
             Message::Undo => {
                 self.hover.dismiss();
+                self.tags_panel = None;
                 tab.restore(false);
             }
             Message::Redo => {
                 self.hover.dismiss();
+                self.tags_panel = None;
                 tab.restore(true);
             }
             Message::HoverAt { .. }
@@ -879,7 +1014,14 @@ impl Editor {
             | Message::HoverDismiss
             | Message::HoverNoop
             | Message::HoverCopy(_)
-            | Message::ImageVersions(..) => {}
+            | Message::ImageVersions(..)
+            | Message::OpenImageTags(..)
+            | Message::CloseImageTags
+            | Message::ImageTagsFilter(_)
+            | Message::ImageTagsCategory(_)
+            | Message::ImageTagsVariant(_)
+            | Message::ImageTagsRefresh
+            | Message::ImageTagsCopy(_) => {}
         }
         let changed = old != tab.spans;
         let task = if changed || cursor != tab.content.cursor() {
@@ -1078,7 +1220,9 @@ impl Editor {
                     })
                 })
                 .on_action(Message::Action);
+            let doc_key = (self.id, self.active);
             let layer = canvas(overlay::Overlay {
+                doc_key,
                 source: &tab.source,
                 decorations: &tab.decorations,
                 current: tab.content.cursor().position.line,
@@ -1095,11 +1239,18 @@ impl Editor {
                 .width(Fill)
                 .height(Fill)
                 .on_scroll(|v| Message::Scrolled(v.absolute_offset()));
-            if let Some(popup) = self.hover.view(self.active, size, tab.scroll, read_only) {
-                stack![scroll_view, popup].width(Fill).height(Fill).into()
+            // Always keep the same 2-child stack structure so Scrollable & Canvas preserve widget state.
+            let overlay_layer: Element<'_, Message> = if let Some(panel) = &self.tags_panel {
+                panel.view(size, read_only)
+            } else if let Some(popup) = self.hover.view(self.active, size, tab.scroll, read_only) {
+                popup
             } else {
-                scroll_view.into()
-            }
+                Space::new().width(0).height(0).into()
+            };
+            stack![scroll_view, overlay_layer]
+                .width(Fill)
+                .height(Fill)
+                .into()
         });
         let pos = tab.content.cursor().position;
         let path = tab.syntax.breadcrumb(&tab.source, pos.line, pos.column);
@@ -1740,10 +1891,12 @@ mod tests {
                 "redis:7.4".into(),
                 ImageUpdateInfo {
                     status: ImageUpdateStatus::UpdateAvailable,
+                    registry: "docker.io".into(),
                     repository: "redis".into(),
                     current_tag: "7.4".into(),
                     recommended: Some("7.4.3".into()),
                     newer_versions: vec!["7.4.3".into(), "8.0.0".into()],
+                    all_tags: Vec::new(),
                     note: None,
                 },
             ),
@@ -1811,5 +1964,87 @@ mod tests {
         assert!(editor.hover_open());
         let _ = editor.update(Message::HoverDismiss, &store, &backend);
         assert!(!editor.hover_open());
+    }
+
+    #[test]
+    fn image_tags_panel_opens_filters_and_applies_with_undo() {
+        use dockyard_core::{Backend, BackendEvent, FakeBackend};
+        use dockyard_editor::{
+            ImageQuery, ImageTagEntry, ImageUpdateInfo, ImageUpdateStatus, TagCategory,
+        };
+
+        let fake = FakeBackend::mockup(Default::default()).remove(0);
+        let store = Store::new(Default::default());
+        let backend = fake.id();
+        for resource in &fake.data().resources {
+            store.apply(BackendEvent::Upsert(resource.clone()));
+        }
+        let mut editor = Editor::examples(vec![Arc::new(dockyard_compose::DemoServices)]);
+        editor.refresh(&store, &backend);
+
+        let start = editor.tabs[0].source.find("redis:7.4").unwrap();
+        let query = ImageQuery {
+            image_ref: "redis:7.4".into(),
+            value_range: start..start + "redis:7.4".len(),
+            quote: None,
+            editable: true,
+        };
+        let _ = editor.update(Message::OpenImageTags(query), &store, &backend);
+        assert!(editor.tags_open());
+        assert!(!editor.hover_open());
+
+        let _ = editor.update(
+            Message::ImageVersions(
+                "redis:7.4".into(),
+                ImageUpdateInfo {
+                    status: ImageUpdateStatus::UpdateAvailable,
+                    registry: "docker.io".into(),
+                    repository: "redis".into(),
+                    current_tag: "7.4".into(),
+                    recommended: Some("7.4.3".into()),
+                    newer_versions: vec!["7.4.3".into(), "8.0.0".into()],
+                    all_tags: vec![
+                        ImageTagEntry {
+                            tag: "8.0.0".into(),
+                            category: TagCategory::Newer,
+                            variant: None,
+                            major: Some(8),
+                            updated: None,
+                            size_bytes: None,
+                        },
+                        ImageTagEntry {
+                            tag: "7.4.3".into(),
+                            category: TagCategory::Recommended,
+                            variant: None,
+                            major: Some(7),
+                            updated: None,
+                            size_bytes: None,
+                        },
+                        ImageTagEntry {
+                            tag: "7.4".into(),
+                            category: TagCategory::Current,
+                            variant: None,
+                            major: Some(7),
+                            updated: None,
+                            size_bytes: None,
+                        },
+                    ],
+                    note: None,
+                },
+            ),
+            &store,
+            &backend,
+        );
+
+        let _ = editor.update(Message::ImageTagsFilter("7.4.3".into()), &store, &backend);
+        let panel = editor.tags_panel.as_ref().unwrap();
+        assert_eq!(panel.filtered_entries().len(), 1);
+
+        let _ = editor.update(Message::ImageTagsApply("7.4.3".into()), &store, &backend);
+        assert!(!editor.tags_open());
+        assert!(editor.tabs[0].source.contains("image: redis:7.4.3"));
+
+        let _ = editor.update(Message::Undo, &store, &backend);
+        assert!(editor.tabs[0].source.contains("image: redis:7.4\n"));
     }
 }

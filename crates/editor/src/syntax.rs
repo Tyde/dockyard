@@ -318,6 +318,9 @@ fn enclosing_scalar<'tree>(mut node: tree_sitter::Node<'tree>) -> Option<tree_si
             | "float_scalar"
             | "boolean_scalar"
             | "null_scalar"
+            | "timestamp_scalar"
+            | "block_scalar"
+            | "plain_scalar"
             | "double_quote_scalar"
             | "single_quote_scalar" => return Some(node),
             "block_mapping_pair"

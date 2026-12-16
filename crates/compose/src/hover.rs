@@ -31,10 +31,11 @@ impl<'a> Context<'a> {
         project_override: Option<&str>,
         directory: Option<&str>,
     ) -> Self {
-        let index = ComposeIndex::parse(doc, directory);
+        let mut index = ComposeIndex::parse(doc, directory);
         let project_name = project_override
             .map(str::to_owned)
             .or_else(|| index.project_name.clone());
+        index.project_name = project_name.clone();
         let project_snap = project_name.as_deref().and_then(|name| {
             doc.store
                 .by_kind(doc.backend, ResourceKind::ComposeProject)
@@ -554,7 +555,7 @@ fn hover_image(ctx: &Context<'_>, location: &YamlLocation, svc_name: &str) -> Ho
         .unwrap_or_default()
         .to_owned();
 
-    let parsed = parse_image_ref(&image_ref);
+    let parsed_yaml = parse_image_ref(&image_ref);
     let containers = ctx.containers_of(svc_name);
     let deployed_image = containers
         .first()
@@ -564,12 +565,30 @@ fn hover_image(ctx: &Context<'_>, location: &YamlLocation, svc_name: &str) -> Ho
         .first()
         .and_then(|c| c.detail["image_digest"].as_str())
         .map(str::to_owned);
-    let local_img = (!image_ref.is_empty())
-        .then(|| ctx.find_image(&image_ref))
+    let (parsed, query_ref, editable) = match parsed_yaml {
+        Some(p) => (Some(p), image_ref.clone(), true),
+        None => match deployed_image
+            .as_deref()
+            .and_then(|live| parse_image_ref(live).map(|p| (p, live.to_owned())))
+        {
+            Some((p, live)) => (Some(p), live, false),
+            None => (None, image_ref.clone(), false),
+        },
+    };
+    let local_img = (!query_ref.is_empty())
+        .then(|| ctx.find_image(&query_ref))
         .flatten();
 
     let mut sections = Vec::new();
     let mut fields = Vec::new();
+    if !editable && !image_ref.is_empty() {
+        fields.push(HoverField {
+            label: "Expression".into(),
+            value: image_ref.clone(),
+            monospace: true,
+            tone: None,
+        });
+    }
     if let Some(p) = &parsed {
         fields.push(HoverField {
             label: "Registry".into(),
@@ -596,7 +615,7 @@ fn hover_image(ctx: &Context<'_>, location: &YamlLocation, svc_name: &str) -> Ho
             monospace: true,
             tone: p.implicit_latest.then_some(HoverSeverity::Warn),
         });
-    } else if !image_ref.is_empty() {
+    } else if !image_ref.is_empty() && editable {
         fields.push(HoverField {
             label: "Reference".into(),
             value: image_ref.clone(),
@@ -675,12 +694,13 @@ fn hover_image(ctx: &Context<'_>, location: &YamlLocation, svc_name: &str) -> Ho
 
     let image_query = if parsed.is_some()
         && let Some(vr) = value_range
-        && !image_ref.is_empty()
+        && !query_ref.is_empty()
     {
         Some(ImageQuery {
-            image_ref: image_ref.clone(),
+            image_ref: query_ref,
             value_range: vr,
             quote,
+            editable,
         })
     } else {
         None
@@ -1308,7 +1328,7 @@ fn hover_service_volumes(ctx: &Context<'_>, location: &YamlLocation, svc_name: &
     }
 
     if spec::doc_for_path(&location.path).is_some() && location.path.len() > 3 {
-        return hover_spec_fallback(ctx, location).unwrap();
+        return spec_fallback_or_generic(ctx, location, "Volume");
     }
 
     let items: Vec<_> = ctx
@@ -1727,7 +1747,7 @@ fn hover_service_asset(
         }
         return info;
     }
-    hover_spec_fallback(ctx, location).unwrap()
+    spec_fallback_or_generic(ctx, location, "Compose")
 }
 
 fn hover_depends_on(
@@ -1984,11 +2004,11 @@ fn hover_environment(
         };
     }
 
-    hover_spec_fallback(ctx, location).unwrap()
+    spec_fallback_or_generic(ctx, location, "Env")
 }
 
 fn hover_env_file(ctx: &Context<'_>, location: &YamlLocation, _svc_name: &str) -> HoverInfo {
-    let mut info = hover_spec_fallback(ctx, location).unwrap();
+    let mut info = spec_fallback_or_generic(ctx, location, "Env");
     if let YamlPart::SequenceItem { value, .. } | YamlPart::Value { value, .. } = &location.part {
         info.title = value.clone();
         info.sections.insert(
@@ -2229,7 +2249,7 @@ fn hover_healthcheck(ctx: &Context<'_>, location: &YamlLocation, svc_name: &str)
 }
 
 fn hover_labels(ctx: &Context<'_>, location: &YamlLocation, svc_name: &str) -> HoverInfo {
-    let mut info = hover_spec_fallback(ctx, location).unwrap();
+    let mut info = spec_fallback_or_generic(ctx, location, "Label");
     if let Some(label_key) = location.path.get(3) {
         info.title = label_key.clone();
         info.badge = "Label".into();
@@ -2252,7 +2272,7 @@ fn hover_labels(ctx: &Context<'_>, location: &YamlLocation, svc_name: &str) -> H
 }
 
 fn hover_deploy(ctx: &Context<'_>, location: &YamlLocation, svc_name: &str) -> HoverInfo {
-    let mut info = hover_spec_fallback(ctx, location).unwrap();
+    let mut info = spec_fallback_or_generic(ctx, location, "Deploy");
     if location.path.get(3).map(String::as_str) == Some("replicas") {
         let running = ctx.containers_of(svc_name).len();
         info.sections.insert(
@@ -2269,6 +2289,23 @@ fn hover_deploy(ctx: &Context<'_>, location: &YamlLocation, svc_name: &str) -> H
         );
     }
     info
+}
+
+fn spec_fallback_or_generic(
+    ctx: &Context<'_>,
+    location: &YamlLocation,
+    default_badge: &str,
+) -> HoverInfo {
+    hover_spec_fallback(ctx, location).unwrap_or_else(|| HoverInfo {
+        range: location.range.clone(),
+        title: location.path.join("."),
+        badge: default_badge.to_owned(),
+        status: None,
+        sections: Vec::new(),
+        actions: Vec::new(),
+        image_query: None,
+        image_update: None,
+    })
 }
 
 fn hover_spec_fallback(_ctx: &Context<'_>, location: &YamlLocation) -> Option<HoverInfo> {
@@ -2734,5 +2771,67 @@ mod tests {
             s,
             HoverSection::Notice { text, .. } if text.contains("healthcheck")
         )));
+    }
+
+    #[test]
+    fn stacks_without_name_nested_keys_and_interpolated_images_work() {
+        let (store, backend) = demo_store();
+        let source = concat!(
+            "services:\n",
+            "  api:\n",
+            "    image: shop/api:${API_TAG:-1.14.2}\n",
+            "    ports: [\"8080:8080\"]\n",
+            "    networks:\n",
+            "      - default\n",
+            "    volumes:\n",
+            "      - type: bind\n",
+            "        source: ./cfg\n",
+            "        target: /app/cfg\n",
+            "        bind:\n",
+            "          propagation: rprivate\n",
+            "    labels:\n",
+            "      custom.unknown.key: yes\n",
+            "    deploy:\n",
+            "      placement:\n",
+            "        max_replicas_per_node: 1\n",
+            "networks:\n",
+            "  default:\n",
+            "    driver: bridge\n",
+        );
+
+        let provider = crate::Services::new(Some("dev-stack".into()), None);
+        let mut syntax = Syntax::new(Language::Yaml);
+        syntax.highlight(source);
+        let mappings = syntax.mappings(source);
+        let doc = Document {
+            source,
+            mappings: &mappings,
+            store: &store,
+            backend: &backend,
+        };
+        let hover_with_override = |needle: &str| -> HoverInfo {
+            let byte = source.find(needle).expect("needle") + 1;
+            let loc = syntax.yaml_at(source, byte).expect("yaml_at");
+            provider.hover(&doc, &loc).expect("hover info")
+        };
+
+        // Without top-level `name:`, project_override still resolves dev-stack_default network.
+        let net = hover_with_override("default:\n    driver");
+        assert_eq!(net.badge, "Network");
+        assert_eq!(net.status.as_ref().unwrap().0, "Active");
+
+        // Undocumented nested keys under volumes/labels/deploy do not panic.
+        let vol_prop = hover_with_override("propagation:");
+        assert_eq!(vol_prop.badge, "Volume");
+        let lbl = hover_with_override("custom.unknown.key:");
+        assert_eq!(lbl.badge, "Label");
+        let dep = hover_with_override("max_replicas_per_node:");
+        assert_eq!(dep.badge, "Deploy");
+
+        // Interpolated image ref falls back to deployed container's image with editable=false.
+        let img = hover_with_override("${API_TAG:-1.14.2}");
+        let q = img.image_query.expect("image query from deployed image");
+        assert_eq!(q.image_ref, "shop/api:1.14.2");
+        assert!(!q.editable);
     }
 }

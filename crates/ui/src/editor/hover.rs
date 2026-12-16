@@ -264,31 +264,58 @@ impl HoverState {
         let Some(query) = &info.image_query else {
             return;
         };
-        if let Some((at, cached)) = self.image_cache.get(&query.image_ref)
-            && at.elapsed() < IMAGE_CACHE_TTL
-        {
-            info.image_update = Some(cached.clone());
+        if let Some(cached) = self.cached_image(&query.image_ref) {
+            info.image_update = Some(cached);
         }
     }
 
+    pub fn cached_image(&self, key: &str) -> Option<ImageUpdateInfo> {
+        self.image_cache
+            .get(key)
+            .filter(|(at, _)| at.elapsed() < IMAGE_CACHE_TTL)
+            .map(|(_, info)| info.clone())
+    }
+
+    pub fn invalidate_image(&mut self, key: &str) {
+        self.image_cache.remove(key);
+    }
+
+    pub fn fetch_image(&mut self, key: String, providers: &[Arc<dyn Provider>]) -> Task<Message> {
+        if let Some(cached) = self.cached_image(&key) {
+            return Task::done(Message::ImageVersions(key, cached));
+        }
+        let Some(lookup) = providers.iter().find_map(|p| p.image_lookup()) else {
+            return Task::none();
+        };
+        if !self.image_in_flight.insert(key.clone()) {
+            return Task::none();
+        }
+        Task::perform(lookup(key.clone()), move |res| {
+            Message::ImageVersions(key, res)
+        })
+    }
+
     fn maybe_fetch_image(&mut self, providers: &[Arc<dyn Provider>]) -> Task<Message> {
-        let Some(active) = &mut self.active else {
+        let Some(key) = self
+            .active
+            .as_ref()
+            .and_then(|a| a.info.image_query.as_ref())
+            .map(|q| q.image_ref.clone())
+        else {
             return Task::none();
         };
-        let Some(query) = &active.info.image_query else {
-            return Task::none();
-        };
-        let key = query.image_ref.clone();
-        if let Some((at, cached)) = self.image_cache.get(&key)
-            && at.elapsed() < IMAGE_CACHE_TTL
-        {
-            active.info.image_update = Some(cached.clone());
+        if let Some(cached) = self.cached_image(&key) {
+            if let Some(active) = &mut self.active {
+                active.info.image_update = Some(cached);
+            }
             return Task::none();
         }
         let Some(lookup) = providers.iter().find_map(|p| p.image_lookup()) else {
             return Task::none();
         };
-        active.info.image_update = Some(ImageUpdateInfo::loading(&key, ""));
+        if let Some(active) = &mut self.active {
+            active.info.image_update = Some(ImageUpdateInfo::loading(&key, ""));
+        }
         if !self.image_in_flight.insert(key.clone()) {
             return Task::none();
         }
@@ -530,7 +557,10 @@ impl HoverState {
             ]
             .spacing(U * 1.25);
 
-            if !read_only && let Some(query) = &active.info.image_query {
+            if !read_only
+                && let Some(query) = &active.info.image_query
+                && query.editable
+            {
                 if let Some(rec) = &update.recommended {
                     let replacement = query.replacement_for_tag(rec);
                     reg_col = reg_col.push(
@@ -580,6 +610,24 @@ impl HoverState {
                         .font(font_code())
                         .color(color(T.text.primary))
                         .wrapping(text::Wrapping::WordOrGlyph),
+                );
+            }
+
+            if let Some(query) = &active.info.image_query {
+                let browse_label = if !update.all_tags.is_empty() {
+                    format!("Browse all {} tags ↗", update.all_tags.len())
+                } else {
+                    "Browse tags…".to_owned()
+                };
+                reg_col = reg_col.push(
+                    button(
+                        text(browse_label)
+                            .size(T.fonts.log_size)
+                            .font(font_ui_medium()),
+                    )
+                    .padding([U * 0.75, U * 1.75])
+                    .style(link_button_style(T.text.link_on_panel))
+                    .on_press(Message::OpenImageTags(query.clone())),
                 );
             }
 

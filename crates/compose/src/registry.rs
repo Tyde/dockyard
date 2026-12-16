@@ -1,6 +1,8 @@
 //! Container image reference parsing, version matching, and cached OCI/Docker Hub tag lookup.
 
-use dockyard_editor::{ImageLookupFn, ImageUpdateInfo, ImageUpdateStatus};
+use dockyard_editor::{
+    ImageLookupFn, ImageTagEntry, ImageUpdateInfo, ImageUpdateStatus, TagCategory,
+};
 use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Bytes;
@@ -169,25 +171,71 @@ pub(crate) fn parse_tag_version(tag: &str) -> Option<TagVersion> {
     })
 }
 
+#[derive(Clone, Debug)]
+struct RawTag {
+    name: String,
+    updated: Option<String>,
+    size_bytes: Option<u64>,
+}
+
+fn display_registry(parsed: &ParsedImage) -> String {
+    if parsed.registry == DOCKER_HUB_REGISTRY {
+        "docker.io".to_owned()
+    } else {
+        parsed.registry.clone()
+    }
+}
+
+fn is_artifact_tag(tag: &str) -> bool {
+    let lower = tag.to_ascii_lowercase();
+    lower.ends_with(".sig") || lower.ends_with(".att") || lower.ends_with(".sbom")
+}
+
+#[cfg(test)]
 pub(crate) fn evaluate_tags(
     parsed: &ParsedImage,
     tags: &[String],
     source_note: Option<String>,
 ) -> ImageUpdateInfo {
+    let raw: Vec<RawTag> = tags
+        .iter()
+        .map(|t| RawTag {
+            name: t.clone(),
+            updated: None,
+            size_bytes: None,
+        })
+        .collect();
+    evaluate_tags_with_meta(parsed, &raw, source_note)
+}
+
+fn evaluate_tags_with_meta(
+    parsed: &ParsedImage,
+    raw_tags: &[RawTag],
+    source_note: Option<String>,
+) -> ImageUpdateInfo {
+    let registry = display_registry(parsed);
+    let tags: Vec<String> = raw_tags
+        .iter()
+        .filter(|t| !is_artifact_tag(&t.name))
+        .map(|t| t.name.clone())
+        .collect();
+
     if parsed.tag.is_empty() && parsed.digest.is_some() {
         return ImageUpdateInfo {
             status: ImageUpdateStatus::UpToDate,
+            registry,
             repository: parsed.display_repo.clone(),
             current_tag: "@digest".into(),
             recommended: None,
             newer_versions: Vec::new(),
+            all_tags: build_all_tags(raw_tags, &parsed.tag, None, None),
             note: Some("Pinned by immutable digest.".into()),
         };
     }
 
     if parsed.tag == "latest" {
         let mut by_track: BTreeMap<(u64, u64), (TagVersion, String)> = BTreeMap::new();
-        for tag in tags {
+        for tag in &tags {
             let Some(ver) = parse_tag_version(tag) else {
                 continue;
             };
@@ -215,10 +263,12 @@ pub(crate) fn evaluate_tags(
         };
         return ImageUpdateInfo {
             status: ImageUpdateStatus::MutableTag,
+            registry,
             repository: parsed.display_repo.clone(),
             current_tag: parsed.tag.clone(),
             recommended: None,
             newer_versions,
+            all_tags: build_all_tags(raw_tags, &parsed.tag, None, None),
             note: Some(match source_note {
                 Some(extra) => format!("{note} ({extra})"),
                 None => note.to_owned(),
@@ -229,10 +279,12 @@ pub(crate) fn evaluate_tags(
     let Some(current_ver) = parse_tag_version(&parsed.tag) else {
         return ImageUpdateInfo {
             status: ImageUpdateStatus::UpToDate,
+            registry,
             repository: parsed.display_repo.clone(),
             current_tag: parsed.tag.clone(),
             recommended: None,
             newer_versions: Vec::new(),
+            all_tags: build_all_tags(raw_tags, &parsed.tag, None, None),
             note: Some(format!(
                 "Non-semver tag '{}'; automatic version comparison skipped.",
                 parsed.tag
@@ -242,7 +294,7 @@ pub(crate) fn evaluate_tags(
 
     let allow_prerelease = current_ver.is_prerelease;
     let mut candidates: Vec<(TagVersion, String)> = Vec::new();
-    for tag in tags {
+    for tag in &tags {
         if tag == &parsed.tag {
             continue;
         }
@@ -263,10 +315,12 @@ pub(crate) fn evaluate_tags(
     if candidates.is_empty() {
         return ImageUpdateInfo {
             status: ImageUpdateStatus::UpToDate,
+            registry,
             repository: parsed.display_repo.clone(),
             current_tag: parsed.tag.clone(),
             recommended: None,
             newer_versions: Vec::new(),
+            all_tags: build_all_tags(raw_tags, &parsed.tag, None, Some(&current_ver)),
             note: Some(match source_note {
                 Some(extra) => format!("Newest matching tag in registry ({extra})."),
                 None => "Matches newest matching tag seen in registry.".into(),
@@ -305,14 +359,99 @@ pub(crate) fn evaluate_tags(
         None => "Newer version tags available in registry.".into(),
     };
 
+    let all_tags = build_all_tags(
+        raw_tags,
+        &parsed.tag,
+        recommended.as_deref(),
+        Some(&current_ver),
+    );
+
     ImageUpdateInfo {
         status: ImageUpdateStatus::UpdateAvailable,
+        registry,
         repository: parsed.display_repo.clone(),
         current_tag: parsed.tag.clone(),
         recommended,
         newer_versions,
+        all_tags,
         note: Some(note),
     }
+}
+
+fn build_all_tags(
+    raw_tags: &[RawTag],
+    current_tag: &str,
+    recommended: Option<&str>,
+    current_ver: Option<&TagVersion>,
+) -> Vec<ImageTagEntry> {
+    let mut seen = HashSet::new();
+    let mut semver_entries: Vec<(TagVersion, ImageTagEntry)> = Vec::new();
+    let mut channel_entries: Vec<ImageTagEntry> = Vec::new();
+
+    for raw in raw_tags {
+        if raw.name.is_empty() || is_artifact_tag(&raw.name) || !seen.insert(raw.name.clone()) {
+            continue;
+        }
+        let parsed = parse_tag_version(&raw.name);
+        let category = if raw.name == current_tag {
+            TagCategory::Current
+        } else if recommended == Some(raw.name.as_str()) {
+            TagCategory::Recommended
+        } else if let Some(ver) = &parsed {
+            if ver.is_prerelease {
+                TagCategory::Prerelease
+            } else if current_ver.is_some_and(|cv| ver.tuple() > cv.tuple()) {
+                TagCategory::Newer
+            } else {
+                TagCategory::Stable
+            }
+        } else {
+            TagCategory::Channel
+        };
+
+        if let Some(ver) = parsed {
+            let trimmed = ver.suffix.trim_start_matches('-');
+            let variant = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            let major = Some(ver.major);
+            semver_entries.push((
+                ver,
+                ImageTagEntry {
+                    tag: raw.name.clone(),
+                    category,
+                    variant,
+                    major,
+                    updated: raw.updated.clone(),
+                    size_bytes: raw.size_bytes,
+                },
+            ));
+        } else {
+            channel_entries.push(ImageTagEntry {
+                tag: raw.name.clone(),
+                category,
+                variant: None,
+                major: None,
+                updated: raw.updated.clone(),
+                size_bytes: raw.size_bytes,
+            });
+        }
+    }
+
+    semver_entries.sort_by(|(va, ea), (vb, eb)| {
+        vb.tuple()
+            .cmp(&va.tuple())
+            .then_with(|| va.is_prerelease.cmp(&vb.is_prerelease))
+            .then_with(|| ea.variant.is_some().cmp(&eb.variant.is_some()))
+            .then_with(|| eb.tag.cmp(&ea.tag))
+    });
+    channel_entries.sort_by(|a, b| {
+        (a.tag != "latest")
+            .cmp(&(b.tag != "latest"))
+            .then_with(|| a.tag.cmp(&b.tag))
+    });
+
+    let mut out: Vec<ImageTagEntry> = semver_entries.into_iter().map(|(_, e)| e).collect();
+    out.extend(channel_entries);
+    out
 }
 
 /// Offline deterministic tag catalog used in `--fake` / demo mode.
@@ -322,46 +461,85 @@ pub fn fake_lookup() -> ImageLookupFn {
             let Some(parsed) = parse_image_ref(&image_ref) else {
                 return ImageUpdateInfo {
                     status: ImageUpdateStatus::Unavailable,
+                    registry: String::new(),
                     repository: image_ref,
                     current_tag: String::new(),
                     recommended: None,
                     newer_versions: Vec::new(),
+                    all_tags: Vec::new(),
                     note: Some("Could not parse image reference.".into()),
                 };
             };
-            let tags: Vec<String> = match parsed.repository.as_str() {
-                "shop/api" => vec!["1.14.0", "1.14.2", "1.14.5", "1.15.0", "2.0.0", "2.1.0"],
-                "shop/web" => vec!["2.2.0", "2.3.0", "2.3.4", "2.4.0", "3.0.0"],
-                "shop/worker" => vec!["1.14.2", "1.14.5", "1.15.0"],
+            let tags: Vec<RawTag> = match parsed.repository.as_str() {
+                "shop/api" => vec![
+                    "1.14.0",
+                    "1.14.2",
+                    "1.14.5",
+                    "1.15.0",
+                    "2.0.0",
+                    "2.1.0",
+                    "2.2.0-rc1",
+                    "latest",
+                ],
+                "shop/web" => vec![
+                    "2.2.0",
+                    "2.3.0",
+                    "2.3.4",
+                    "2.4.0",
+                    "3.0.0",
+                    "3.1.0-rc1",
+                    "latest",
+                ],
+                "shop/worker" => vec!["1.14.2", "1.14.5", "1.15.0", "latest"],
                 "library/postgres" => vec![
                     "15.10-alpine",
+                    "16",
                     "16-alpine",
                     "16.4-alpine",
                     "16.8-alpine",
+                    "16.8-bookworm",
                     "17.2-alpine",
                     "17.4-alpine",
                     "17.4-bookworm",
+                    "latest",
                 ],
-                "library/redis" => vec!["7.2.6", "7.4", "7.4.1", "7.4.3", "8.0.0", "7.4.3-alpine"],
-                "library/alpine" => vec!["3.19", "3.20", "3.20.6", "3.21.3"],
-                "library/nginx" => vec!["1.26.3", "1.27.3", "1.27.4", "1.27.4-alpine"],
+                "library/redis" => vec![
+                    "7.2.6",
+                    "7.4",
+                    "7-alpine",
+                    "7.4.1",
+                    "7.4.3",
+                    "7.4.3-alpine",
+                    "7.4.3-bookworm",
+                    "8.0.0-rc1",
+                    "8.0.0",
+                    "latest",
+                ],
+                "library/alpine" => vec!["3.19", "3.20", "3.20.6", "3.21.3", "latest"],
+                "library/nginx" => vec!["1.26.3", "1.27.3", "1.27.4", "1.27.4-alpine", "latest"],
                 _ => Vec::new(),
             }
             .into_iter()
-            .map(str::to_owned)
+            .map(|name| RawTag {
+                name: name.to_owned(),
+                updated: None,
+                size_bytes: None,
+            })
             .collect();
 
             if tags.is_empty() {
                 return ImageUpdateInfo {
                     status: ImageUpdateStatus::Unavailable,
+                    registry: display_registry(&parsed),
                     repository: parsed.display_repo,
                     current_tag: parsed.tag,
                     recommended: None,
                     newer_versions: Vec::new(),
+                    all_tags: Vec::new(),
                     note: Some("Simulated registry has no catalog entry for this image.".into()),
                 };
             }
-            evaluate_tags(&parsed, &tags, Some("simulated registry".into()))
+            evaluate_tags_with_meta(&parsed, &tags, Some("simulated registry".into()))
         })
     })
 }
@@ -379,7 +557,7 @@ pub fn live_lookup() -> ImageLookupFn {
 
 struct LiveRegistry {
     client: Client<HttpsConnector<HttpConnector>, Empty<Bytes>>,
-    cache: RwLock<HashMap<String, (Instant, Vec<String>)>>,
+    cache: RwLock<HashMap<String, (Instant, Vec<RawTag>)>>,
 }
 
 impl LiveRegistry {
@@ -407,10 +585,12 @@ impl LiveRegistry {
         let Some(parsed) = parse_image_ref(image_ref) else {
             return ImageUpdateInfo {
                 status: ImageUpdateStatus::Unavailable,
+                registry: String::new(),
                 repository: image_ref.to_owned(),
                 current_tag: String::new(),
                 recommended: None,
                 newer_versions: Vec::new(),
+                all_tags: Vec::new(),
                 note: Some("Interpolated or invalid image reference.".into()),
             };
         };
@@ -424,7 +604,7 @@ impl LiveRegistry {
                 .unwrap_or_default()
         );
         if let Some(tags) = self.cached_tags(&cache_key) {
-            return evaluate_tags(&parsed, &tags, None);
+            return evaluate_tags_with_meta(&parsed, &tags, None);
         }
 
         let major_prefix = parse_tag_version(&parsed.tag).map(|v| v.major);
@@ -432,26 +612,39 @@ impl LiveRegistry {
             self.fetch_docker_hub(&parsed.repository, major_prefix)
                 .await
         } else {
-            fetch_oci_tags(&self.client, "https", &parsed.registry, &parsed.repository).await
+            fetch_oci_tags(&self.client, "https", &parsed.registry, &parsed.repository)
+                .await
+                .map(|names| {
+                    names
+                        .into_iter()
+                        .map(|name| RawTag {
+                            name,
+                            updated: None,
+                            size_bytes: None,
+                        })
+                        .collect()
+                })
         };
 
         match result {
             Ok(tags) => {
                 self.store_tags(cache_key, tags.clone());
-                evaluate_tags(&parsed, &tags, None)
+                evaluate_tags_with_meta(&parsed, &tags, None)
             }
             Err(err) => ImageUpdateInfo {
                 status: ImageUpdateStatus::Unavailable,
+                registry: display_registry(&parsed),
                 repository: parsed.display_repo,
                 current_tag: parsed.tag,
                 recommended: None,
                 newer_versions: Vec::new(),
+                all_tags: Vec::new(),
                 note: Some(err),
             },
         }
     }
 
-    fn cached_tags(&self, key: &str) -> Option<Vec<String>> {
+    fn cached_tags(&self, key: &str) -> Option<Vec<RawTag>> {
         let cache = self.cache.read();
         cache
             .get(key)
@@ -459,7 +652,7 @@ impl LiveRegistry {
             .map(|(_, tags)| tags.clone())
     }
 
-    fn store_tags(&self, key: String, tags: Vec<String>) {
+    fn store_tags(&self, key: String, tags: Vec<RawTag>) {
         let mut cache = self.cache.write();
         if cache.len() >= 256 {
             let cutoff = Instant::now() - CACHE_TTL;
@@ -472,7 +665,7 @@ impl LiveRegistry {
         &self,
         repo: &str,
         major: Option<u64>,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<RawTag>, String> {
         #[derive(Deserialize)]
         struct HubPage {
             #[serde(default)]
@@ -481,6 +674,10 @@ impl LiveRegistry {
         #[derive(Deserialize)]
         struct HubTag {
             name: String,
+            #[serde(default)]
+            last_updated: Option<String>,
+            #[serde(default)]
+            full_size: Option<u64>,
         }
 
         let mut seen = HashSet::new();
@@ -499,7 +696,11 @@ impl LiveRegistry {
                 Ok(page) => {
                     for entry in page.results {
                         if seen.insert(entry.name.clone()) {
-                            tags.push(entry.name);
+                            tags.push(RawTag {
+                                name: entry.name,
+                                updated: entry.last_updated,
+                                size_bytes: entry.full_size,
+                            });
                         }
                     }
                 }
@@ -810,5 +1011,88 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(tags, ["v1.0.0", "v1.1.0", "v2.0.0"]);
+    }
+
+    #[tokio::test]
+    async fn all_tags_classifies_sorts_filters_artifacts_and_populates_fake_catalog() {
+        let parsed = parse_image_ref("redis:7.4").unwrap();
+        let raw = vec![
+            RawTag {
+                name: "7.2.6".into(),
+                updated: None,
+                size_bytes: None,
+            },
+            RawTag {
+                name: "7.4".into(),
+                updated: Some("2026-12-01T00:00:00Z".into()),
+                size_bytes: Some(120_000_000),
+            },
+            RawTag {
+                name: "7.4.3".into(),
+                updated: Some("2026-12-10T00:00:00Z".into()),
+                size_bytes: Some(125_000_000),
+            },
+            RawTag {
+                name: "7.4.3-alpine".into(),
+                updated: None,
+                size_bytes: None,
+            },
+            RawTag {
+                name: "8.0.0-rc1".into(),
+                updated: None,
+                size_bytes: None,
+            },
+            RawTag {
+                name: "latest".into(),
+                updated: None,
+                size_bytes: None,
+            },
+            RawTag {
+                name: "sha256-deadbeef.sig".into(),
+                updated: None,
+                size_bytes: None,
+            },
+            RawTag {
+                name: "sha256-deadbeef.att".into(),
+                updated: None,
+                size_bytes: None,
+            },
+        ];
+        let info = evaluate_tags_with_meta(&parsed, &raw, None);
+        assert_eq!(info.registry, "docker.io");
+        assert_eq!(info.recommended.as_deref(), Some("7.4.3"));
+        assert!(!info.all_tags.iter().any(|t| t.tag.ends_with(".sig")));
+        assert!(!info.all_tags.iter().any(|t| t.tag.ends_with(".att")));
+
+        let rec = info.all_tags.iter().find(|t| t.tag == "7.4.3").unwrap();
+        assert_eq!(rec.category, TagCategory::Recommended);
+        assert_eq!(rec.variant, None);
+        assert_eq!(rec.major, Some(7));
+
+        let alpine = info
+            .all_tags
+            .iter()
+            .find(|t| t.tag == "7.4.3-alpine")
+            .unwrap();
+        assert_eq!(alpine.variant.as_deref(), Some("alpine"));
+        assert_eq!(alpine.category, TagCategory::Newer);
+
+        let cur = info.all_tags.iter().find(|t| t.tag == "7.4").unwrap();
+        assert_eq!(cur.category, TagCategory::Current);
+
+        let old = info.all_tags.iter().find(|t| t.tag == "7.2.6").unwrap();
+        assert_eq!(old.category, TagCategory::Stable);
+
+        let pre = info.all_tags.iter().find(|t| t.tag == "8.0.0-rc1").unwrap();
+        assert_eq!(pre.category, TagCategory::Prerelease);
+
+        let ch = info.all_tags.iter().find(|t| t.tag == "latest").unwrap();
+        assert_eq!(ch.category, TagCategory::Channel);
+        assert_eq!(info.all_tags.last().unwrap().tag, "latest");
+
+        let fake_info = fake_lookup()("redis:7.4".into()).await;
+        assert_eq!(fake_info.registry, "docker.io");
+        assert_eq!(fake_info.recommended.as_deref(), Some("7.4.3"));
+        assert!(fake_info.all_tags.len() >= 8);
     }
 }

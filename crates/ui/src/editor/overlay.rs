@@ -8,6 +8,7 @@ use iced::{Font, Pixels, Point, Rectangle, Size, alignment};
 use std::ops::Range;
 
 pub(super) struct Overlay<'a> {
+    pub(super) doc_key: (u64, usize),
     pub(super) source: &'a str,
     pub(super) decorations: &'a Decorations,
     pub(super) current: usize,
@@ -16,6 +17,7 @@ pub(super) struct Overlay<'a> {
 
 #[derive(Default)]
 pub(super) struct CursorTrack {
+    last_doc: Option<(u64, usize)>,
     last_cell: Option<(usize, usize)>,
     dragging: bool,
 }
@@ -48,6 +50,11 @@ impl canvas::Program<Message> for Overlay<'_> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
+        if state.last_doc != Some(self.doc_key) {
+            state.last_doc = Some(self.doc_key);
+            state.last_cell = None;
+            state.dragging = false;
+        }
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if let Some(position) = cursor.position_in(bounds) {
@@ -384,6 +391,7 @@ mod tests {
             ..Default::default()
         };
         let overlay = Overlay {
+            doc_key: (1, 0),
             source: "\nservices:\n  api:\n",
             decorations: &decorations,
             current: 0,
@@ -418,6 +426,7 @@ mod tests {
     fn hover_tracking_is_cell_throttled_and_never_captures() {
         let decorations = Decorations::default();
         let overlay = Overlay {
+            doc_key: (1, 0),
             source: "services:\n  api:\n",
             decorations: &decorations,
             current: 0,
@@ -457,5 +466,56 @@ mod tests {
             .into_inner();
         assert_eq!(status, iced::event::Status::Ignored);
         assert!(matches!(msg, Some(Message::HoverLeaveCode)));
+    }
+
+    #[test]
+    fn switching_doc_key_resets_cursor_track_for_same_coordinates() {
+        let decorations = Decorations::default();
+        let bounds = Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 600.0,
+            height: 200.0,
+        };
+        let mut state = CursorTrack::default();
+        let x = GUTTER + CELL * 2.2;
+        let y = PAD + 4.0;
+        let move_event = Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::new(x, y),
+        });
+        let cursor = mouse::Cursor::Available(Point::new(x, y));
+
+        let first = Overlay {
+            doc_key: (1, 0),
+            source: "services:\n  api:\n",
+            decorations: &decorations,
+            current: 0,
+            hovered_range: None,
+        };
+        let (msg, _, _) = first
+            .update(&mut state, &move_event, bounds, cursor)
+            .unwrap()
+            .into_inner();
+        assert!(matches!(msg, Some(Message::HoverAt { line: 0, col: 2 })));
+        // Same cell on same doc emits nothing.
+        assert!(
+            first
+                .update(&mut state, &move_event, bounds, cursor)
+                .is_none()
+        );
+
+        // Switching to another stack (doc_key (2, 0)) at the same coordinates emits HoverAt.
+        let second = Overlay {
+            doc_key: (2, 0),
+            source: "services:\n  web:\n",
+            decorations: &decorations,
+            current: 0,
+            hovered_range: None,
+        };
+        let (msg, _, _) = second
+            .update(&mut state, &move_event, bounds, cursor)
+            .unwrap()
+            .into_inner();
+        assert!(matches!(msg, Some(Message::HoverAt { line: 0, col: 2 })));
     }
 }
