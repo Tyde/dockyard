@@ -127,20 +127,33 @@ GitHub Actions CI (`ci.yml`) and release (`release.yml`) workflows are active on
   toolbar/empty state, one-click `Apply in Compose` with undo, and offline `--fake` simulation
   (`FakeScanner`). Covered by unit tests, Docker archive HTTP stand-in test, and end-to-end
   `Shell` tests; native-window visual verification pending.
-- **Suggested next steps, pending user direction**: visual pass on M1/M2 and Security (`cargo run -p app -- --fake`
-  and live host switching) and continue
+- **Full Docker resource lifecycle (M3) is implemented.** Containers can be paused, unpaused and
+  removed (force and volumes options). Images can be pulled by ref with streamed progress, untagged,
+  removed, or run through a "Run container from image…" modal, and copied as a Compose service.
+  Volumes and networks can be created, removed, and connected or disconnected. A Disk usage & Prune
+  modal shows `System df` categories and prunes selected classes. Entry points: the inspector
+  actions, the right-click context menus, the panel-header `+` buttons, Search Everywhere, and the
+  Disk usage & Prune modal. Safety rules: mutating actions are disabled on read-only connections,
+  Production removals and any prune on Production need typed confirmations, volumes are unchecked
+  by default in prune and a volume prune requires typing `prune`, predefined networks (`bridge`,
+  `host`, `none`) cannot be removed, and volume and network removal is refused while containers use
+  them. Removing an image that stopped containers use requires force. Pulls are
+  anonymous. Output runs in `Docker · pull <ref>`, `Docker · run <image>` or `Docker · prune` tabs.
+  Covered by unit, HTTP stand-in and Shell tests; native-window visual verification pending.
+- **Suggested next steps, pending user direction**: visual pass on M1–M3 and Security (`cargo run -p app -- --fake`
+  and live host switching), then continue
   [Phase 3.5: Docker & Compose feature completeness](#phase-35-docker--compose-feature-completeness)
-  with **M2–M5** (stack creation/management, full Docker resource lifecycle, workspace
-  persistence/Settings, Dockerfile builds & registry auth), followed by Phase 4 hardening and
-  Kubernetes (Workstream E) when ready.
+  with **M4** (workspace persistence/Settings, editor/observability upgrades) and **M5** (Dockerfile
+  builds & registry auth), followed by Phase 4 hardening and Kubernetes (Workstream E) when ready.
+  M1–M3 are implemented; M3 still needs its visual verification pass.
 - **Polish after a real-host review (2026-12-12 & 2026-12-15)**: log levels are detected from text, old
   exits no longer fill the inspector, and remote YAML uses one tab row. On 2026-12-15 Rocky was
   reachable and verified read-only (`integration`, `compose_files`, sample log prefixes and old
   exited containers); zerolog 3-letter (`INF`/`WRN`/…) and Pino numeric (`"level":30`/…) log
   levels observed there were added to `crates/docker`. `--fake` shifts fixture start, finish and
   lifecycle times to launch time so demo exits stay recent.
-- **Current limits** — no saving in `--fake`/demo mode, image build or push, or Kubernetes
-  backend. The container file browser is read-only and bounded (no writes, extraction or search;
+- **Current limits** — no saving in `--fake`/demo mode, image build or push, registry auth (image
+  pulls are anonymous), or Kubernetes backend. The container file browser is read-only and bounded (no writes, extraction or search;
   directories return immediate children only). Running containers list via a fixed `/bin/sh` exec;
   stopped, paused/restarting, and shell-less containers use bounded archive streaming (6 s / 16 MiB)
   with a partial metadata-only fallback (`HEAD /archive` + inspect/changes + FHS probes) for very
@@ -301,15 +314,16 @@ additive and exercise each milestone on `FakeBackend` and local stand-ins before
       verification pending.
 
 ### M3: Full Docker resource lifecycle (Containers, Images, Volumes, Networks & Prune)
-- [ ] Wire `Command::Remove` (plus force/volumes options where appropriate) and `Pause` / `Unpause`
+- [x] Wire `Command::Remove` (plus force/volumes options where appropriate) and `Pause` / `Unpause`
       in `DockerBackend` and `FakeBackend` with inspector + right-click context menu parity and
       confirmation dialogs.
-- [ ] Images: Pull image by ref with streaming progress, Remove/Untag image, "Run container from
+- [x] Images: Pull image by ref with streaming progress, Remove/Untag image, "Run container from
       image…" quick dialog (name, ports, env, volumes, restart policy), and "Copy as Compose service".
-- [ ] Volumes & Networks: Create and Remove volumes/networks, connect/disconnect containers on a
+- [x] Volumes & Networks: Create and Remove volumes/networks, connect/disconnect containers on a
       network, and guard removals when a resource is in use.
-- [ ] Disk usage & granular **Prune** modal (`System df` breakdown for stopped containers, unused
+- [x] Disk usage & granular **Prune** modal (`System df` breakdown for stopped containers, unused
       images, build cache, unused volumes, and unused networks, with checkboxes and confirmation).
+      Covered by unit, HTTP stand-in and Shell tests; native-window visual verification pending.
 
 ### M4: Workspace persistence, Settings modal & editor/observability upgrades
 - [ ] Persist workspace layout and preferences (`settings.json`: window size/position, panel

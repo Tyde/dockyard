@@ -179,6 +179,15 @@ The sections below this summary describe the target design. Use the Phase 2 chec
   digest than the current local tag), `depends_on` `service_healthy` conditions targeting services
   without health checks (offering a `Change condition to service_started` quick fix), and published
   services with `restart: always` or `unless-stopped` that lack a `healthcheck:`.
+- Resource lifecycle (M3): containers offer Pause / Unpause and Remove (with force and volumes options,
+  typed name on Production) from the inspector and context menu. Images offer Pull (by ref, streamed
+  progress), Untag, Remove, `Run container from image…` (name, ports, env, volumes, restart policy)
+  and `Copy as Compose service`. Volumes and networks can be created and removed from the panel header
+  `+` buttons, and networks can be connected to or disconnected from containers. Removal is refused
+  while a volume or network is in use, and predefined networks are protected. The `Disk usage & Prune`
+  modal (Services header `Prune…`, Search Everywhere) shows the `System df` breakdown and prunes selected classes
+  with checkboxes; volumes start unchecked and need typing `prune`. Long-running pull, run and prune
+  output opens in a console tab titled `Docker · pull <ref>`, `Docker · run <image>` or `Docker · prune`.
 - Project and branch menus, host switching inside the window, image builds and Kubernetes controls remain design goals.
 
 ## Core rule

@@ -81,6 +81,35 @@ pub(crate) fn snapshots(
 ) -> Vec<ResourceSnapshot> {
     let mut projects: BTreeMap<String, BTreeMap<String, Vec<ResourceSnapshot>>> = BTreeMap::new();
     let mut standalone = Vec::new();
+    // Named volume -> names of the containers mounting it (stopped containers included), so the
+    // Volume snapshot can show its users without a second Engine request.
+    let mut volume_users: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Network name -> number of attached containers, for the Network inspector.
+    let mut network_users: BTreeMap<String, u64> = BTreeMap::new();
+    for c in &containers {
+        let Some(key) = c.id.as_ref().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let name = c.name.as_deref().unwrap_or(key).trim_start_matches('/');
+        let attached = c
+            .network_settings
+            .as_ref()
+            .and_then(|n| n.networks.as_ref())
+            .into_iter()
+            .flat_map(|n| n.keys());
+        for network in attached {
+            *network_users.entry(network.clone()).or_default() += 1;
+        }
+        for mount in c.mounts.as_deref().unwrap_or_default() {
+            let Some(volume) = named_volume(mount) else {
+                continue;
+            };
+            let users = volume_users.entry(volume.to_owned()).or_default();
+            if !users.iter().any(|u| u == name) {
+                users.push(name.to_owned());
+            }
+        }
+    }
     for c in containers {
         let Some(key) = c.id.as_ref().filter(|s| !s.is_empty()) else {
             continue;
@@ -153,8 +182,33 @@ pub(crate) fn snapshots(
                 .iter()
                 .any(|m| m.destination.as_deref() == Some("/app/data"));
         let state_health = state.and_then(|s| s.health.as_ref());
+        let mounts: Vec<_> = c
+            .mounts
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|m| {
+                json!({
+                    "type": m.typ, "name": m.name, "source": m.source,
+                    "destination": m.destination, "rw": m.rw
+                })
+            })
+            .collect();
+        // `src:dst` entries for named volumes, the shape the in-use guard reads.
+        let volumes: Vec<String> = c
+            .mounts
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|m| {
+                named_volume(m)
+                    .map(|v| format!("{v}:{}", m.destination.as_deref().unwrap_or_default()))
+            })
+            .collect();
         let detail = json!({
             "dockhand_data":dockhand_data,
+            "mounts": mounts,
+            "volumes": volumes,
             "image": config.and_then(|c| c.image.as_ref()),
             "image_digest": c.image,
             "exposed_ports": config.and_then(|c| c.exposed_ports.as_ref()),
@@ -277,7 +331,11 @@ pub(crate) fn snapshots(
         out.push(snap(
             id(backend, ResourceKind::Volume, &volume.name), None, volume.name.clone(),
             Health::Unknown, volume.labels.into_iter().collect(),
-            json!({"driver": volume.driver, "mountpoint": volume.mountpoint, "scope": volume.scope.map(|s| s.to_string())}),
+            {
+                let users = volume_users.get(&volume.name).cloned().unwrap_or_default();
+                json!({"driver": volume.driver, "mountpoint": volume.mountpoint, "scope": volume.scope.map(|s| s.to_string()),
+                    "containers": users, "container": users.join(", ")})
+            },
         ));
     }
     for network in networks {
@@ -289,19 +347,29 @@ pub(crate) fn snapshots(
             .as_ref()
             .and_then(|i| i.config.as_ref())
             .and_then(|v| v.first());
+        let name = network.name.clone().unwrap_or_else(|| key.clone());
+        let attached = network_users.get(&name).copied().unwrap_or(0);
         out.push(snap(
             id(backend, ResourceKind::Network, key),
             None,
-            network.name.clone().unwrap_or_else(|| key.clone()),
+            name,
             Health::Unknown,
             network.labels.unwrap_or_default().into_iter().collect(),
             json!({"driver": network.driver, "scope": network.scope,
                 "internal": network.internal, "attachable": network.attachable,
                 "subnet": config.and_then(|c| c.subnet.as_ref()),
-                "gateway": config.and_then(|c| c.gateway.as_ref())}),
+                "gateway": config.and_then(|c| c.gateway.as_ref()),
+                "containers": attached}),
         ));
     }
     out
+}
+
+/// Name of a mount backed by a named volume (`type=volume`), if any.
+fn named_volume(mount: &bollard::models::MountPoint) -> Option<&str> {
+    (mount.typ.as_deref() == Some("volume"))
+        .then(|| mount.name.as_deref().filter(|n| !n.is_empty()))
+        .flatten()
 }
 
 /// Truncates to at most `max` bytes on a char boundary, appending an ellipsis when cut.
@@ -460,6 +528,69 @@ mod tests {
         assert_eq!(network.detail["gateway"], "172.17.0.1");
         assert_eq!(network.detail["internal"], false);
         assert_eq!(network.detail["attachable"], true);
+        // The container is attached to `alpha` and `zeta`, not to `bridge`.
+        assert_eq!(network.detail["containers"], 0);
+    }
+
+    #[test]
+    fn container_mounts_and_volume_users() {
+        let containers: Vec<ContainerInspectResponse> = serde_json::from_value(json!([
+            {
+                "Id": "aaa", "Name": "/web",
+                "Mounts": [
+                    {"Type": "volume", "Name": "data", "Source": "/var/lib/docker/volumes/data/_data",
+                     "Destination": "/data", "RW": true},
+                    {"Type": "bind", "Source": "/srv/site", "Destination": "/site", "RW": false}
+                ]
+            },
+            {
+                "Id": "bbb", "Name": "/worker", "State": {"Status": "exited", "Running": false},
+                "Mounts": [{"Type": "volume", "Name": "data", "Destination": "/var/cache", "RW": true}]
+            },
+            {"Id": "ccc", "Name": "/idle"}
+        ]))
+        .unwrap();
+        let volume: Volume = serde_json::from_value(json!({
+            "Name": "data", "Driver": "local", "Mountpoint": "/data", "Scope": "local",
+            "Labels": {}, "Options": {}
+        }))
+        .unwrap();
+        let unused: Volume = serde_json::from_value(json!({
+            "Name": "spare", "Driver": "local", "Mountpoint": "/spare", "Scope": "local",
+            "Labels": {}, "Options": {}
+        }))
+        .unwrap();
+        let rows = snapshots(
+            &BackendId("docker:test".into()),
+            containers,
+            vec![],
+            vec![volume, unused],
+            vec![],
+        );
+        let web = rows.iter().find(|r| r.id.key == "aaa").unwrap();
+        assert_eq!(web.detail["mounts"][0]["type"], "volume");
+        assert_eq!(web.detail["mounts"][0]["name"], "data");
+        assert_eq!(web.detail["mounts"][0]["destination"], "/data");
+        assert_eq!(web.detail["mounts"][0]["rw"], true);
+        assert_eq!(web.detail["mounts"][1]["source"], "/srv/site");
+        assert_eq!(web.detail["mounts"][1]["rw"], false);
+        // Only named volumes appear in the guard's `src:dst` list.
+        assert_eq!(web.detail["volumes"], json!(["data:/data"]));
+        let idle = rows.iter().find(|r| r.id.key == "ccc").unwrap();
+        assert_eq!(idle.detail["volumes"], json!([]));
+        assert_eq!(idle.detail["mounts"], json!([]));
+        let data = rows
+            .iter()
+            .find(|r| r.id.kind == ResourceKind::Volume && r.name == "data")
+            .unwrap();
+        assert_eq!(data.detail["containers"], json!(["web", "worker"]));
+        assert_eq!(data.detail["container"], "web, worker");
+        let spare = rows
+            .iter()
+            .find(|r| r.id.kind == ResourceKind::Volume && r.name == "spare")
+            .unwrap();
+        assert_eq!(spare.detail["containers"], json!([]));
+        assert_eq!(spare.detail["container"], "");
     }
 
     #[test]

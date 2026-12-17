@@ -272,6 +272,17 @@ If the server is absent or exits, the editor keeps local highlighting and diagno
   package inventories. `crates/security` coordinates optional CLI scanners (`trivy`, `grype`, `docker scout`),
   OSV.dev `querybatch` + `/v1/vulns/{id}` hydration, OCI SPDX SBOM fallback, per-digest 15-minute
   caching with in-flight deduplication, and `dockyard_compose::registry` update suggestions.
+- Phase 3.5 (M3) full resource lifecycle adds `RemoveOpts` (`force`, `volumes`), `RunSpec` (manual
+  `Debug` that redacts env values and command args; `validate`, `to_compose_service`), `VolumeSpec`
+  and `NetworkSpec` (both with `validate`), and `PruneOpts`, in `crates/core/src/command.rs`. Additive
+  `Command` variants are `RemoveResource(ResourceId, RemoveOpts)`, `Pause`, `Unpause`, `PullImage(String)`,
+  `UntagImage(ResourceId, String)`, `RunContainer(RunSpec)`, `CreateVolume(VolumeSpec)`,
+  `CreateNetwork(NetworkSpec)`, `ConnectNetwork`, `DisconnectNetwork`, `DiskUsage`, and `Prune(PruneOpts)`.
+  Additive `BackendEvent::DiskUsage(CommandId, DiskUsageReport)` and `Pruned(CommandId, PruneReport)`
+  use `DiskUsageCategory` for the `System df` breakdown (`crates/core/src/event.rs`). Store inboxes
+  `Store::{watch,take,forget}_disk_usage` and `Store::{watch,take,forget}_prune` follow the per-command
+  pattern. The legacy `Command::Remove(id)` is still accepted and the Docker backend handles it as
+  `RemoveResource(id, RemoveOpts::default())`. Docker logic lives in `crates/docker/src/resources.rs`.
 - Phase 3.5 (M2) stack creation & Compose management extends `RemoteComposeAction` with
   `DownVolumes`, `Pull`, `Start`, `Stop`, and `Restart`; adds `RemoteStackSpec` and
   `RemoteStackFile` (custom `Debug` redacting file/env contents); adds additive `Command`
