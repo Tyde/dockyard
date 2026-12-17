@@ -188,6 +188,21 @@ The sections below this summary describe the target design. Use the Phase 2 chec
   modal (Services header `Prune…`, Search Everywhere) shows the `System df` breakdown and prunes selected classes
   with checkboxes; volumes start unchecked and need typing `prune`. Long-running pull, run and prune
   output opens in a console tab titled `Docker · pull <ref>`, `Docker · run <image>` or `Docker · prune`.
+- Settings modal (`Cmd/Ctrl+,`, toolbar gear, Search Everywhere): categories General, Connections,
+  Editor, Safety and Assistant. Log wrap and timestamps, YAML LSP and registry lookups, indent width
+  and Production typed confirmation apply live. Soft wrap is stored in settings but not yet applied.
+- Persisted layout: window size and position, panel visibility and sizes, and the last log tail,
+  wrap and timestamp settings are saved to `settings.json` and restored on launch. Recent stacks stay
+  in `recent_stacks.json`.
+- Editor Find & Replace bar (`Cmd/Ctrl+F`, `Cmd/Ctrl+H`, and `Cmd+R` on macOS): case, whole-word and
+  regex toggles, match highlighting, Replace and Replace All (one undo step).
+- File switcher (`Ctrl+Tab` or `Cmd/Ctrl+E`): open tabs of the active stack, then recent stacks. Stack
+  siblings appear only when they were opened as tabs.
+- Container inspector shows compact CPU and memory sparklines from the recent stats samples.
+- Logs toolbar: Wrap, Timestamps, search with Regex and Only matches, a time range (All time, last
+  5 min, 15 min, 1 h, 24 h), and Export… to a file. Cmd/Ctrl+F does not open log search yet.
+- Exec shell picker beside Exec: `/bin/sh`, `/bin/bash`, `/bin/ash`, the configured default, Custom…
+  (command line and optional user). The context-menu Exec uses the default shell.
 - Project and branch menus, host switching inside the window, image builds and Kubernetes controls remain design goals.
 
 ## Core rule

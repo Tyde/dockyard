@@ -272,6 +272,19 @@ If the server is absent or exits, the editor keeps local highlighting and diagno
   package inventories. `crates/security` coordinates optional CLI scanners (`trivy`, `grype`, `docker scout`),
   OSV.dev `querybatch` + `/v1/vulns/{id}` hydration, OCI SPDX SBOM fallback, per-digest 15-minute
   caching with in-flight deduplication, and `dockyard_compose::registry` update suggestions.
+- Phase 3.5 (M4) workspace persistence, Settings and editor/observability upgrades adds additive
+  `crates/core/src/settings.rs` (`Settings` with sub-structs `WindowState`, `LayoutState`, `LogPrefs`,
+  `ExecPrefs`, `EditorPrefs`, `SafetyPrefs`; `Settings::clamp`, atomic `save_to` and `load_from`,
+  and `default_settings_path`). `load_from` never fails: a missing or corrupt file yields defaults,
+  and values are clamped (positive sizes, log tail within `MAX_LOG_TAIL`, non-empty default exec
+  shell, indent 1 to 8). Recent stacks stay in `recent_stacks.json`. Additive `ExecOpts.user:
+  Option<String>` (`#[serde(default, skip_serializing_if = "Option::is_none")]`) selects the exec
+  user, passed as `docker exec --user` by the Docker backend and ignored by `FakeBackend`. Additive
+  `crates/editor/src/find.rs` holds pure find, replace and match navigation over byte ranges
+  (`Query`, `find_all`, `replacement_for`, `replace_all`, `next_match`); `dockyard-editor` gains a
+  `regex` dependency. The UI keeps a thread-local `crates/ui/src/prefs.rs` (indent, YAML LSP,
+  registry gates, destructive and Production confirmations) that the shell refreshes with `apply`
+  whenever settings change, so widgets without shell access read current values.
 - Phase 3.5 (M3) full resource lifecycle adds `RemoveOpts` (`force`, `volumes`), `RunSpec` (manual
   `Debug` that redacts env values and command args; `validate`, `to_compose_service`), `VolumeSpec`
   and `NetworkSpec` (both with `validate`), and `PruneOpts`, in `crates/core/src/command.rs`. Additive

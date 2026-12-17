@@ -140,12 +140,20 @@ GitHub Actions CI (`ci.yml`) and release (`release.yml`) workflows are active on
   them. Removing an image that stopped containers use requires force. Pulls are
   anonymous. Output runs in `Docker · pull <ref>`, `Docker · run <image>` or `Docker · prune` tabs.
   Covered by unit, HTTP stand-in and Shell tests; native-window visual verification pending.
-- **Suggested next steps, pending user direction**: visual pass on M1–M3 and Security (`cargo run -p app -- --fake`
-  and live host switching), then continue
-  [Phase 3.5: Docker & Compose feature completeness](#phase-35-docker--compose-feature-completeness)
-  with **M4** (workspace persistence/Settings, editor/observability upgrades) and **M5** (Dockerfile
-  builds & registry auth), followed by Phase 4 hardening and Kubernetes (Workstream E) when ready.
-  M1–M3 are implemented; M3 still needs its visual verification pass.
+- **Workspace persistence, Settings, editor & observability upgrades (M4) are implemented.**
+  `settings.json` persists window size and position, panel visibility and sizes, log wrap,
+  timestamps and tail, the default exec shell and user, and editor and safety preferences. A
+  Settings modal (`Cmd/Ctrl+,`, toolbar gear, Search Everywhere) edits them, and Find & Replace
+  (`Cmd/Ctrl+F` / `Cmd/Ctrl+H`) and the `Ctrl+Tab` / `Cmd/Ctrl+E` switcher cover the editor. The
+  Container inspector shows CPU/memory sparklines. The log toolbar adds search with regex and
+  "Only matches", a time range and Export…, and the Exec picker offers `/bin/sh`, `/bin/bash`,
+  `/bin/ash`, Custom… and a user. Covered by unit and Shell tests; native-window visual verification
+  pending.
+- **Suggested next steps, pending user direction**: visual pass on M1–M4 and Security
+  (`cargo run -p app -- --fake` and live host switching), then M5 (Dockerfile editing, image builds
+  & registry auth; see [Phase 3.5](#phase-35-docker--compose-feature-completeness)), followed by
+  Phase 4 hardening and Kubernetes (Workstream E) when ready. M1–M4 are implemented; M3 and M4 still
+  need their visual verification passes.
 - **Polish after a real-host review (2026-12-12 & 2026-12-15)**: log levels are detected from text, old
   exits no longer fill the inspector, and remote YAML uses one tab row. On 2026-12-15 Rocky was
   reachable and verified read-only (`integration`, `compose_files`, sample log prefixes and old
@@ -153,7 +161,9 @@ GitHub Actions CI (`ci.yml`) and release (`release.yml`) workflows are active on
   levels observed there were added to `crates/docker`. `--fake` shifts fixture start, finish and
   lifecycle times to launch time so demo exits stay recent.
 - **Current limits** — no saving in `--fake`/demo mode, image build or push, registry auth (image
-  pulls are anonymous), or Kubernetes backend. The container file browser is read-only and bounded (no writes, extraction or search;
+  pulls are anonymous), or Kubernetes backend. Settings soft wrap is stored but not yet applied
+  to the editor, log search is not opened by `Cmd/Ctrl+F`, and `window.maximized` is not tracked.
+  The container file browser is read-only and bounded (no writes, extraction or search;
   directories return immediate children only). Running containers list via a fixed `/bin/sh` exec;
   stopped, paused/restarting, and shell-less containers use bounded archive streaming (6 s / 16 MiB)
   with a partial metadata-only fallback (`HEAD /archive` + inspect/changes + FHS probes) for very
@@ -326,14 +336,30 @@ additive and exercise each milestone on `FakeBackend` and local stand-ins before
       Covered by unit, HTTP stand-in and Shell tests; native-window visual verification pending.
 
 ### M4: Workspace persistence, Settings modal & editor/observability upgrades
-- [ ] Persist workspace layout and preferences (`settings.json`: window size/position, panel
+- [x] Persist workspace layout and preferences (`settings.json`: window size/position, panel
       visibility/widths, recent stacks, log wrap/timestamps/tail, default exec shell).
-- [ ] **Settings** modal (`Cmd/Ctrl+,` + toolbar gear icon) covering General, Connections shortcut,
-      Editor (indent, wrap, YAML LSP, registry lookups), and Safety/Production rules.
-- [ ] Editor Find & Replace (`Cmd/Ctrl+F` / `Cmd/Ctrl+H`) and multi-file project/stack file switcher.
-- [ ] Observability polish: compact CPU/memory sparklines in the Container inspector using the
-      Store's existing 600-sample stats ring, log search/time-range/export to file, and exec shell
-      picker (`/bin/bash`, `/bin/sh`, custom command/user).
+      Implemented in `crates/core/src/settings.rs` with atomic load/save and clamping; the shell
+      restores and saves window placement, panel visibility and sizes, log tail and the default exec
+      shell, debounced and on close. Recent stacks stay in `recent_stacks.json`, and
+      `window.maximized` is not tracked. Covered by unit tests; native-window visual verification pending.
+- [x] **Settings** modal (`Cmd/Ctrl+,` + toolbar gear icon, and Search Everywhere) covering General,
+      Connections, Editor (indent, YAML LSP, registry lookups), Safety/Production rules and Assistant.
+      Log wrap and timestamp toggles, the YAML LSP and registry gates, indent width and Production
+      typed-confirmation rules apply live. Soft wrap is stored only and is not yet applied to the
+      editor. Covered by unit tests; native-window visual verification pending.
+- [x] Editor Find & Replace (`Cmd/Ctrl+F`, `Cmd/Ctrl+H`, and `Cmd+R` on macOS only) with case,
+      whole-word and regex modes, match highlighting, Replace and Replace All as a single undo step
+      (capture groups expand). `crates/editor/src/find.rs` is pure and unit-tested. Multi-file
+      project/stack switcher (`Ctrl+Tab` or `Cmd/Ctrl+E`, `crates/ui/src/switcher.rs`) cycles open
+      tabs, then recent stacks; stack siblings appear only when they were opened as tabs. Covered by
+      unit and Shell tests; native-window visual verification pending.
+- [x] Observability polish: compact CPU/memory sparklines in the Container inspector
+      (`crates/ui/src/sparkline.rs`) using the Store's existing stats ring. Log search with regex
+      and an "Only matches" filter, a time-range picker (5 min to 24 h) and Export… to file are in
+      the log toolbar; Cmd/Ctrl+F does not open log search yet. Exec picker offers `/bin/sh`,
+      `/bin/bash`, `/bin/ash`, Custom… (command line and optional user, via the additive
+      `ExecOpts.user`) and the configured default. The context-menu Exec uses the default shell.
+      Covered by unit tests; native-window visual verification pending.
 
 ### M5: Dockerfile editing, image builds & registry auth
 - [ ] Open, edit, and conflict-checked Save for local `Dockerfile`s (not just in-memory syntax
