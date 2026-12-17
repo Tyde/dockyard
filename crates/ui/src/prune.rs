@@ -26,6 +26,9 @@ const U: f32 = T.sizes.unit;
 const NUM_W: f32 = 72.0;
 const SIZE_W: f32 = 84.0;
 const PRUNE_WORD: &str = "prune";
+const VOLUME_PRUNE_COMMAND: &str = "docker volume prune --all -f";
+const VOLUME_WARNING: &str =
+    "Deletes unused named volumes and their data, not only anonymous volumes";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Category {
@@ -130,7 +133,8 @@ impl Selection {
             parts.push("docker builder prune -f".to_owned());
         }
         if self.volumes {
-            parts.push("docker volume prune -f".to_owned());
+            // `--all` matches the backend's `all=true` filter: unused named volumes too.
+            parts.push(VOLUME_PRUNE_COMMAND.to_owned());
         }
         if self.networks {
             parts.push("docker network prune -f".to_owned());
@@ -359,7 +363,11 @@ impl Controls {
                 self.confirming = false;
                 self.typed.clear();
             }
-            Message::AllImages(on) => self.selection.all_images = on,
+            Message::AllImages(on) => {
+                self.selection.all_images = on;
+                self.confirming = false;
+                self.typed.clear();
+            }
             Message::AskPrune if enabled && self.selection.any() => self.confirming = true,
             Message::CancelPrune => {
                 self.confirming = false;
@@ -469,7 +477,7 @@ impl Controls {
                 "Unused volumes",
                 figures(&report.volumes, report.volumes.active),
             ),
-            text("Deletes data in named volumes that no container uses")
+            text(VOLUME_WARNING)
                 .size(T.fonts.log_size)
                 .color(color(T.text.warn_card_text)),
             category_row_networks(s.networks, report.networks_total, report.networks_unused),
@@ -652,6 +660,42 @@ mod tests {
             "Reclaimed 1.2 GB (3 containers, 2 images)"
         );
         assert!(summary(&PruneReport::default()).contains("nothing to remove"));
+    }
+
+    #[test]
+    fn volume_prune_command_line_matches_backend_filter() {
+        let selection = Selection {
+            containers: false,
+            images: false,
+            all_images: false,
+            build_cache: false,
+            volumes: true,
+            networks: false,
+        };
+        assert_eq!(selection.command_line(), "docker volume prune --all -f");
+        assert!(VOLUME_WARNING.contains("named volumes"));
+        assert!(VOLUME_WARNING.contains("data"));
+    }
+
+    #[test]
+    fn changing_image_scope_cancels_pending_confirmation() {
+        use tokio::sync::mpsc;
+        let store = Store::new(Default::default());
+        let (sender, _rx) = mpsc::channel(8);
+        let mut controls = Controls::new(DockerActions {
+            commands: sender,
+            endpoint: "Fixture".into(),
+            fake: true,
+        });
+        controls.open(&store);
+        controls.selection.volumes = true;
+        let _ = controls.update(Message::AskPrune, &store, true);
+        assert!(controls.confirming);
+        let _ = controls.update(Message::Typed("pru".into()), &store, true);
+        let _ = controls.update(Message::AllImages(true), &store, true);
+        assert!(!controls.confirming, "confirmation cancelled");
+        assert!(controls.typed.is_empty(), "typed text cleared");
+        assert!(controls.selection.all_images);
     }
 
     #[test]

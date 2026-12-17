@@ -193,6 +193,18 @@ impl Editor {
             return Task::none();
         }
         self.sync_find();
+        // The caret may have moved since the matches were last computed. Replace the match the
+        // selection exactly is, otherwise the first match at or after the caret.
+        let selection = self.selection_bytes();
+        let caret = selection.start..selection.start;
+        if let Some(index) = find::match_at_or_after(&self.find.matches, caret) {
+            self.find.current = self
+                .find
+                .matches
+                .iter()
+                .position(|m| *m == selection)
+                .unwrap_or(index);
+        }
         let index = self.find.current;
         let replaced = find::replacement_for(
             &self.tabs[self.active].source,
@@ -424,7 +436,7 @@ impl Editor {
 mod tests {
     use super::*;
     use dockyard_core::{BackendId, Store};
-    use iced::widget::text_editor::{Action, Edit};
+    use iced::widget::text_editor::{Action, Edit, Motion};
     use std::sync::Arc;
 
     fn editor(text: &str) -> Editor {
@@ -508,6 +520,33 @@ mod tests {
         assert_eq!(selection(&editor), 3..6, "moves on to the following match");
         send(&mut editor, Msg::ReplaceOne);
         assert_eq!(editor.tabs[0].source, "v1\nv2");
+    }
+
+    #[test]
+    fn replace_follows_the_caret_to_a_later_match() {
+        let mut editor = editor("x a x a x");
+        send(&mut editor, Msg::Open { replace: true });
+        send(&mut editor, Msg::Query("x".into()));
+        send(&mut editor, Msg::Replacement("Y".into()));
+        assert_eq!(editor.find.current, 0);
+        // The caret moves to the last occurrence without a query or text change.
+        editor.tabs[0].select_bytes(8..9);
+        send(&mut editor, Msg::ReplaceOne);
+        assert_eq!(editor.tabs[0].source, "x a x a Y");
+    }
+
+    #[test]
+    fn replace_uses_the_first_match_after_a_caret_between_matches() {
+        let mut editor = editor("x a x a x");
+        send(&mut editor, Msg::Open { replace: true });
+        send(&mut editor, Msg::Query("x".into()));
+        send(&mut editor, Msg::Replacement("Y".into()));
+        // Collapse the selection the way a keypress does, then place the caret between matches.
+        editor.tabs[0].content.perform(Action::Move(Motion::Left));
+        editor.tabs[0].content.perform(Action::Move(Motion::Right));
+        editor.tabs[0].select_bytes(5..5);
+        send(&mut editor, Msg::ReplaceOne);
+        assert_eq!(editor.tabs[0].source, "x a x a Y");
     }
 
     #[test]

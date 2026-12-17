@@ -234,7 +234,8 @@ impl Settings {
     }
 
     /// Loads settings from `path`. A missing file yields defaults silently; an unreadable or
-    /// corrupt file yields defaults with a warning. Values are clamped.
+    /// corrupt file yields defaults with a warning, and the corrupt file is moved to
+    /// `<path>.bad` so a later save cannot overwrite it. Values are clamped.
     pub fn load_from(path: &Path) -> Self {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
@@ -252,6 +253,7 @@ impl Settings {
             Ok(settings) => settings,
             Err(err) => {
                 tracing::warn!(path = %path.display(), %err, "corrupt settings; using defaults");
+                quarantine_corrupt(path);
                 Self::default()
             }
         };
@@ -297,6 +299,27 @@ impl Settings {
         }
         Ok(())
     }
+}
+
+/// Moves a corrupt settings file aside to `<name>.bad` so the next save does not overwrite the
+/// user's original bytes. An existing `.bad` file is replaced. Failures are logged and ignored.
+fn quarantine_corrupt(path: &Path) {
+    let mut bad_name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_else(|| "settings.json".into());
+    bad_name.push(".bad");
+    let bad = path.with_file_name(bad_name);
+    let _ = std::fs::remove_file(&bad);
+    if let Err(err) = std::fs::rename(path, &bad) {
+        tracing::warn!(path = %path.display(), %err, "cannot move corrupt settings aside");
+        return;
+    }
+    tracing::warn!(
+        path = %path.display(),
+        backup = %bad.display(),
+        "moved corrupt settings aside"
+    );
 }
 
 /// Path to the persisted settings file (`settings.json`) in the Dockyard config directory.
@@ -360,6 +383,22 @@ mod tests {
         let path = dir.join("settings.json");
         std::fs::write(&path, "{ not json").unwrap();
         assert_eq!(Settings::load_from(&path), Settings::default());
+        let bad = dir.join("settings.json.bad");
+        assert_eq!(std::fs::read(&bad).unwrap(), b"{ not json");
+        assert!(!path.exists(), "corrupt original is moved aside");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corrupt_file_replaces_older_bad_backup() {
+        let dir = temp_dir("corrupt-bad");
+        let path = dir.join("settings.json");
+        let bad = dir.join("settings.json.bad");
+        std::fs::write(&bad, "old backup").unwrap();
+        std::fs::write(&path, "[broken").unwrap();
+        assert_eq!(Settings::load_from(&path), Settings::default());
+        assert_eq!(std::fs::read(&bad).unwrap(), b"[broken");
+        assert!(!path.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 
