@@ -322,6 +322,7 @@ pub enum Message {
     Inspect(ResourceId),
     Scrolled(operation::AbsoluteOffset),
     Problem(usize),
+    Explain(String),
     Apply(usize),
     ToggleDiff,
     ToggleResolved,
@@ -1610,6 +1611,7 @@ impl Editor {
             | Message::HoverShow(_)
             | Message::HoverHide(_)
             | Message::HoverDismiss
+            | Message::Explain(_)
             | Message::HoverNoop
             | Message::HoverCopy(_)
             | Message::UpdateEnvVar { .. }
@@ -1668,6 +1670,7 @@ impl Editor {
                     .map(move |msg| match msg {
                         Message::Layout(_)
                         | Message::Inspect(_)
+                        | Message::Explain(_)
                         | Message::Save
                         | Message::BackgroundScroll(..)
                         | Message::HoverNoop => msg,
@@ -2029,6 +2032,12 @@ impl Editor {
                 ]
                 .align_y(Center)
                 .spacing(U * 1.5);
+                warning = warning.push(
+                    button(text("Explain").size(T.fonts.log_size))
+                        .style(link_button_style(T.text.warn_card_title))
+                        .padding([U * 0.75, U * 1.5])
+                        .on_press(Message::Explain(d.message.clone())),
+                );
                 if diagnostics.len() > 1 {
                     warning = warning
                         .push(

@@ -65,6 +65,7 @@ pub(crate) struct Links<N, F, D, C, M> {
     pub copy: C,
     pub toggle_labels: M,
     pub investigate: fn(FindingKind) -> M,
+    pub investigate_stack: M,
 }
 
 /// Render details for a selection. The inspector owns the snapshot and strings it displays,
@@ -212,6 +213,17 @@ pub(crate) fn view<'a, M: Clone + 'a>(
     );
 
     let mut body = column![resource_header].spacing(unit(3.0));
+    if matches!(
+        snapshot.id.kind,
+        ResourceKind::ComposeProject | ResourceKind::ComposeService
+    ) {
+        body = body.push(
+            button(text("Investigate in Assistant").size(T.fonts.log_size))
+                .padding([unit(0.75), unit(1.0)])
+                .style(link_button_style(T.text.link_on_panel))
+                .on_press(links.investigate_stack),
+        );
+    }
     for card in own_cards {
         body = body.push(card);
     }
@@ -633,7 +645,7 @@ impl<M> canvas::Program<M> for ResourceIcon {
     }
 }
 
-fn descendants(store: &Store, id: &ResourceId, out: &mut Vec<ResourceId>) {
+pub(crate) fn descendants(store: &Store, id: &ResourceId, out: &mut Vec<ResourceId>) {
     for child in store.children(id) {
         if child.kind == ResourceKind::Container {
             out.push(child.clone());
@@ -1700,6 +1712,7 @@ mod tests {
         let diag = Diagnostics::default();
         let make_links = || Links {
             investigate: |_| (),
+            investigate_stack: (),
             navigate: |_: ResourceId| (),
             show_fix: |_: &str| None,
             show_definition: |_: &ResourceId| None,

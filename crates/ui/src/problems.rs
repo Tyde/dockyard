@@ -28,6 +28,7 @@ pub(crate) struct Row {
 #[derive(Clone, Debug)]
 pub(crate) enum Message {
     Open(Target),
+    Investigate(Row),
 }
 
 /// Rows for every container finding of at least Warning severity, then the file issues.
@@ -194,7 +195,7 @@ fn row_view(item: &Row) -> Element<'static, Message> {
                 .color(color(short_color)),
         );
     }
-    button(line)
+    let open = button(line)
         .width(Fill)
         .height(T.sizes.tree_row)
         .padding([0., U * 3.])
@@ -210,8 +211,22 @@ fn row_view(item: &Row) -> Element<'static, Message> {
             text_color: color(T.text.primary),
             ..Default::default()
         })
-        .on_press(Message::Open(item.target.clone()))
-        .into()
+        .on_press(Message::Open(item.target.clone()));
+    let investigate = button(text("Investigate").size(T.fonts.log_size))
+        .padding([0., U * 2.])
+        .height(T.sizes.tree_row)
+        .style(crate::link_button_style(T.text.link_on_panel))
+        .on_press(Message::Investigate(item.clone()));
+    row![
+        open,
+        iced::widget::tooltip(
+            investigate,
+            crate::tooltip_box("Review this problem in Assistant"),
+            iced::widget::tooltip::Position::Top
+        )
+    ]
+    .align_y(Center)
+    .into()
 }
 
 #[cfg(test)]

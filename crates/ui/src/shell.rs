@@ -1680,6 +1680,13 @@ impl Shell {
                     action: menu::ContextAction::ShowLogs(id.clone()),
                 });
                 raw.push(menu::Entry::Action {
+                    label: "Investigate in Assistant".into(),
+                    hint: None,
+                    danger: false,
+                    enabled: true,
+                    action: menu::ContextAction::Investigate(id.clone()),
+                });
+                raw.push(menu::Entry::Action {
                     label: "Scan vulnerabilities".into(),
                     hint: None,
                     danger: false,
@@ -1741,6 +1748,13 @@ impl Shell {
                     action: menu::ContextAction::ShowLogs(id.clone()),
                 });
                 raw.push(menu::Entry::Action {
+                    label: "Investigate in Assistant".into(),
+                    hint: None,
+                    danger: false,
+                    enabled: true,
+                    action: menu::ContextAction::Investigate(id.clone()),
+                });
+                raw.push(menu::Entry::Action {
                     label: "Scan vulnerabilities".into(),
                     hint: None,
                     danger: false,
@@ -1800,6 +1814,13 @@ impl Shell {
                     danger: false,
                     enabled: true,
                     action: menu::ContextAction::ShowLogs(id.clone()),
+                });
+                raw.push(menu::Entry::Action {
+                    label: "Investigate in Assistant".into(),
+                    hint: None,
+                    danger: false,
+                    enabled: true,
+                    action: menu::ContextAction::Investigate(id.clone()),
                 });
                 raw.push(menu::Entry::Action {
                     label: "Scan vulnerabilities".into(),
@@ -1981,6 +2002,7 @@ impl Shell {
                 self.prefer_inspector = true;
                 self.update(Message::Lifecycle(lifecycle::Message::Ask(req)))
             }
+            menu::ContextAction::Investigate(id) => self.investigate_target(Some(id), None),
             menu::ContextAction::ShowLogs(id) => {
                 if let Some(tabs) = &mut self.terminals {
                     tabs.show_logs();
@@ -2655,6 +2677,10 @@ impl Shell {
                     }
                 }
             }
+            Message::Problems(problems::Message::Investigate(item)) => match item.target {
+                problems::Target::Container(id) => return self.investigate_problem(id, item.title),
+                problems::Target::File(_) => return self.explain_file(item.title),
+            },
             Message::Problems(problems::Message::Open(problems::Target::Container(id))) => {
                 self.show_inspector = true;
                 self.prefer_inspector = true;
@@ -3294,6 +3320,11 @@ impl Shell {
                     return task.map(Message::Remote);
                 }
             }
+            Message::Editor(editor::Message::Explain(detail))
+            | Message::Remote(remote::Message::Editor(_, editor::Message::Explain(detail))) => {
+                self.dismiss_editor_hover();
+                return self.explain_file(detail);
+            }
             Message::Remote(msg) => {
                 if let Some(remote) = &mut self.remote {
                     let (target, task) = remote.update(msg, &self.store);
@@ -3411,7 +3442,9 @@ impl Shell {
             },
             Message::Logs(msg) => match self.logs.update(msg) {
                 Some(logs::Action::ClearScope) => return self.update(Message::All),
+                Some(logs::Action::Explain(id, seq)) => return self.explain_log(id, seq),
                 Some(logs::Action::Inspect(id)) => {
+                    self.assistant_selected = false;
                     if self.store.get(&id).is_some() {
                         self.reveal_resource(&id);
                         self.tree.set_selected(Some(&id));
@@ -4511,6 +4544,7 @@ impl Shell {
                             copy: Message::CopyField,
                             toggle_labels: Message::ToggleLabels,
                             investigate: Message::InvestigateAssistant,
+                            investigate_stack: Message::Assistant(assistant::Action::Begin),
                         },
                         |snapshot| {
                             self.lifecycle.as_ref().map(|controls| {

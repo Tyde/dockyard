@@ -7,6 +7,8 @@ but with Dockyard's own name and icon. Do not use JetBrains logos or trademarks.
 
 ### Assistant
 
+Stack and service Inspectors and Services context menus offer **Investigate in Assistant**. The scope includes up to 11 descendant containers, most severe first. Select a log line and click **Explain** to include that exact retained line with its container, even after newer lines arrive. Problems rows open their specific finding through **Investigate**. Compose diagnostic popups and the editor warning strip also offer **Explain**. File investigations share the filtered diagnostic text without attaching YAML.
+
 Choose **Investigate** on a container finding or **Open Assistant** in Search Everywhere. The Assistant shares the Inspector divider and editor tab styling. Review the expandable source list and choose whether to include related containers or recent logs. Filtering may miss secrets. Approval covers this fixed snapshot and follow-ups. Recheck recovery collects a new snapshot for review. Choose New to change targets.
 
 Use Settings to set an OpenAI-compatible base URL (including /v1 where required), model and optional API key. Model discovery queries /models. Test connection sends a small prompt. Save stores the endpoint and model in assistant.json. Keys use Keychain on macOS and remain in memory elsewhere. DOCKYARD_AI_BASE_URL, DOCKYARD_AI_MODEL and DOCKYARD_AI_API_KEY supply launch settings. Fake mode runs locally without a provider.

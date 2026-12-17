@@ -31,6 +31,7 @@ pub(crate) enum LevelFilter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Action {
     Inspect(ResourceId),
+    Explain(ResourceId, u64),
     Copy(String),
     ClearScope,
     FocusPicker,
@@ -56,6 +57,7 @@ pub(crate) enum Message {
     ClickRow(usize),
     CopySelected,
     InspectSelected,
+    ExplainSelected,
     /// Handled by the shell: open the Problems panel.
     Problems,
     Noop,
@@ -199,6 +201,11 @@ impl Logs {
                 line,
             }));
         }
+        // Retention and out-of-order arrivals can move the selected row.
+        let selected_seq = self
+            .selected_entry
+            .and_then(|i| self.entries.get(i))
+            .map(|e| e.seq);
         let disabled_before = self.disabled.len();
         self.disabled
             .retain(|id| services.iter().any(|existing| &existing.id == id));
@@ -263,6 +270,8 @@ impl Logs {
             }
         }
         if changed {
+            self.selected_entry =
+                selected_seq.and_then(|seq| self.entries.iter().position(|e| e.seq == seq));
             self.refilter();
         } else if self.follow {
             self.offset = self.max_offset();
@@ -534,6 +543,10 @@ impl Logs {
                         format!("{time} {svc} {level} {}", without_leading_timestamp(&clean));
                     return Some(Action::Copy(formatted));
                 }
+            }
+            Message::ExplainSelected => {
+                let entry = self.entries.get(self.selected_entry?)?;
+                return Some(Action::Explain(entry.source.clone(), entry.seq));
             }
             Message::InspectSelected => {
                 if let Some(entry_index) = self.selected_entry
@@ -889,7 +902,15 @@ impl Logs {
                         .padding([u, u * 1.75])
                         .style(secondary_button_style)
                         .on_press(Message::InspectSelected),
-                );
+                )
+                .push(tooltip(
+                    button(text("Explain").size(T.fonts.log_size))
+                        .padding([u, u * 1.75])
+                        .style(secondary_button_style)
+                        .on_press(Message::ExplainSelected),
+                    tooltip_box("Review this log line in Assistant"),
+                    tooltip::Position::Top,
+                ));
         }
 
         bar = bar.push(v_divider(16.0)).push(
@@ -2007,6 +2028,10 @@ mod tests {
 
         assert_eq!(logs.update(Message::ClickRow(0)), None);
         assert_eq!(logs.selected_entry, Some(2));
+        assert_eq!(
+            logs.update(Message::ExplainSelected),
+            Some(Action::Explain(api.clone(), logs.entries[2].seq))
+        );
         let Some(Action::Copy(copied)) = logs.update(Message::CopySelected) else {
             panic!("expected copy action");
         };

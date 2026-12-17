@@ -14,6 +14,7 @@ pub(crate) enum ContextAction {
     ExecShell(ResourceId, u64),
     ContainerAction(lifecycle::Request),
     ShowLogs(ResourceId),
+    Investigate(ResourceId),
     ScanSecurity(ResourceId),
     ShowDefinition(ResourceId),
     ShowDiff(ResourceId),

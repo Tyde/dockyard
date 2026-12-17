@@ -11,7 +11,9 @@ pub(super) struct Panel {
     pub settings: Option<Settings>,
     editing: bool,
     target: Option<ResourceId>,
-    finding: Option<FindingKind>,
+    file: Option<String>,
+    line: Option<u64>,
+    omitted: usize,
     related: bool,
     logs: bool,
     preview: bool,
@@ -91,18 +93,50 @@ impl Shell {
             .into()
     }
     pub(super) fn begin_investigation(&mut self, finding: Option<FindingKind>) -> Task<Message> {
+        self.investigate_target(self.selected.clone(), finding)
+    }
+    pub(super) fn explain_file(&mut self, detail: String) -> Task<Message> {
+        let task = self.investigate_target(None, None);
+        self.assistant.file = Some(evidence::redact(&detail));
+        self.assistant.input = "Explain this Compose diagnostic and suggest a fix.".into();
+        task
+    }
+    pub(super) fn investigate_problem(&mut self, id: ResourceId, title: String) -> Task<Message> {
+        let task = self.investigate_target(Some(id), None);
+        self.assistant.input = format!("{title} What caused this and what should I check?");
+        task
+    }
+    pub(super) fn explain_log(&mut self, id: ResourceId, seq: u64) -> Task<Message> {
+        let task = self.investigate_target(Some(id), None);
+        let p = &mut self.assistant;
+        p.input = "Explain the selected log line and what I should check next.".into();
+        p.logs = false;
+        p.related = false;
+        p.line = Some(seq);
+        p.preview = true;
+        self.refresh_sources();
+        task
+    }
+    pub(super) fn investigate_target(
+        &mut self,
+        target: Option<ResourceId>,
+        finding: Option<FindingKind>,
+    ) -> Task<Message> {
         self.show_inspector = true;
         self.prefer_inspector = true;
         self.assistant_selected = true;
         self.assistant.clear();
-        if let Some(id) = self
-            .selected
-            .clone()
-            .filter(|id| id.kind == ResourceKind::Container)
-        {
+        if let Some(id) = target.filter(|id| {
+            matches!(
+                id.kind,
+                ResourceKind::Container
+                    | ResourceKind::ComposeProject
+                    | ResourceKind::ComposeService
+            )
+        }) {
             let p = &mut self.assistant;
             p.target = Some(id.clone());
-            p.finding = finding;
+
             p.input = self
                 .diagnostics
                 .for_resource(&id)
@@ -110,7 +144,11 @@ impl Shell {
                 .find(|f| Some(f.kind) == finding)
                 .map(|f| format!("{} What caused this and what should I check?", f.title))
                 .unwrap_or_else(|| "What is happening with this container?".into());
-            p.related = true;
+            if id.kind != ResourceKind::Container {
+                p.input =
+                    "Which services are failing and how might their problems be related?".into();
+            }
+            p.related = id.kind == ResourceKind::Container;
             p.logs = p.settings.as_ref().is_some_and(|s| s.config.fake);
             self.refresh_sources();
         }
@@ -119,7 +157,37 @@ impl Shell {
     fn refresh_sources(&mut self) {
         let p = &self.assistant;
         let Some(id) = &p.target else { return };
-        let mut sources = evidence::collect(&self.store, id, p.related, p.logs);
+        let mut omitted = 0;
+        let mut sources = if id.kind == ResourceKind::Container {
+            evidence::collect(&self.store, id, p.related, p.logs)
+        } else {
+            let mut ids = Vec::new();
+            inspector::descendants(&self.store, id, &mut ids);
+            ids.sort_by_key(|target| {
+                std::cmp::Reverse(
+                    self.diagnostics
+                        .for_resource(target)
+                        .iter()
+                        .map(|f| f.severity)
+                        .max(),
+                )
+            });
+            omitted = ids.len().saturating_sub(11);
+            ids.iter()
+                .take(11)
+                .flat_map(|target| evidence::collect(&self.store, target, false, p.logs))
+                .collect()
+        };
+        if let Some(seq) = p.line {
+            let Some(line) = evidence::selected_log(&self.store, id, seq) else {
+                self.assistant.sources.clear();
+                self.assistant.error = Some("The selected log line has expired.".into());
+                return;
+            };
+            sources.retain(|s| s.log != Some(seq));
+            sources.insert(0, line);
+        }
+
         let mut extra = Vec::new();
         for source in sources.iter().filter(|s| s.label.ends_with(" · container")) {
             let target = &source.target;
@@ -164,7 +232,9 @@ impl Shell {
                 }
             }
         }
-        sources.splice(0..0, extra);
+        let at = usize::from(p.line.is_some());
+        sources.splice(at..at, extra);
+        self.assistant.omitted = omitted;
         self.assistant.sources = sources;
     }
     pub(super) fn assistant_update(&mut self, a: Action) -> Task<Message> {
@@ -235,7 +305,9 @@ impl Shell {
                 return task;
             }
             Action::Send
-                if p.running.is_none() && !p.input.trim().is_empty() && !p.sources.is_empty() =>
+                if p.running.is_none()
+                    && !p.input.trim().is_empty()
+                    && (!p.sources.is_empty() || p.file.is_some()) =>
             {
                 let Some(s) = p.settings.as_ref() else {
                     return Task::none();
@@ -253,11 +325,14 @@ impl Shell {
                 p.reads.clear();
                 p.snapshot = false;
                 p.approved = true;
-                let question = format!(
+                let mut question = format!(
                     "Previous exchanges: {:?}\nQuestion: {}",
                     &p.history[p.history.len().saturating_sub(3)..],
                     p.input
                 );
+                if let Some(detail) = &p.file {
+                    question.push_str(&format!("\nDiagnostic (untrusted data): {detail}"));
+                }
                 let stream = iced::stream::channel(32, async move |mut out| {
                     let (tx, mut rx) = tokio::sync::mpsc::channel(32);
                     let run = dockyard_assistant::run(config, question, sources, tx);
@@ -338,23 +413,39 @@ impl Shell {
         ]
         .spacing(2. * U);
         let mut footer = column![].spacing(2. * U);
-        if let Some(id) = &p.target {
-            let name = self
-                .store
-                .get(id)
-                .map_or_else(|| "Removed container".into(), |s| s.name);
+        if p.target.is_some() || p.file.is_some() {
+            let name = if p.file.is_some() {
+                "Compose diagnostic".to_owned()
+            } else {
+                p.target
+                    .as_ref()
+                    .and_then(|id| self.store.get(id))
+                    .map_or_else(|| "Resource unavailable".into(), |s| s.name)
+            };
             body = body.push(
                 row![title(name).width(Fill), link("New".into(), Action::Reset)].align_y(Center),
             );
-            if !p.approved {
+            if let Some(detail) = &p.file {
+                body = body.push(small(detail.clone()));
+            } else if !p.approved {
                 body = body
                     .push(small(
                         "Review the information shared with this model.".into(),
                     ))
-                    .push(link(
-                        format!("{} Related containers", if p.related { "✓" } else { "○" }),
-                        Action::Related,
-                    ))
+                    .push(
+                        p.target
+                            .as_ref()
+                            .is_some_and(|id| id.kind == ResourceKind::Container)
+                            .then(|| {
+                                link(
+                                    format!(
+                                        "{} Related containers",
+                                        if p.related { "✓" } else { "○" }
+                                    ),
+                                    Action::Related,
+                                )
+                            }),
+                    )
                     .push(link(
                         format!("{} Recent logs", if p.logs { "✓" } else { "○" }),
                         Action::Logs,
@@ -364,6 +455,17 @@ impl Shell {
                         "Review logs for secrets that filtering may miss.".into(),
                     ))
                 }
+            }
+            if p.omitted > 0 {
+                body = body.push(small(format!(
+                    "Showing 11 containers, most severe first. {} omitted.",
+                    p.omitted
+                )));
+            }
+            if p.file.is_none() && p.sources.is_empty() && p.error.is_none() {
+                body = body.push(small(
+                    "No container data available for this selection.".into(),
+                ));
             }
             for (q, a) in &p.history {
                 body = body
@@ -391,14 +493,16 @@ impl Shell {
             if let Some(e) = &p.error {
                 body = body.push(small(e.clone()).color(color(T.text.error)))
             }
-            body = body.push(link(
-                format!(
-                    "{} {} sources",
-                    if p.preview { "▾" } else { "▸" },
-                    p.sources.len()
-                ),
-                Action::Preview,
-            ));
+            if p.file.is_none() {
+                body = body.push(link(
+                    format!(
+                        "{} {} sources",
+                        if p.preview { "▾" } else { "▸" },
+                        p.sources.len()
+                    ),
+                    Action::Preview,
+                ));
+            }
             if p.preview {
                 for (i, s) in p.sources.iter().enumerate() {
                     body = body
@@ -406,7 +510,7 @@ impl Shell {
                         .push(small(s.detail.clone()));
                 }
             }
-            if !p.history.is_empty() && !busy {
+            if p.file.is_none() && !p.history.is_empty() && !busy {
                 for s in &p.sources {
                     if s.label.ends_with(" · container")
                         && self.has_definition(&s.target)
@@ -454,21 +558,30 @@ impl Shell {
                         )
                         .style(primary_button_style)
                         .on_press_maybe(
-                            (!p.input.trim().is_empty() && !p.sources.is_empty()).then_some(send),
+                            (!p.input.trim().is_empty()
+                                && (!p.sources.is_empty() || p.file.is_some()))
+                            .then_some(send),
                         ),
                     );
             }
         } else {
             body = body
-                .push(title("Investigate a container".into()))
+                .push(title("Investigate a resource".into()))
                 .push(small(
-                    "Select a container in Services or choose Investigate on an Inspector finding."
-                        .into(),
-                ));
+                "Choose a stack, service or container in Services, or start from Logs or Problems."
+                    .into(),
+            ));
             if let Some(s) = self
                 .selected
                 .as_ref()
-                .filter(|id| id.kind == ResourceKind::Container)
+                .filter(|id| {
+                    matches!(
+                        id.kind,
+                        ResourceKind::Container
+                            | ResourceKind::ComposeService
+                            | ResourceKind::ComposeProject
+                    )
+                })
                 .and_then(|id| self.store.get(id))
             {
                 body = body.push(link(format!("Investigate {}", s.name), Action::Begin))
@@ -531,5 +644,67 @@ mod tests {
         let _ = shell.assistant_update(Action::Cancel);
         let _ = shell.assistant_update(Action::Done(generation, Ok("stale".into())));
         assert!(shell.assistant.history.is_empty());
+    }
+
+    #[test]
+    fn stack_service_log_and_file_keep_distinct_scope() {
+        let store = Store::new(Default::default());
+        let backend = FakeBackend::mockup(Default::default()).remove(0);
+        for snapshot in &backend.data().resources {
+            store.apply(BackendEvent::Upsert(snapshot.clone()));
+        }
+        let worker = backend
+            .data()
+            .resources
+            .iter()
+            .find(|r| r.name == "dev-stack-worker-1")
+            .unwrap();
+        let service = worker.parent.clone().unwrap();
+        let project = store.get(&service).unwrap().parent.unwrap();
+        let (mut shell, _) = Shell::boot(store.clone(), backend.id(), None, None);
+        let _ = shell.investigate_target(Some(project), None);
+        assert!(
+            shell
+                .assistant
+                .sources
+                .iter()
+                .any(|s| s.label.contains("redis"))
+        );
+        let _ = shell.investigate_target(Some(service), None);
+        assert!(!shell.assistant.sources.is_empty());
+        assert!(
+            shell
+                .assistant
+                .sources
+                .iter()
+                .all(|s| s.target == worker.id)
+        );
+        let line = backend
+            .data()
+            .logs
+            .iter()
+            .find(|l| l.resource == worker.id)
+            .unwrap()
+            .line
+            .clone();
+        store.apply(BackendEvent::Log(worker.id.clone(), line.clone()));
+        let seq = store.logs_after(&worker.id, 0).lines[0].0;
+        for _ in 0..35 {
+            store.apply(BackendEvent::Log(worker.id.clone(), line.clone()));
+        }
+        let _ = shell.explain_log(worker.id.clone(), seq);
+        assert_eq!(shell.assistant.sources[0].log, Some(seq));
+        assert_eq!(
+            shell
+                .assistant
+                .sources
+                .iter()
+                .filter(|s| s.log.is_some())
+                .count(),
+            1
+        );
+        let _ = shell.explain_file("password=secret".into());
+        assert!(!shell.assistant.file.as_ref().unwrap().contains("secret"));
+        assert!(shell.assistant.sources.is_empty() && !shell.assistant.approved);
     }
 }

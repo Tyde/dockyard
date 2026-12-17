@@ -73,7 +73,22 @@ pub fn collect(store: &Store, id: &ResourceId, related: bool, logs: bool) -> Vec
     out
 }
 
-fn redact(input: &str) -> String {
+pub fn selected_log(store: &Store, id: &ResourceId, seq: u64) -> Option<Source> {
+    let line = store
+        .logs_after(id, seq.checked_sub(1)?)
+        .lines
+        .into_iter()
+        .find(|(n, _)| *n == seq)?
+        .1;
+    Some(Source {
+        target: id.clone(),
+        label: format!("{} · selected log", store.get(id)?.name),
+        detail: format!("{} {}", line.at, redact(&line.text)),
+        log: Some(seq),
+    })
+}
+
+pub fn redact(input: &str) -> String {
     let lower = input.to_ascii_lowercase();
     if [
         "password",
