@@ -8,6 +8,7 @@ mod endpoint;
 pub use endpoint::{test_connection, validate_host};
 mod exec;
 mod mapping;
+mod resources;
 mod streams;
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -28,7 +29,7 @@ use bollard::{
 };
 use dockyard_core::{
     Backend, BackendError, BackendEvent, BackendId, Command, CommandEnvelope, ConnState, EventSink,
-    ExecSessionId, LifecycleEvent, LifecycleKind, LogOpts, ResourceId, ResourceKind,
+    ExecSessionId, LifecycleEvent, LifecycleKind, LogOpts, RemoveOpts, ResourceId, ResourceKind,
     ResourceSnapshot,
 };
 use futures_util::{StreamExt, TryStreamExt, stream};
@@ -434,6 +435,56 @@ impl DockerBackend {
                                 Err(error) => Err(error),
                             }
                         }
+                        Command::PullImage(reference) => {
+                            let permits = Arc::clone(&op_permits);
+                            let client = docker.clone();
+                            let cmd_id = envelope.id;
+                            let cmd_sink = sink.clone();
+                            let handle = ops.spawn(async move {
+                                let _permit = permits.acquire_owned().await.ok();
+                                resources::pull_image(&client, &cmd_sink, cmd_id, &reference).await
+                            });
+                            state.ops.insert(handle.id(), envelope.id);
+                            continue;
+                        }
+                        Command::RunContainer(spec) => {
+                            let permits = Arc::clone(&op_permits);
+                            let client = docker.clone();
+                            let cmd_id = envelope.id;
+                            let cmd_sink = sink.clone();
+                            let handle = ops.spawn(async move {
+                                let _permit = permits.acquire_owned().await.ok();
+                                resources::run_container(&client, &cmd_sink, cmd_id, spec).await
+                            });
+                            state.ops.insert(handle.id(), envelope.id);
+                            continue;
+                        }
+                        Command::DiskUsage => {
+                            // Snapshot the network names now; the engine call runs off-loop.
+                            let networks = resources::NetworkUsage::from_inventory(&state.inventory);
+                            let permits = Arc::clone(&op_permits);
+                            let client = docker.clone();
+                            let cmd_id = envelope.id;
+                            let cmd_sink = sink.clone();
+                            let handle = ops.spawn(async move {
+                                let _permit = permits.acquire_owned().await.ok();
+                                resources::disk_usage(&client, &cmd_sink, cmd_id, networks).await
+                            });
+                            state.ops.insert(handle.id(), envelope.id);
+                            continue;
+                        }
+                        Command::Prune(opts) => {
+                            let permits = Arc::clone(&op_permits);
+                            let client = docker.clone();
+                            let cmd_id = envelope.id;
+                            let cmd_sink = sink.clone();
+                            let handle = ops.spawn(async move {
+                                let _permit = permits.acquire_owned().await.ok();
+                                resources::prune(&client, &cmd_sink, cmd_id, opts).await
+                            });
+                            state.ops.insert(handle.id(), envelope.id);
+                            continue;
+                        }
                         cmd => state.command(&docker, sink, cmd, &finished).await,
                     };
                     sink.send(BackendEvent::CommandDone(envelope.id, result)).await.map_err(reason)?;
@@ -648,7 +699,20 @@ impl Backend for DockerBackend {
                     | Command::Exec(_, _)
                     | Command::ExecInput(_, _)
                     | Command::ExecResize(_, _, _)
-                    | Command::ExecClose(_) => BackendError::Disconnected,
+                    | Command::ExecClose(_)
+                    | Command::Remove(_)
+                    | Command::RemoveResource(..)
+                    | Command::Pause(_)
+                    | Command::Unpause(_)
+                    | Command::PullImage(_)
+                    | Command::UntagImage(..)
+                    | Command::RunContainer(_)
+                    | Command::CreateVolume(_)
+                    | Command::CreateNetwork(_)
+                    | Command::ConnectNetwork(..)
+                    | Command::DisconnectNetwork(..)
+                    | Command::DiskUsage
+                    | Command::Prune(_) => BackendError::Disconnected,
                     _ => unsupported(),
                 };
                 if sink
@@ -665,7 +729,10 @@ impl Backend for DockerBackend {
 
 fn unsupported() -> BackendError {
     BackendError::Unsupported(
-        "Docker backend supports container start, stop, restart, exec and logs only".into(),
+        "Docker backend does not support this command. Supported: container start, stop, \
+         restart, pause, unpause, exec and logs; resource removal; image pull and untag; run \
+         container; volume and network create; network connect and disconnect; disk usage and prune"
+            .into(),
     )
 }
 
@@ -761,6 +828,8 @@ enum ContainerAction {
     Start,
     Stop,
     Restart,
+    Pause,
+    Unpause,
 }
 
 impl Session {
@@ -846,6 +915,35 @@ impl Session {
             Command::UnfollowLogs(id) if id.kind == ResourceKind::Container => {
                 self.logs.remove(&id);
             }
+            Command::Remove(id) => {
+                resources::remove(docker, &self.inventory, &id, RemoveOpts::default()).await?;
+            }
+            Command::RemoveResource(id, opts) => {
+                resources::remove(docker, &self.inventory, &id, opts).await?;
+            }
+            Command::Pause(id) => {
+                self.container_action(docker, id, ContainerAction::Pause)
+                    .await?;
+            }
+            Command::Unpause(id) => {
+                self.container_action(docker, id, ContainerAction::Unpause)
+                    .await?;
+            }
+            Command::UntagImage(id, tag) => {
+                resources::untag(docker, &self.inventory, &id, &tag).await?;
+            }
+            Command::CreateVolume(spec) => {
+                resources::create_volume(docker, &self.inventory, spec).await?;
+            }
+            Command::CreateNetwork(spec) => {
+                resources::create_network(docker, &self.inventory, spec).await?;
+            }
+            Command::ConnectNetwork(network, container) => {
+                resources::connect(docker, &self.inventory, &network, &container, true).await?;
+            }
+            Command::DisconnectNetwork(network, container) => {
+                resources::connect(docker, &self.inventory, &network, &container, false).await?;
+            }
             _ => return Err(unsupported()),
         }
         Ok(())
@@ -865,6 +963,8 @@ impl Session {
                 ContainerAction::Start => docker.start_container(&id.key, None).await.map(|_| ()),
                 ContainerAction::Stop => docker.stop_container(&id.key, None).await.map(|_| ()),
                 ContainerAction::Restart => docker.restart_container(&id.key, None).await,
+                ContainerAction::Pause => docker.pause_container(&id.key).await,
+                ContainerAction::Unpause => docker.unpause_container(&id.key).await,
             }
         })
         .await
@@ -1022,6 +1122,7 @@ mod tests {
         let (sink, mut events) = EventSink::channel(8);
         let (tx, rx) = mpsc::channel(8);
         for (n, cmd) in [
+            Command::Scale(id.clone(), 1),
             Command::Remove(id.clone()),
             Command::UnfollowLogs(id.clone()),
             Command::ListContainerDir(id.clone(), "/".into()),
@@ -1054,7 +1155,7 @@ mod tests {
                 Err(BackendError::Unsupported(_))
             ))
         ));
-        for id in 1..=3 {
+        for id in 1..=4 {
             assert_eq!(
                 events.recv().await,
                 Some(BackendEvent::CommandDone(
@@ -1064,6 +1165,92 @@ mod tests {
             );
         }
         assert!(events.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn http_standin_removes_and_pauses_containers() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, mut seen) = mpsc::unbounded_channel::<String>();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap() == 0 {
+                    continue;
+                }
+                let mut header = String::new();
+                while reader.read_line(&mut header).await.unwrap() > 0 && header != "\r\n" {
+                    header.clear();
+                }
+                seen_tx.send(line).unwrap();
+                socket
+                    .write_all(
+                        b"HTTP/1.1 204 No Content\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let docker =
+            Docker::connect_with_http(&format!("http://{addr}"), 5, bollard::API_DEFAULT_VERSION)
+                .unwrap();
+        let backend = BackendId("docker:local".into());
+        let id = ResourceId::new(&backend, ResourceKind::Container, "c1");
+        let mut session = Session::default();
+        session.inventory.insert(
+            id.clone(),
+            ResourceSnapshot {
+                id: id.clone(),
+                parent: None,
+                name: "web".into(),
+                health: Health::Running,
+                labels: Default::default(),
+                detail: serde_json::json!({"status": "running", "running": true}),
+            },
+        );
+        let (sink, _events) = EventSink::channel(8);
+        let (finished, _exits) = mpsc::channel::<exec::Finished>(1);
+
+        resources::remove(
+            &docker,
+            &session.inventory,
+            &id,
+            RemoveOpts {
+                force: true,
+                volumes: true,
+            },
+        )
+        .await
+        .unwrap();
+        session
+            .command(&docker, &sink, Command::Pause(id.clone()), &finished)
+            .await
+            .unwrap();
+
+        let remove = seen.recv().await.unwrap();
+        assert!(remove.starts_with("DELETE "), "{remove}");
+        assert!(remove.contains("/containers/c1?"), "{remove}");
+        assert!(
+            remove.contains("force=true") && remove.contains("v=true"),
+            "{remove}"
+        );
+        let pause = seen.recv().await.unwrap();
+        assert!(pause.starts_with("POST "), "{pause}");
+        assert!(pause.contains("/containers/c1/pause "), "{pause}");
+
+        // Unknown ids never reach the engine.
+        let missing = ResourceId::new(&backend, ResourceKind::Container, "nope");
+        assert_eq!(
+            resources::remove(&docker, &session.inventory, &missing, RemoveOpts::default()).await,
+            Err(BackendError::NotFound(missing.clone()))
+        );
+        server.abort();
     }
 
     #[test]
