@@ -1,5 +1,6 @@
 //! Commands sent from the UI to backends.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -117,6 +118,290 @@ impl std::fmt::Debug for RemoteStackFile {
     }
 }
 
+/// Options for `Command::RemoveResource`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveOpts {
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub volumes: bool,
+}
+
+/// Selects the resource classes removed by `Command::Prune`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneOpts {
+    #[serde(default)]
+    pub containers: bool,
+    #[serde(default)]
+    pub images: bool,
+    /// With `images`: remove every unused image, not only dangling ones.
+    #[serde(default)]
+    pub all_images: bool,
+    #[serde(default)]
+    pub build_cache: bool,
+    #[serde(default)]
+    pub volumes: bool,
+    #[serde(default)]
+    pub networks: bool,
+}
+
+/// A standalone container to create and start, like `docker run -d`.
+///
+/// Env values are secrets-in-waiting, so `Debug` prints only the env keys.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunSpec {
+    pub image: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    /// `"8080:80"` or `"127.0.0.1:8080:80/udp"` (`host:container[/proto]`).
+    #[serde(default)]
+    pub ports: Vec<String>,
+    /// `"KEY=VALUE"`.
+    #[serde(default)]
+    pub env: Vec<String>,
+    /// `"src:dst[:ro]"`, where `src` is a named volume or an absolute host path.
+    #[serde(default)]
+    pub volumes: Vec<String>,
+    /// One of `no`, `always`, `unless-stopped`, `on-failure`.
+    #[serde(default)]
+    pub restart: Option<String>,
+    #[serde(default)]
+    pub command: Vec<String>,
+}
+
+impl std::fmt::Debug for RunSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let env_keys: Vec<&str> = self
+            .env
+            .iter()
+            .map(|entry| entry.split_once('=').map_or(entry.as_str(), |(k, _)| k))
+            .collect();
+        f.debug_struct("RunSpec")
+            .field("image", &self.image)
+            .field("name", &self.name)
+            .field("ports", &self.ports)
+            .field("env_keys", &env_keys)
+            .field("volumes", &self.volumes)
+            .field("restart", &self.restart)
+            .field("command_args", &self.command.len())
+            .finish()
+    }
+}
+
+const RESTART_POLICIES: [&str; 4] = ["no", "always", "unless-stopped", "on-failure"];
+
+impl RunSpec {
+    /// Checks the spec before it is sent to a backend. Errors never echo env values.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.image.is_empty() || self.image.chars().any(char::is_whitespace) {
+            return Err("image must be a non-empty reference without whitespace".into());
+        }
+        if let Some(name) = &self.name
+            && !is_valid_docker_name(name)
+        {
+            return Err(format!("invalid container name {name:?}"));
+        }
+        for port in &self.ports {
+            parse_port_spec(port).map_err(|e| format!("invalid port {port:?}: {e}"))?;
+        }
+        for entry in &self.env {
+            let Some((key, _)) = entry.split_once('=') else {
+                return Err("environment entries must be KEY=VALUE".into());
+            };
+            if key.is_empty() || key.chars().any(char::is_whitespace) {
+                return Err("environment keys must be non-empty without whitespace".into());
+            }
+        }
+        for volume in &self.volumes {
+            validate_volume_binding(volume)?;
+        }
+        if let Some(restart) = &self.restart
+            && !RESTART_POLICIES.contains(&restart.as_str())
+        {
+            return Err(format!("unknown restart policy {restart:?}"));
+        }
+        Ok(())
+    }
+
+    /// A Compose snippet for "Copy as Compose service".
+    pub fn to_compose_service(&self, service: &str) -> String {
+        let mut out = String::from("services:\n");
+        out.push_str(&format!("  {}:\n", yaml_scalar(service)));
+        out.push_str(&format!("    image: {}\n", yaml_scalar(&self.image)));
+        if let Some(name) = &self.name {
+            out.push_str(&format!("    container_name: {}\n", yaml_scalar(name)));
+        }
+        if !self.ports.is_empty() {
+            out.push_str("    ports:\n");
+            for port in &self.ports {
+                out.push_str(&format!("      - {}\n", double_quoted(port)));
+            }
+        }
+        if !self.env.is_empty() {
+            out.push_str("    environment:\n");
+            for entry in &self.env {
+                let (key, value) = entry.split_once('=').unwrap_or((entry.as_str(), ""));
+                out.push_str(&format!(
+                    "      {}: {}\n",
+                    yaml_scalar(key),
+                    yaml_scalar(value)
+                ));
+            }
+        }
+        if !self.volumes.is_empty() {
+            out.push_str("    volumes:\n");
+            for volume in &self.volumes {
+                out.push_str(&format!("      - {}\n", double_quoted(volume)));
+            }
+        }
+        if let Some(restart) = &self.restart {
+            out.push_str(&format!("    restart: {}\n", yaml_scalar(restart)));
+        }
+        if !self.command.is_empty() {
+            let args: Vec<String> = self.command.iter().map(|a| double_quoted(a)).collect();
+            out.push_str(&format!("    command: [{}]\n", args.join(", ")));
+        }
+        out
+    }
+}
+
+/// Named volume creation request, like `docker volume create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumeSpec {
+    pub name: String,
+    #[serde(default)]
+    pub driver: Option<String>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+}
+
+impl VolumeSpec {
+    pub fn validate(&self) -> Result<(), String> {
+        if is_valid_docker_name(&self.name) {
+            Ok(())
+        } else {
+            Err(format!("invalid volume name {:?}", self.name))
+        }
+    }
+}
+
+/// Network creation request, like `docker network create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkSpec {
+    pub name: String,
+    #[serde(default)]
+    pub driver: Option<String>,
+    #[serde(default)]
+    pub internal: bool,
+}
+
+impl NetworkSpec {
+    pub fn validate(&self) -> Result<(), String> {
+        if is_valid_docker_name(&self.name) {
+            Ok(())
+        } else {
+            Err(format!("invalid network name {:?}", self.name))
+        }
+    }
+}
+
+/// `[a-zA-Z0-9][a-zA-Z0-9_.-]*`, Docker's name charset for containers, volumes and networks.
+pub(crate) fn is_valid_docker_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+/// A parsed `[ip:]host:container[/proto]` or `container[/proto]` port mapping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PortMapping {
+    pub ip: Option<String>,
+    /// `None` for container-only ports that are not published to the host.
+    pub host: Option<u16>,
+    pub container: u16,
+    pub proto: &'static str,
+}
+
+pub(crate) fn parse_port_spec(spec: &str) -> Result<PortMapping, String> {
+    let (body, proto) = match spec.split_once('/') {
+        Some((body, "tcp")) => (body, "tcp"),
+        Some((body, "udp")) => (body, "udp"),
+        Some((body, "sctp")) => (body, "sctp"),
+        Some(_) => return Err("protocol must be tcp, udp or sctp".into()),
+        None => (spec, "tcp"),
+    };
+    let port = |s: &str| -> Result<u16, String> {
+        match s.parse::<u16>() {
+            Ok(n) if n >= 1 => Ok(n),
+            _ => Err("ports must be 1-65535".into()),
+        }
+    };
+    let parts: Vec<&str> = body.split(':').collect();
+    let (ip, host, container) = match parts.as_slice() {
+        [container] => (None, None, port(container)?),
+        [host, container] => (None, Some(port(host)?), port(container)?),
+        [ip, host, container] => {
+            if ip.is_empty() {
+                return Err("host IP must not be empty".into());
+            }
+            (Some((*ip).to_owned()), Some(port(host)?), port(container)?)
+        }
+        _ => return Err("expected [ip:]host:container[/proto] or container[/proto]".into()),
+    };
+    Ok(PortMapping {
+        ip,
+        host,
+        container,
+        proto,
+    })
+}
+
+fn validate_volume_binding(binding: &str) -> Result<(), String> {
+    let parts: Vec<&str> = binding.split(':').collect();
+    let (source, dest, mode) = match parts.as_slice() {
+        [source, dest] => (*source, *dest, None),
+        [source, dest, mode] => (*source, *dest, Some(*mode)),
+        _ => return Err(format!("volume {binding:?} must be src:dst[:ro|rw]")),
+    };
+    if source.is_empty() {
+        return Err(format!("volume {binding:?} has an empty source"));
+    }
+    if !dest.starts_with('/') {
+        return Err(format!(
+            "volume destination in {binding:?} must be absolute"
+        ));
+    }
+    match mode {
+        None | Some("ro" | "rw") => Ok(()),
+        Some(_) => Err(format!("volume mode in {binding:?} must be ro or rw")),
+    }
+}
+
+/// Quotes a value for YAML. Plain scalars are used only when they round-trip unchanged.
+fn yaml_scalar(value: &str) -> String {
+    let lower = value.to_ascii_lowercase();
+    let plain = !value.is_empty()
+        && value.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && value.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-' | '+' | '@' | ':')
+        })
+        && !matches!(
+            lower.as_str(),
+            "true" | "false" | "yes" | "no" | "on" | "off" | "null" | "y" | "n"
+        )
+        && value.parse::<f64>().is_err();
+    if plain {
+        value.to_owned()
+    } else {
+        double_quoted(value)
+    }
+}
+
+fn double_quoted(value: &str) -> String {
+    // JSON string escaping is valid YAML double-quoted scalar syntax.
+    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "args", rename_all = "snake_case")]
 pub enum Command {
@@ -151,6 +436,23 @@ pub enum Command {
     Scale(ResourceId, u32),
     RolloutRestart(ResourceId),
     RolloutUndo(ResourceId),
+    /// Container, image, volume or network removal.
+    RemoveResource(ResourceId, RemoveOpts),
+    Pause(ResourceId),
+    Unpause(ResourceId),
+    /// Image reference; progress is streamed as `CommandOutput`.
+    PullImage(String),
+    /// Removes one `repo:tag` reference of an image.
+    UntagImage(ResourceId, String),
+    RunContainer(RunSpec),
+    CreateVolume(VolumeSpec),
+    CreateNetwork(NetworkSpec),
+    /// `(network, container)`.
+    ConnectNetwork(ResourceId, ResourceId),
+    /// `(network, container)`.
+    DisconnectNetwork(ResourceId, ResourceId),
+    DiskUsage,
+    Prune(PruneOpts),
 }
 
 impl Command {
@@ -164,6 +466,12 @@ impl Command {
             | Command::RemoteCompose(id, _)
             | Command::DeleteRemoteStack(id)
             | Command::Remove(id)
+            | Command::RemoveResource(id, _)
+            | Command::Pause(id)
+            | Command::Unpause(id)
+            | Command::UntagImage(id, _)
+            | Command::ConnectNetwork(id, _)
+            | Command::DisconnectNetwork(id, _)
             | Command::Exec(id, _)
             | Command::FollowLogs(id, _)
             | Command::UnfollowLogs(id)
@@ -186,7 +494,13 @@ impl Command {
             | Command::ComposeRestart(_)
             | Command::ComposeDownVolumes(_)
             | Command::CreateRemoteStack(_)
-            | Command::Apply(_) => None,
+            | Command::Apply(_)
+            | Command::PullImage(_)
+            | Command::RunContainer(_)
+            | Command::CreateVolume(_)
+            | Command::CreateNetwork(_)
+            | Command::DiskUsage
+            | Command::Prune(_) => None,
         }
     }
 }
@@ -360,5 +674,262 @@ mod tests {
         assert_eq!(del_cmd.target(), Some(&project));
         let json = serde_json::to_string(&del_cmd).unwrap();
         assert_eq!(serde_json::from_str::<Command>(&json).unwrap(), del_cmd);
+    }
+
+    fn container_id(key: &str) -> ResourceId {
+        ResourceId::new(
+            &BackendId("docker:local".into()),
+            ResourceKind::Container,
+            key,
+        )
+    }
+
+    #[test]
+    fn lifecycle_commands_target_and_roundtrip() {
+        let c = container_id("c1");
+        let net = ResourceId::new(
+            &BackendId("docker:local".into()),
+            ResourceKind::Network,
+            "front",
+        );
+        let image = ResourceId::new(
+            &BackendId("docker:local".into()),
+            ResourceKind::Image,
+            "sha256:abc",
+        );
+        let targeted = [
+            Command::RemoveResource(c.clone(), RemoveOpts::default()),
+            Command::Pause(c.clone()),
+            Command::Unpause(c.clone()),
+            Command::UntagImage(image.clone(), "app:1".into()),
+            Command::ConnectNetwork(net.clone(), c.clone()),
+            Command::DisconnectNetwork(net.clone(), c.clone()),
+        ];
+        let expected = [&c, &c, &c, &image, &net, &net];
+        for (cmd, want) in targeted.iter().zip(expected) {
+            assert_eq!(cmd.target(), Some(want));
+            let json = serde_json::to_string(cmd).unwrap();
+            assert_eq!(serde_json::from_str::<Command>(&json).unwrap(), *cmd);
+        }
+
+        let untargeted = [
+            Command::PullImage("nginx:1.27".into()),
+            Command::RunContainer(RunSpec {
+                image: "nginx:1.27".into(),
+                name: Some("web".into()),
+                ports: vec!["8080:80".into()],
+                env: vec![],
+                volumes: vec![],
+                restart: None,
+                command: vec![],
+            }),
+            Command::CreateVolume(VolumeSpec {
+                name: "data".into(),
+                driver: None,
+                labels: BTreeMap::new(),
+            }),
+            Command::CreateNetwork(NetworkSpec {
+                name: "front".into(),
+                driver: Some("bridge".into()),
+                internal: true,
+            }),
+            Command::DiskUsage,
+            Command::Prune(PruneOpts {
+                containers: true,
+                ..PruneOpts::default()
+            }),
+        ];
+        for cmd in untargeted {
+            assert_eq!(cmd.target(), None);
+            let json = serde_json::to_string(&cmd).unwrap();
+            assert_eq!(serde_json::from_str::<Command>(&json).unwrap(), cmd);
+        }
+    }
+
+    #[test]
+    fn run_spec_debug_hides_env_values() {
+        let spec = RunSpec {
+            image: "app:1".into(),
+            name: None,
+            ports: vec![],
+            env: vec!["DB_PASSWORD=TOP_SECRET_VALUE".into(), "FLAG".into()],
+            volumes: vec![],
+            restart: None,
+            command: vec!["--token=HIDDEN_ARG".into()],
+        };
+        let dbg = format!("{spec:?}");
+        assert!(dbg.contains("DB_PASSWORD"));
+        assert!(!dbg.contains("TOP_SECRET_VALUE"));
+        assert!(!dbg.contains("HIDDEN_ARG"));
+        let cmd = Command::RunContainer(spec);
+        assert!(!format!("{cmd:?}").contains("TOP_SECRET_VALUE"));
+    }
+
+    fn valid_run() -> RunSpec {
+        RunSpec {
+            image: "nginx:1.27".into(),
+            name: Some("web-1".into()),
+            ports: vec![
+                "8080:80".into(),
+                "127.0.0.1:8443:443/udp".into(),
+                "9000".into(),
+            ],
+            env: vec!["KEY=VALUE".into(), "EMPTY=".into()],
+            volumes: vec![
+                "data:/data".into(),
+                "/srv/www:/usr/share/nginx/html:ro".into(),
+            ],
+            restart: Some("unless-stopped".into()),
+            command: vec![],
+        }
+    }
+
+    #[test]
+    fn run_spec_validate_accepts_good_spec() {
+        assert_eq!(valid_run().validate(), Ok(()));
+        let bare = RunSpec {
+            image: "alpine".into(),
+            name: None,
+            ports: vec![],
+            env: vec![],
+            volumes: vec![],
+            restart: None,
+            command: vec![],
+        };
+        assert_eq!(bare.validate(), Ok(()));
+    }
+
+    #[test]
+    fn run_spec_validate_rejects_bad_fields() {
+        type Mutation = Box<dyn Fn(&mut RunSpec)>;
+        let cases: Vec<(&str, Mutation)> = vec![
+            ("empty image", Box::new(|s| s.image.clear())),
+            ("image whitespace", Box::new(|s| s.image = "a b".into())),
+            ("bad name", Box::new(|s| s.name = Some("-web".into()))),
+            ("name with slash", Box::new(|s| s.name = Some("a/b".into()))),
+            ("port zero", Box::new(|s| s.ports = vec!["0:80".into()])),
+            (
+                "port too big",
+                Box::new(|s| s.ports = vec!["70000:80".into()]),
+            ),
+            (
+                "port proto",
+                Box::new(|s| s.ports = vec!["80:80/icmp".into()]),
+            ),
+            ("port shape", Box::new(|s| s.ports = vec!["a:b:c:d".into()])),
+            ("env no equals", Box::new(|s| s.env = vec!["NOPE".into()])),
+            ("env empty key", Box::new(|s| s.env = vec!["=x".into()])),
+            ("env space key", Box::new(|s| s.env = vec!["A B=1".into()])),
+            (
+                "volume relative dst",
+                Box::new(|s| s.volumes = vec!["data:data".into()]),
+            ),
+            (
+                "volume bad mode",
+                Box::new(|s| s.volumes = vec!["data:/d:rwx".into()]),
+            ),
+            (
+                "volume one part",
+                Box::new(|s| s.volumes = vec!["data".into()]),
+            ),
+            (
+                "restart unknown",
+                Box::new(|s| s.restart = Some("sometimes".into())),
+            ),
+        ];
+        for (label, mutate) in cases {
+            let mut spec = valid_run();
+            mutate(&mut spec);
+            assert!(spec.validate().is_err(), "{label} should be rejected");
+        }
+    }
+
+    #[test]
+    fn volume_and_network_specs_validate_names() {
+        let ok = VolumeSpec {
+            name: "pg_data.1".into(),
+            driver: None,
+            labels: BTreeMap::new(),
+        };
+        assert_eq!(ok.validate(), Ok(()));
+        let bad = VolumeSpec {
+            name: "_hidden".into(),
+            ..ok.clone()
+        };
+        assert!(bad.validate().is_err());
+        let empty = VolumeSpec {
+            name: String::new(),
+            ..ok
+        };
+        assert!(empty.validate().is_err());
+
+        let net = NetworkSpec {
+            name: "front-end".into(),
+            driver: None,
+            internal: false,
+        };
+        assert_eq!(net.validate(), Ok(()));
+        let bad_net = NetworkSpec {
+            name: "front end".into(),
+            ..net
+        };
+        assert!(bad_net.validate().is_err());
+    }
+
+    #[test]
+    fn to_compose_service_renders_sections_and_quotes_values() {
+        let mut spec = valid_run();
+        spec.env = vec!["MODE=a: b".into(), "EMPTY=".into(), "PORT=8080".into()];
+        spec.command = vec!["nginx".into(), "-g".into(), "daemon off;".into()];
+        let yaml = spec.to_compose_service("web");
+        let expected = [
+            "services:",
+            "  web:",
+            "    image: nginx:1.27",
+            "    container_name: web-1",
+            "    ports:",
+            "      - \"8080:80\"",
+            "      - \"127.0.0.1:8443:443/udp\"",
+            "      - \"9000\"",
+            "    environment:",
+            "      MODE: \"a: b\"",
+            "      EMPTY: \"\"",
+            "      PORT: \"8080\"",
+            "    volumes:",
+            "      - \"data:/data\"",
+            "      - \"/srv/www:/usr/share/nginx/html:ro\"",
+            "    restart: unless-stopped",
+            "    command: [\"nginx\", \"-g\", \"daemon off;\"]",
+            "",
+        ]
+        .join("\n");
+        assert_eq!(yaml, expected);
+    }
+
+    #[test]
+    fn to_compose_service_omits_empty_sections() {
+        let spec = RunSpec {
+            image: "alpine:3.20".into(),
+            name: None,
+            ports: vec![],
+            env: vec![],
+            volumes: vec![],
+            restart: None,
+            command: vec![],
+        };
+        assert_eq!(
+            spec.to_compose_service("job"),
+            "services:\n  job:\n    image: alpine:3.20\n"
+        );
+    }
+
+    #[test]
+    fn parse_port_spec_handles_all_forms() {
+        let p = parse_port_spec("127.0.0.1:8443:443/udp").unwrap();
+        assert_eq!(p.ip.as_deref(), Some("127.0.0.1"));
+        assert_eq!((p.host, p.container, p.proto), (Some(8443), 443, "udp"));
+        let p = parse_port_spec("9000").unwrap();
+        assert_eq!((p.host, p.container, p.proto), (None, 9000, "tcp"));
+        assert!(parse_port_spec(":80:80").is_err());
     }
 }

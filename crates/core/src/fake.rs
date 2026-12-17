@@ -1,7 +1,7 @@
 //! `FakeBackend`: serves fixture data (the mockup screen) so the UI runs without Docker or a
 //! cluster. Also acts as the reference implementation of the [`Backend`] contract.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -10,11 +10,14 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 
 use crate::backend::Backend;
-use crate::command::{Command, CommandEnvelope, ProjectRef, RemoteComposeAction};
+use crate::command::{
+    Command, CommandEnvelope, NetworkSpec, ProjectRef, PruneOpts, RemoteComposeAction, RemoveOpts,
+    RunSpec, VolumeSpec, parse_port_spec,
+};
 use crate::event::{
     BackendError, BackendEvent, ComposeFile, ConnState, ContainerEntry, ContainerEntryKind,
-    ContainerFile, ContainerFilesResponse, ContainerListing, EventSink, LifecycleEvent, LogLine,
-    ResourceSnapshot, SinkClosed, StatsSample,
+    ContainerFile, ContainerFilesResponse, ContainerListing, DiskUsageCategory, DiskUsageReport,
+    EventSink, LifecycleEvent, LogLine, PruneReport, ResourceSnapshot, SinkClosed, StatsSample,
 };
 use crate::health::Health;
 use crate::ids::{BackendId, CommandId, ExecSessionId, ResourceId, ResourceKind};
@@ -351,6 +354,27 @@ impl FakeBackend {
                 };
                 return Ok(vec![BackendEvent::ContainerFiles(cmd_id, response)]);
             }
+            Command::PullImage(reference) => {
+                return pull_image(&self.id, state, cmd_id, reference);
+            }
+            Command::RunContainer(spec) => {
+                return run_container(&self.id, state, cmd_id, spec);
+            }
+            Command::CreateVolume(spec) => return create_volume(&self.id, state, spec),
+            Command::CreateNetwork(spec) => return create_network(&self.id, state, spec),
+            Command::ConnectNetwork(network, container) => {
+                return connect_network(&self.id, state, network, container, true);
+            }
+            Command::DisconnectNetwork(network, container) => {
+                return connect_network(&self.id, state, network, container, false);
+            }
+            Command::DiskUsage => {
+                return Ok(vec![BackendEvent::DiskUsage(
+                    cmd_id,
+                    fake_disk_usage(state),
+                )]);
+            }
+            Command::Prune(opts) => return Ok(prune(state, cmd_id, *opts)),
             Command::InspectContainerPackages(target) => {
                 if target.kind != ResourceKind::Container {
                     return Err(BackendError::Unsupported(
@@ -399,23 +423,13 @@ impl FakeBackend {
                 },
             ),
             Command::Remove(id) => {
-                let mut doomed = vec![id.clone()];
-                let mut i = 0;
-                while i < doomed.len() {
-                    let parent = doomed[i].clone();
-                    doomed.extend(
-                        state
-                            .values()
-                            .filter(|s| s.parent.as_ref() == Some(&parent))
-                            .map(|s| s.id.clone()),
-                    );
-                    i += 1;
-                }
-                for d in &doomed {
-                    state.remove(d);
-                }
+                remove_subtree(state, id);
                 Ok(vec![BackendEvent::Removed(id.clone())])
             }
+            Command::RemoveResource(id, opts) => remove_resource(state, id, *opts),
+            Command::Pause(id) => set_container_paused(state, id, true),
+            Command::Unpause(id) => set_container_paused(state, id, false),
+            Command::UntagImage(id, tag) => untag_image(state, id, tag),
             Command::Scale(id, n) => {
                 let snap = deployment_mut(state, id)?;
                 set_detail(snap, "replicas", (*n).into());
@@ -1364,6 +1378,726 @@ fn set_container_health(
         events.push(BackendEvent::Upsert(svc.clone()));
     }
     Ok(events)
+}
+
+/// Predefined Docker networks that can never be removed.
+const PREDEFINED_NETWORKS: [&str; 3] = ["bridge", "host", "none"];
+/// Approximate writable-layer size per container, used for fake disk usage.
+const FAKE_CONTAINER_LAYER_BYTES: u64 = 8_000_000;
+/// Approximate size per volume, used for fake disk usage.
+const FAKE_VOLUME_BYTES: u64 = 32_000_000;
+
+/// Resource references held by the fake containers.
+#[derive(Default)]
+struct FakeUsage {
+    images: HashSet<String>,
+    volumes: HashSet<String>,
+    networks: HashSet<String>,
+}
+
+fn remove_subtree(state: &mut HashMap<ResourceId, ResourceSnapshot>, id: &ResourceId) {
+    let mut doomed = vec![id.clone()];
+    let mut i = 0;
+    while i < doomed.len() {
+        let parent = doomed[i].clone();
+        doomed.extend(
+            state
+                .values()
+                .filter(|s| s.parent.as_ref() == Some(&parent))
+                .map(|s| s.id.clone()),
+        );
+        i += 1;
+    }
+    for d in &doomed {
+        state.remove(d);
+    }
+}
+
+fn container_is_running(snap: &ResourceSnapshot) -> bool {
+    snap.detail
+        .get("running")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        || matches!(
+            snap.health,
+            Health::Running | Health::Healthy | Health::Starting | Health::Restarting
+        )
+}
+
+fn container_is_paused(snap: &ResourceSnapshot) -> bool {
+    snap.detail
+        .get("paused")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Repo tags of an image. Fixtures without `repo_tags` fall back to `tag`.
+fn image_tags(snap: &ResourceSnapshot) -> Vec<String> {
+    if let Some(tags) = snap
+        .detail
+        .get("repo_tags")
+        .and_then(serde_json::Value::as_array)
+    {
+        return tags
+            .iter()
+            .filter_map(|t| t.as_str().map(str::to_owned))
+            .collect();
+    }
+    snap.detail
+        .get("tag")
+        .and_then(serde_json::Value::as_str)
+        .filter(|t| !t.is_empty() && !t.starts_with("sha256:"))
+        .map(|t| vec![t.to_owned()])
+        .unwrap_or_default()
+}
+
+/// Network names attached to a container. Docker mapping joins them with ", ".
+fn container_networks(snap: &ResourceSnapshot) -> Vec<String> {
+    snap.detail
+        .get("network")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Volume sources mounted by a container (`src:dst[:mode]` entries).
+fn container_volume_sources(snap: &ResourceSnapshot) -> Vec<String> {
+    snap.detail
+        .get("volumes")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .filter_map(|v| v.split(':').next())
+        .filter(|src| !src.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn container_usage(state: &HashMap<ResourceId, ResourceSnapshot>) -> FakeUsage {
+    let mut usage = FakeUsage::default();
+    for snap in state
+        .values()
+        .filter(|s| s.id.kind == ResourceKind::Container)
+    {
+        if let Some(image) = snap.detail.get("image").and_then(serde_json::Value::as_str) {
+            usage.images.insert(image.to_owned());
+        }
+        usage.volumes.extend(container_volume_sources(snap));
+        usage.networks.extend(container_networks(snap));
+    }
+    usage
+}
+
+/// Name of the first container, in name order, that matches `pred`.
+fn first_container_named(
+    state: &HashMap<ResourceId, ResourceSnapshot>,
+    pred: impl Fn(&ResourceSnapshot) -> bool,
+) -> Option<String> {
+    let mut names: Vec<&ResourceSnapshot> = state
+        .values()
+        .filter(|s| s.id.kind == ResourceKind::Container && pred(s))
+        .collect();
+    names.sort_by(|a, b| a.name.cmp(&b.name));
+    names.first().map(|s| s.name.clone())
+}
+
+fn remove_resource(
+    state: &mut HashMap<ResourceId, ResourceSnapshot>,
+    id: &ResourceId,
+    opts: RemoveOpts,
+) -> Result<Vec<BackendEvent>, BackendError> {
+    let Some(snap) = state.get(id) else {
+        return Err(BackendError::NotFound(id.clone()));
+    };
+    let name = snap.name.clone();
+    match id.kind {
+        ResourceKind::Container => {
+            if container_is_running(snap) && !opts.force {
+                return Err(BackendError::Failed(
+                    "container is running; stop it or use force".into(),
+                ));
+            }
+        }
+        ResourceKind::Image => {
+            let tags = image_tags(snap);
+            let user = first_container_named(state, |c| {
+                c.detail
+                    .get("image")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|image| tags.iter().any(|t| t == image))
+            });
+            if let Some(user) = user
+                && !opts.force
+            {
+                return Err(BackendError::Failed(format!(
+                    "image is in use by container {user}"
+                )));
+            }
+        }
+        ResourceKind::Volume => {
+            let key = id.key.clone();
+            let user = first_container_named(state, |c| container_volume_sources(c).contains(&key));
+            if let Some(user) = user
+                && !opts.force
+            {
+                return Err(BackendError::Failed(format!(
+                    "volume is in use by container {user}"
+                )));
+            }
+        }
+        ResourceKind::Network => {
+            // Force never overrides these two checks.
+            if PREDEFINED_NETWORKS.contains(&name.as_str()) {
+                return Err(BackendError::Failed(format!(
+                    "predefined network {name} cannot be removed"
+                )));
+            }
+            if let Some(user) =
+                first_container_named(state, |c| container_networks(c).contains(&name))
+            {
+                return Err(BackendError::Failed(format!(
+                    "network {name} has active endpoints: container {user}"
+                )));
+            }
+        }
+        other => {
+            return Err(BackendError::Unsupported(format!(
+                "removing {other:?} resources is not simulated"
+            )));
+        }
+    }
+    remove_subtree(state, id);
+    Ok(vec![BackendEvent::Removed(id.clone())])
+}
+
+fn set_container_paused(
+    state: &mut HashMap<ResourceId, ResourceSnapshot>,
+    id: &ResourceId,
+    paused: bool,
+) -> Result<Vec<BackendEvent>, BackendError> {
+    if id.kind != ResourceKind::Container {
+        return Err(BackendError::Unsupported(
+            "only containers can be paused".into(),
+        ));
+    }
+    let Some(snap) = state.get_mut(id) else {
+        return Err(BackendError::NotFound(id.clone()));
+    };
+    if paused {
+        if !container_is_running(snap) {
+            return Err(BackendError::Failed(format!(
+                "container {} is not running",
+                snap.name
+            )));
+        }
+        if container_is_paused(snap) {
+            return Err(BackendError::Failed(format!(
+                "container {} is already paused",
+                snap.name
+            )));
+        }
+    } else if !container_is_paused(snap) {
+        return Err(BackendError::Failed(format!(
+            "container {} is not paused",
+            snap.name
+        )));
+    }
+    // Docker keeps `running` true while paused; there is no paused health class.
+    set_detail(snap, "paused", paused.into());
+    set_detail(
+        snap,
+        "status",
+        if paused { "paused" } else { "running" }.into(),
+    );
+    Ok(vec![BackendEvent::Upsert(snap.clone())])
+}
+
+fn untag_image(
+    state: &mut HashMap<ResourceId, ResourceSnapshot>,
+    id: &ResourceId,
+    tag: &str,
+) -> Result<Vec<BackendEvent>, BackendError> {
+    if id.kind != ResourceKind::Image {
+        return Err(BackendError::Unsupported(
+            "only images can be untagged".into(),
+        ));
+    }
+    let Some(snap) = state.get(id) else {
+        return Err(BackendError::NotFound(id.clone()));
+    };
+    let mut tags = image_tags(snap);
+    let Some(pos) = tags.iter().position(|t| t.as_str() == tag) else {
+        return Err(BackendError::Failed(format!("No such image: {tag}")));
+    };
+    tags.remove(pos);
+    if tags.is_empty() {
+        state.remove(id);
+        return Ok(vec![BackendEvent::Removed(id.clone())]);
+    }
+    let Some(snap) = state.get_mut(id) else {
+        return Err(BackendError::NotFound(id.clone()));
+    };
+    set_detail(snap, "repo_tags", serde_json::json!(tags.clone()));
+    set_detail(snap, "tag", tags[0].clone().into());
+    snap.name = tags[0].clone();
+    Ok(vec![BackendEvent::Upsert(snap.clone())])
+}
+
+/// Deterministic 64-hex-digit stand-in for a content digest.
+fn fake_digest(seed: &str) -> String {
+    (0u64..4)
+        .map(|round| {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ round;
+            for b in seed.bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            format!("{h:016x}")
+        })
+        .collect()
+}
+
+fn pull_image(
+    backend: &BackendId,
+    state: &mut HashMap<ResourceId, ResourceSnapshot>,
+    cmd_id: CommandId,
+    reference: &str,
+) -> Result<Vec<BackendEvent>, BackendError> {
+    if reference.is_empty() || reference.chars().any(char::is_whitespace) {
+        return Err(BackendError::Failed(
+            "image reference must be non-empty and contain no whitespace".into(),
+        ));
+    }
+    let has_tag = reference
+        .rsplit_once(':')
+        .is_some_and(|(_, tag)| !tag.contains('/'));
+    let full = if has_tag {
+        reference.to_owned()
+    } else {
+        format!("{reference}:latest")
+    };
+    let (repo, tag) = full.rsplit_once(':').unwrap_or((full.as_str(), "latest"));
+    let repo_path = if repo.contains('/') {
+        repo.to_owned()
+    } else {
+        format!("library/{repo}")
+    };
+    let digest = fake_digest(&full);
+    let existing = state
+        .values()
+        .find(|s| s.id.kind == ResourceKind::Image && image_tags(s).contains(&full))
+        .map(|s| s.id.clone());
+    let mut out = format!(
+        "{tag}: Pulling from {repo_path}
+Digest: sha256:{digest}
+"
+    );
+    let snap = match existing {
+        Some(id) => {
+            out.push_str(&format!(
+                "Status: Image is up to date for {full}
+"
+            ));
+            state.get(&id).cloned().unwrap_or_else(|| ResourceSnapshot {
+                id,
+                parent: None,
+                name: full.clone(),
+                health: Health::Unknown,
+                labels: Default::default(),
+                detail: serde_json::Value::Null,
+            })
+        }
+        None => {
+            out.push_str(&format!(
+                "Status: Downloaded newer image for {full}
+"
+            ));
+            let key = format!("sha256:{}", &digest[..12]);
+            let size =
+                20_000_000 + u64::from_str_radix(&digest[..8], 16).unwrap_or(0) % 150_000_000;
+            let snap = ResourceSnapshot {
+                id: ResourceId::new(backend, ResourceKind::Image, &key),
+                parent: None,
+                name: full.clone(),
+                health: Health::Unknown,
+                labels: Default::default(),
+                detail: serde_json::json!({
+                    "tag": full,
+                    "repo_tags": [full],
+                    "repo_digests": [format!("{repo_path}@sha256:{digest}")],
+                    "size_bytes": size,
+                }),
+            };
+            state.insert(snap.id.clone(), snap.clone());
+            snap
+        }
+    };
+    Ok(vec![
+        BackendEvent::CommandOutput(cmd_id, out.into_bytes()),
+        BackendEvent::Upsert(snap),
+    ])
+}
+
+fn run_container(
+    backend: &BackendId,
+    state: &mut HashMap<ResourceId, ResourceSnapshot>,
+    cmd_id: CommandId,
+    spec: &RunSpec,
+) -> Result<Vec<BackendEvent>, BackendError> {
+    spec.validate().map_err(BackendError::Failed)?;
+    if let Some(name) = &spec.name
+        && state
+            .values()
+            .any(|s| s.id.kind == ResourceKind::Container && s.name == *name)
+    {
+        return Err(BackendError::Failed(format!(
+            "Conflict. The container name \"/{name}\" is already in use"
+        )));
+    }
+    let seed = format!(
+        "run:{}:{}:{}",
+        spec.image,
+        spec.name.as_deref().unwrap_or(""),
+        state.len()
+    );
+    let digest = fake_digest(&seed);
+    let name = spec
+        .name
+        .clone()
+        .unwrap_or_else(|| format!("run-{}", &digest[12..18]));
+    let ports: Vec<serde_json::Value> = spec
+        .ports
+        .iter()
+        .filter_map(|p| parse_port_spec(p).ok())
+        .filter_map(|m| {
+            let host = m.host?;
+            Some(serde_json::json!({
+                "host": m.ip.unwrap_or_else(|| "0.0.0.0".into()),
+                "host_port": host,
+                "container_port": m.container,
+                "proto": m.proto,
+            }))
+        })
+        .collect();
+    let mut detail = serde_json::json!({
+        "image": spec.image,
+        "ports": ports,
+        "network": "bridge",
+        "restart": spec.restart.clone().unwrap_or_else(|| "no".into()),
+        "status": "running",
+        "running": true,
+        "paused": false,
+        "restart_count": 0,
+        "oom_killed": false,
+        "started_at": jiff::Timestamp::now().to_string(),
+    });
+    if !spec.volumes.is_empty() {
+        detail["volumes"] = serde_json::json!(spec.volumes);
+    }
+    let snap = ResourceSnapshot {
+        id: ResourceId::new(backend, ResourceKind::Container, &digest[..12]),
+        parent: None,
+        name,
+        health: Health::Running,
+        labels: Default::default(),
+        detail,
+    };
+    state.insert(snap.id.clone(), snap.clone());
+    Ok(vec![
+        BackendEvent::CommandOutput(cmd_id, format!("{digest}\n").into_bytes()),
+        BackendEvent::Upsert(snap),
+    ])
+}
+
+fn create_volume(
+    backend: &BackendId,
+    state: &mut HashMap<ResourceId, ResourceSnapshot>,
+    spec: &VolumeSpec,
+) -> Result<Vec<BackendEvent>, BackendError> {
+    spec.validate().map_err(BackendError::Failed)?;
+    let id = ResourceId::new(backend, ResourceKind::Volume, &spec.name);
+    if state.contains_key(&id) {
+        return Err(BackendError::Failed(format!(
+            "volume {} already exists",
+            spec.name
+        )));
+    }
+    let snap = ResourceSnapshot {
+        id,
+        parent: None,
+        name: spec.name.clone(),
+        health: Health::Unknown,
+        labels: spec.labels.clone(),
+        detail: serde_json::json!({
+            "driver": spec.driver.clone().unwrap_or_else(|| "local".into()),
+            "mountpoint": format!("/var/lib/docker/volumes/{}/_data", spec.name),
+            "scope": "local",
+        }),
+    };
+    state.insert(snap.id.clone(), snap.clone());
+    Ok(vec![BackendEvent::Upsert(snap)])
+}
+
+fn create_network(
+    backend: &BackendId,
+    state: &mut HashMap<ResourceId, ResourceSnapshot>,
+    spec: &NetworkSpec,
+) -> Result<Vec<BackendEvent>, BackendError> {
+    spec.validate().map_err(BackendError::Failed)?;
+    if state
+        .values()
+        .any(|s| s.id.kind == ResourceKind::Network && s.name == spec.name)
+    {
+        return Err(BackendError::Failed(format!(
+            "network {} already exists",
+            spec.name
+        )));
+    }
+    let snap = ResourceSnapshot {
+        id: ResourceId::new(backend, ResourceKind::Network, &spec.name),
+        parent: None,
+        name: spec.name.clone(),
+        health: Health::Unknown,
+        labels: Default::default(),
+        detail: serde_json::json!({
+            "driver": spec.driver.clone().unwrap_or_else(|| "bridge".into()),
+            "scope": "local",
+            "internal": spec.internal,
+            "attachable": false,
+            "subnet": null,
+            "gateway": null,
+        }),
+    };
+    state.insert(snap.id.clone(), snap.clone());
+    Ok(vec![BackendEvent::Upsert(snap)])
+}
+
+fn connect_network(
+    backend: &BackendId,
+    state: &mut HashMap<ResourceId, ResourceSnapshot>,
+    network: &ResourceId,
+    container: &ResourceId,
+    connect: bool,
+) -> Result<Vec<BackendEvent>, BackendError> {
+    if network.kind != ResourceKind::Network || container.kind != ResourceKind::Container {
+        return Err(BackendError::Unsupported(
+            "connect and disconnect need a network and a container".into(),
+        ));
+    }
+    if network.backend != *backend || container.backend != *backend {
+        return Err(BackendError::NotFound(network.clone()));
+    }
+    let Some(net_name) = state.get(network).map(|s| s.name.clone()) else {
+        return Err(BackendError::NotFound(network.clone()));
+    };
+    let Some(cont) = state.get(container) else {
+        return Err(BackendError::NotFound(container.clone()));
+    };
+    let cont_name = cont.name.clone();
+    let mut nets = container_networks(cont);
+    let attached = nets.contains(&net_name);
+    if connect && attached {
+        return Err(BackendError::Failed(format!(
+            "container {cont_name} is already connected to network {net_name}"
+        )));
+    }
+    if !connect && !attached {
+        return Err(BackendError::Failed(format!(
+            "container {cont_name} is not connected to network {net_name}"
+        )));
+    }
+    if connect {
+        nets.push(net_name);
+    } else {
+        nets.retain(|n| *n != net_name);
+    }
+    nets.sort();
+    let Some(cont) = state.get_mut(container) else {
+        return Err(BackendError::NotFound(container.clone()));
+    };
+    set_detail(cont, "network", nets.join(", ").into());
+    Ok(vec![BackendEvent::Upsert(cont.clone())])
+}
+
+fn tally(cat: &mut DiskUsageCategory, size: u64, in_use: bool) {
+    cat.total += 1;
+    cat.size_bytes += size;
+    if in_use {
+        cat.active += 1;
+    } else {
+        cat.reclaimable_bytes += size;
+    }
+}
+
+fn fake_disk_usage(state: &HashMap<ResourceId, ResourceSnapshot>) -> DiskUsageReport {
+    let usage = container_usage(state);
+    let mut report = DiskUsageReport::default();
+    for snap in state.values() {
+        match snap.id.kind {
+            ResourceKind::Image => {
+                let size = snap
+                    .detail
+                    .get("size_bytes")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let in_use = image_tags(snap).iter().any(|t| usage.images.contains(t));
+                tally(&mut report.images, size, in_use);
+            }
+            ResourceKind::Container => {
+                tally(
+                    &mut report.containers,
+                    FAKE_CONTAINER_LAYER_BYTES,
+                    container_is_running(snap),
+                );
+            }
+            ResourceKind::Volume => {
+                let in_use = usage.volumes.contains(&snap.id.key);
+                tally(&mut report.volumes, FAKE_VOLUME_BYTES, in_use);
+            }
+            ResourceKind::Network => {
+                report.networks_total += 1;
+                if !usage.networks.contains(&snap.name) {
+                    report.networks_unused += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    report
+}
+
+fn human_bytes(n: u64) -> String {
+    const UNITS: [(u64, &str); 3] = [(1_000_000_000, "GB"), (1_000_000, "MB"), (1_000, "kB")];
+    for (scale, unit) in UNITS {
+        if n >= scale {
+            return format!("{:.1}{unit}", n as f64 / scale as f64);
+        }
+    }
+    format!("{n}B")
+}
+
+/// Removes stopped containers, unused images, volumes and networks, in that order.
+/// The fake keeps no build cache, so `build_cache` reports nothing.
+fn prune(
+    state: &mut HashMap<ResourceId, ResourceSnapshot>,
+    cmd_id: CommandId,
+    opts: PruneOpts,
+) -> Vec<BackendEvent> {
+    let mut events = Vec::new();
+    let mut report = PruneReport::default();
+    let mut output = String::new();
+    let mut reclaimed = 0u64;
+
+    if opts.containers {
+        let mut doomed: Vec<ResourceId> = state
+            .values()
+            .filter(|s| s.id.kind == ResourceKind::Container && !container_is_running(s))
+            .map(|s| s.id.clone())
+            .collect();
+        doomed.sort();
+        if !doomed.is_empty() {
+            output.push_str("Deleted Containers:\n");
+        }
+        for id in doomed {
+            state.remove(&id);
+            reclaimed += FAKE_CONTAINER_LAYER_BYTES;
+            report.containers += 1;
+            output.push_str(&format!("{}\n", id.key));
+            events.push(BackendEvent::Removed(id));
+        }
+    }
+
+    if opts.images {
+        let usage = container_usage(state);
+        let mut doomed: Vec<(ResourceId, u64)> = state
+            .values()
+            .filter(|s| s.id.kind == ResourceKind::Image)
+            .filter(|s| {
+                let tags = image_tags(s);
+                if opts.all_images {
+                    !tags.iter().any(|t| usage.images.contains(t))
+                } else {
+                    tags.is_empty()
+                }
+            })
+            .map(|s| {
+                let size = s
+                    .detail
+                    .get("size_bytes")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                (s.id.clone(), size)
+            })
+            .collect();
+        doomed.sort_by(|a, b| a.0.cmp(&b.0));
+        if !doomed.is_empty() {
+            output.push_str("Deleted Images:\n");
+        }
+        for (id, size) in doomed {
+            state.remove(&id);
+            reclaimed += size;
+            report.images += 1;
+            output.push_str(&format!("deleted: {}\n", id.key));
+            events.push(BackendEvent::Removed(id));
+        }
+    }
+
+    if opts.volumes {
+        let usage = container_usage(state);
+        let mut doomed: Vec<ResourceId> = state
+            .values()
+            .filter(|s| s.id.kind == ResourceKind::Volume && !usage.volumes.contains(&s.id.key))
+            .map(|s| s.id.clone())
+            .collect();
+        doomed.sort();
+        if !doomed.is_empty() {
+            output.push_str("Deleted Volumes:\n");
+        }
+        for id in doomed {
+            state.remove(&id);
+            reclaimed += FAKE_VOLUME_BYTES;
+            report.volumes += 1;
+            output.push_str(&format!("{}\n", id.key));
+            events.push(BackendEvent::Removed(id));
+        }
+    }
+
+    if opts.networks {
+        let usage = container_usage(state);
+        let mut doomed: Vec<ResourceId> = state
+            .values()
+            .filter(|s| {
+                s.id.kind == ResourceKind::Network
+                    && !PREDEFINED_NETWORKS.contains(&s.name.as_str())
+                    && !usage.networks.contains(&s.name)
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        doomed.sort();
+        if !doomed.is_empty() {
+            output.push_str("Deleted Networks:\n");
+        }
+        for id in doomed {
+            state.remove(&id);
+            report.networks += 1;
+            output.push_str(&format!("{}\n", id.key));
+            events.push(BackendEvent::Removed(id));
+        }
+    }
+
+    report.reclaimed_bytes = reclaimed;
+    output.push_str(&format!(
+        "Total reclaimed space: {}\n",
+        human_bytes(reclaimed)
+    ));
+    events.push(BackendEvent::CommandOutput(cmd_id, output.into_bytes()));
+    events.push(BackendEvent::Pruned(cmd_id, report));
+    events
 }
 
 #[async_trait]
@@ -2642,5 +3376,465 @@ mod tests {
             h.store.command_result(CommandId(2)),
             Some(Err(BackendError::NotFound(_)))
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn remove_resource_guards_in_use_resources_and_predefined_networks() {
+        let h = harness(FakeOptions::default()).await;
+        let postgres = rid(&docker(), ResourceKind::Container, "2536aed3907d");
+        let plain = RemoveOpts::default();
+        let forced = RemoveOpts {
+            force: true,
+            volumes: false,
+        };
+
+        h.send(
+            &docker(),
+            1,
+            Command::RemoveResource(postgres.clone(), plain),
+        )
+        .await;
+        assert!(matches!(
+            h.store.command_result(CommandId(1)),
+            Some(Err(BackendError::Failed(msg))) if msg.contains("stop it or use force")
+        ));
+        assert!(h.store.get(&postgres).is_some());
+
+        let web_image = rid(&docker(), ResourceKind::Image, "sha256:4f0b5e14d439");
+        h.send(
+            &docker(),
+            2,
+            Command::RemoveResource(web_image.clone(), plain),
+        )
+        .await;
+        assert!(matches!(
+            h.store.command_result(CommandId(2)),
+            Some(Err(BackendError::Failed(msg))) if msg.contains("in use by container dev-stack-web-1")
+        ));
+        assert!(h.store.get(&web_image).is_some());
+
+        let alpine = rid(&docker(), ResourceKind::Image, "sha256:d3dfed77bb64");
+        h.send(&docker(), 3, Command::RemoveResource(alpine.clone(), plain))
+            .await;
+        assert_eq!(h.store.command_result(CommandId(3)), Some(Ok(())));
+        assert!(h.store.get(&alpine).is_none());
+
+        // Volumes mounted by a container are refused, even with force, until it is gone.
+        let pgdata = rid(&docker(), ResourceKind::Volume, "dev-stack_pgdata");
+        h.send(&docker(), 4, Command::RemoveResource(pgdata.clone(), plain))
+            .await;
+        assert!(matches!(
+            h.store.command_result(CommandId(4)),
+            Some(Err(BackendError::Failed(msg))) if msg.contains("volume is in use")
+        ));
+        let buildcache = rid(&docker(), ResourceKind::Volume, "buildcache");
+        h.send(
+            &docker(),
+            5,
+            Command::RemoveResource(buildcache.clone(), plain),
+        )
+        .await;
+        assert_eq!(h.store.command_result(CommandId(5)), Some(Ok(())));
+
+        // Networks with endpoints are refused even with force; predefined ones always.
+        let network = rid(&docker(), ResourceKind::Network, "dev-stack_default");
+        h.send(
+            &docker(),
+            6,
+            Command::RemoveResource(network.clone(), forced),
+        )
+        .await;
+        assert!(matches!(
+            h.store.command_result(CommandId(6)),
+            Some(Err(BackendError::Failed(msg))) if msg.contains("active endpoints")
+        ));
+        let bridge = rid(&docker(), ResourceKind::Network, "bridge");
+        h.send(
+            &docker(),
+            7,
+            Command::RemoveResource(bridge.clone(), forced),
+        )
+        .await;
+        assert!(matches!(
+            h.store.command_result(CommandId(7)),
+            Some(Err(BackendError::Failed(msg))) if msg.contains("predefined network bridge")
+        ));
+
+        // Once the container is force-removed, its volume and network become free.
+        h.send(
+            &docker(),
+            8,
+            Command::RemoveResource(postgres.clone(), forced),
+        )
+        .await;
+        assert_eq!(h.store.command_result(CommandId(8)), Some(Ok(())));
+        assert!(h.store.get(&postgres).is_none());
+        h.send(&docker(), 9, Command::RemoveResource(pgdata.clone(), plain))
+            .await;
+        assert_eq!(h.store.command_result(CommandId(9)), Some(Ok(())));
+        assert!(h.store.get(&pgdata).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pause_and_unpause_track_running_state() {
+        let h = harness(FakeOptions::default()).await;
+        let web = rid(&docker(), ResourceKind::Container, "a1b0579e9739");
+        h.send(&docker(), 1, Command::Pause(web.clone())).await;
+        assert_eq!(h.store.command_result(CommandId(1)), Some(Ok(())));
+        let snap = h.store.get(&web).unwrap();
+        assert_eq!(snap.detail["status"], "paused");
+        assert_eq!(snap.detail["paused"], true);
+
+        h.send(&docker(), 2, Command::Pause(web.clone())).await;
+        assert!(matches!(
+            h.store.command_result(CommandId(2)),
+            Some(Err(BackendError::Failed(_)))
+        ));
+
+        h.send(&docker(), 3, Command::Unpause(web.clone())).await;
+        assert_eq!(h.store.command_result(CommandId(3)), Some(Ok(())));
+        assert_eq!(h.store.get(&web).unwrap().detail["status"], "running");
+        h.send(&docker(), 4, Command::Unpause(web.clone())).await;
+        assert!(matches!(
+            h.store.command_result(CommandId(4)),
+            Some(Err(BackendError::Failed(_)))
+        ));
+
+        let redis = rid(&docker(), ResourceKind::Container, "adef13485ae5");
+        h.send(&docker(), 5, Command::Pause(redis)).await;
+        assert!(matches!(
+            h.store.command_result(CommandId(5)),
+            Some(Err(BackendError::Failed(msg))) if msg.contains("not running")
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pull_image_streams_progress_and_reuses_existing_tags() {
+        let h = harness(FakeOptions::default()).await;
+        h.store.watch_command_output(CommandId(1));
+        h.send(&docker(), 1, Command::PullImage("nginx".into()))
+            .await;
+        assert_eq!(h.store.command_result(CommandId(1)), Some(Ok(())));
+        let out = String::from_utf8(h.store.take_command_output(CommandId(1)).unwrap()).unwrap();
+        assert!(out.contains("latest: Pulling from library/nginx"));
+        assert!(out.contains("Digest: sha256:"));
+        assert!(out.contains("Status: Downloaded newer image for nginx:latest"));
+
+        let before = h.store.by_kind(&docker(), ResourceKind::Image).len();
+        let images = h.store.by_kind(&docker(), ResourceKind::Image);
+        let nginx = images
+            .iter()
+            .find(|id| h.store.get(id).unwrap().name == "nginx:latest")
+            .expect("pulled image is in the store")
+            .clone();
+        assert_eq!(
+            h.store.get(&nginx).unwrap().detail["repo_tags"][0],
+            "nginx:latest"
+        );
+
+        h.store.watch_command_output(CommandId(2));
+        h.send(&docker(), 2, Command::PullImage("nginx:latest".into()))
+            .await;
+        let out = String::from_utf8(h.store.take_command_output(CommandId(2)).unwrap()).unwrap();
+        assert!(out.contains("Status: Image is up to date for nginx:latest"));
+        assert_eq!(
+            h.store.by_kind(&docker(), ResourceKind::Image).len(),
+            before
+        );
+
+        h.send(&docker(), 3, Command::PullImage("  ".into())).await;
+        assert!(matches!(
+            h.store.command_result(CommandId(3)),
+            Some(Err(BackendError::Failed(_)))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_container_creates_running_container_and_rejects_duplicates() {
+        let h = harness(FakeOptions::default()).await;
+        let spec = RunSpec {
+            image: "nginx:1.27".into(),
+            name: Some("web-test".into()),
+            ports: vec!["8080:80".into(), "9000".into()],
+            env: vec!["API_TOKEN=SECRET".into()],
+            volumes: vec!["data:/data".into()],
+            restart: Some("unless-stopped".into()),
+            command: vec![],
+        };
+        h.send(&docker(), 1, Command::RunContainer(spec.clone()))
+            .await;
+        assert_eq!(h.store.command_result(CommandId(1)), Some(Ok(())));
+        let web = h
+            .store
+            .by_kind(&docker(), ResourceKind::Container)
+            .into_iter()
+            .find(|id| h.store.get(id).unwrap().name == "web-test")
+            .expect("container is created");
+        let snap = h.store.get(&web).unwrap();
+        assert_eq!(snap.parent, None);
+        assert_eq!(snap.health, Health::Running);
+        assert_eq!(snap.detail["image"], "nginx:1.27");
+        assert_eq!(snap.detail["running"], true);
+        assert_eq!(snap.detail["ports"].as_array().unwrap().len(), 1);
+        assert_eq!(snap.detail["ports"][0]["host_port"], 8080);
+        assert_eq!(snap.detail["volumes"][0], "data:/data");
+
+        h.send(&docker(), 2, Command::RunContainer(spec)).await;
+        assert!(matches!(
+            h.store.command_result(CommandId(2)),
+            Some(Err(BackendError::Failed(msg))) if msg.contains("already in use")
+        ));
+        let invalid = RunSpec {
+            image: "alpine".into(),
+            name: None,
+            ports: vec!["0:80".into()],
+            env: vec![],
+            volumes: vec![],
+            restart: None,
+            command: vec![],
+        };
+        h.send(&docker(), 3, Command::RunContainer(invalid)).await;
+        assert!(matches!(
+            h.store.command_result(CommandId(3)),
+            Some(Err(BackendError::Failed(_)))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn volumes_networks_and_attachments_follow_their_rules() {
+        let h = harness(FakeOptions::default()).await;
+        let volume = |name: &str| VolumeSpec {
+            name: name.into(),
+            driver: None,
+            labels: Default::default(),
+        };
+        h.send(&docker(), 1, Command::CreateVolume(volume("scratch")))
+            .await;
+        assert_eq!(h.store.command_result(CommandId(1)), Some(Ok(())));
+        h.send(&docker(), 2, Command::CreateVolume(volume("scratch")))
+            .await;
+        assert!(matches!(
+            h.store.command_result(CommandId(2)),
+            Some(Err(BackendError::Failed(_)))
+        ));
+        h.send(&docker(), 3, Command::CreateVolume(volume("bad name")))
+            .await;
+        assert!(matches!(
+            h.store.command_result(CommandId(3)),
+            Some(Err(BackendError::Failed(_)))
+        ));
+
+        let front_spec = NetworkSpec {
+            name: "front".into(),
+            driver: None,
+            internal: true,
+        };
+        h.send(&docker(), 4, Command::CreateNetwork(front_spec.clone()))
+            .await;
+        assert_eq!(h.store.command_result(CommandId(4)), Some(Ok(())));
+        h.send(&docker(), 5, Command::CreateNetwork(front_spec))
+            .await;
+        assert!(matches!(
+            h.store.command_result(CommandId(5)),
+            Some(Err(BackendError::Failed(_)))
+        ));
+        let dup_fixture = NetworkSpec {
+            name: "bridge".into(),
+            driver: None,
+            internal: false,
+        };
+        h.send(&docker(), 6, Command::CreateNetwork(dup_fixture))
+            .await;
+        assert!(matches!(
+            h.store.command_result(CommandId(6)),
+            Some(Err(BackendError::Failed(_)))
+        ));
+
+        let front = rid(&docker(), ResourceKind::Network, "front");
+        let web = rid(&docker(), ResourceKind::Container, "a1b0579e9739");
+        h.send(
+            &docker(),
+            7,
+            Command::ConnectNetwork(front.clone(), web.clone()),
+        )
+        .await;
+        assert_eq!(h.store.command_result(CommandId(7)), Some(Ok(())));
+        assert_eq!(
+            h.store.get(&web).unwrap().detail["network"],
+            "dev-stack_default, front"
+        );
+        h.send(
+            &docker(),
+            8,
+            Command::ConnectNetwork(front.clone(), web.clone()),
+        )
+        .await;
+        assert!(matches!(
+            h.store.command_result(CommandId(8)),
+            Some(Err(BackendError::Failed(_)))
+        ));
+
+        h.send(
+            &docker(),
+            9,
+            Command::RemoveResource(
+                front.clone(),
+                RemoveOpts {
+                    force: true,
+                    volumes: false,
+                },
+            ),
+        )
+        .await;
+        assert!(matches!(
+            h.store.command_result(CommandId(9)),
+            Some(Err(BackendError::Failed(msg))) if msg.contains("active endpoints")
+        ));
+
+        h.send(
+            &docker(),
+            10,
+            Command::DisconnectNetwork(front.clone(), web.clone()),
+        )
+        .await;
+        assert_eq!(h.store.command_result(CommandId(10)), Some(Ok(())));
+        assert_eq!(
+            h.store.get(&web).unwrap().detail["network"],
+            "dev-stack_default"
+        );
+        h.send(
+            &docker(),
+            11,
+            Command::DisconnectNetwork(front.clone(), web.clone()),
+        )
+        .await;
+        assert!(matches!(
+            h.store.command_result(CommandId(11)),
+            Some(Err(BackendError::Failed(_)))
+        ));
+        h.send(
+            &docker(),
+            12,
+            Command::RemoveResource(front.clone(), RemoveOpts::default()),
+        )
+        .await;
+        assert_eq!(h.store.command_result(CommandId(12)), Some(Ok(())));
+        assert!(h.store.get(&front).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn untag_image_removes_its_only_tag() {
+        let h = harness(FakeOptions::default()).await;
+        let alpine = rid(&docker(), ResourceKind::Image, "sha256:d3dfed77bb64");
+        h.send(
+            &docker(),
+            1,
+            Command::UntagImage(alpine.clone(), "missing:tag".into()),
+        )
+        .await;
+        assert!(matches!(
+            h.store.command_result(CommandId(1)),
+            Some(Err(BackendError::Failed(_)))
+        ));
+        assert!(h.store.get(&alpine).is_some());
+        h.send(
+            &docker(),
+            2,
+            Command::UntagImage(alpine.clone(), "alpine:3.20".into()),
+        )
+        .await;
+        assert_eq!(h.store.command_result(CommandId(2)), Some(Ok(())));
+        assert!(h.store.get(&alpine).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disk_usage_and_prune_reclaim_unused_resources() {
+        let h = harness(FakeOptions::default()).await;
+        h.store.watch_disk_usage(CommandId(1));
+        h.send(&docker(), 1, Command::DiskUsage).await;
+        let report = h.store.take_disk_usage(CommandId(1)).unwrap();
+        assert_eq!(report.images.total, 6);
+        assert_eq!(report.images.active, 5);
+        assert_eq!(report.images.reclaimable_bytes, 145_752_064);
+        assert_eq!(report.containers.total, 5);
+        assert_eq!(report.volumes.total, 3);
+        assert_eq!(report.volumes.active, 1);
+        assert_eq!(report.volumes.reclaimable_bytes, 64_000_000);
+        assert_eq!(report.networks_total, 2);
+        assert_eq!(report.networks_unused, 1);
+
+        h.store.watch_prune(CommandId(2));
+        h.store.watch_command_output(CommandId(2));
+        let containers_and_volumes = PruneOpts {
+            containers: true,
+            volumes: true,
+            networks: true,
+            ..PruneOpts::default()
+        };
+        h.send(&docker(), 2, Command::Prune(containers_and_volumes))
+            .await;
+        assert_eq!(h.store.command_result(CommandId(2)), Some(Ok(())));
+        let pruned = h.store.take_prune(CommandId(2)).unwrap();
+        assert_eq!(pruned.containers, 1, "only the exited redis container");
+        assert_eq!(pruned.volumes, 2, "redis-data and buildcache, not pgdata");
+        assert_eq!(
+            pruned.networks, 0,
+            "bridge is predefined, default is in use"
+        );
+        assert_eq!(pruned.reclaimed_bytes, 72_000_000);
+        let out = String::from_utf8(h.store.take_command_output(CommandId(2)).unwrap()).unwrap();
+        assert!(out.contains("Deleted Containers:"));
+        assert!(out.contains("Total reclaimed space: 72.0MB"));
+        assert!(
+            h.store
+                .get(&rid(&docker(), ResourceKind::Container, "adef13485ae5"))
+                .is_none()
+        );
+        assert!(
+            h.store
+                .get(&rid(&docker(), ResourceKind::Volume, "buildcache"))
+                .is_none()
+        );
+        assert!(
+            h.store
+                .get(&rid(&docker(), ResourceKind::Volume, "dev-stack_pgdata"))
+                .is_some()
+        );
+
+        h.store.watch_prune(CommandId(3));
+        h.send(
+            &docker(),
+            3,
+            Command::Prune(PruneOpts {
+                images: true,
+                ..PruneOpts::default()
+            }),
+        )
+        .await;
+        assert_eq!(h.store.take_prune(CommandId(3)).unwrap().images, 0);
+
+        h.store.watch_prune(CommandId(4));
+        h.send(
+            &docker(),
+            4,
+            Command::Prune(PruneOpts {
+                images: true,
+                all_images: true,
+                ..PruneOpts::default()
+            }),
+        )
+        .await;
+        // alpine:3.20 is unused from the start; redis:7.4 became unused once its container was pruned.
+        assert_eq!(h.store.take_prune(CommandId(4)).unwrap().images, 2);
+        assert!(
+            h.store
+                .get(&rid(&docker(), ResourceKind::Image, "sha256:c6c54bbcd898"))
+                .is_none()
+        );
+        assert!(
+            h.store
+                .get(&rid(&docker(), ResourceKind::Image, "sha256:d3dfed77bb64"))
+                .is_none()
+        );
     }
 }

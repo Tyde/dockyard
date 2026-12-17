@@ -12,8 +12,8 @@ use parking_lot::RwLock;
 use tokio::sync::{broadcast, mpsc};
 
 use crate::event::{
-    BackendError, BackendEvent, ComposeFile, ConnState, ContainerFilesResponse, LifecycleEvent,
-    LogLine, ResourceSnapshot, StatsSample,
+    BackendError, BackendEvent, ComposeFile, ConnState, ContainerFilesResponse, DiskUsageReport,
+    LifecycleEvent, LogLine, PruneReport, ResourceSnapshot, StatsSample,
 };
 use crate::health::HealthClass;
 use crate::ids::{BackendId, CommandId, ExecSessionId, ResourceId, ResourceKind};
@@ -85,6 +85,10 @@ struct Inner {
     watched_container_files: HashSet<CommandId>,
     container_packages: HashMap<CommandId, ContainerPackageInventory>,
     watched_container_packages: HashSet<CommandId>,
+    disk_usage: HashMap<CommandId, DiskUsageReport>,
+    watched_disk_usage: HashSet<CommandId>,
+    prune: HashMap<CommandId, PruneReport>,
+    watched_prune: HashSet<CommandId>,
     command_output: HashMap<CommandId, Vec<u8>>,
     exec: HashMap<ExecSessionId, ExecBatch>,
     resources: HashMap<ResourceId, ResourceSnapshot>,
@@ -364,6 +368,16 @@ impl Store {
                         g.container_packages.insert(id, inv);
                     }
                 }
+                BackendEvent::DiskUsage(id, report) => {
+                    if g.watched_disk_usage.contains(&id) {
+                        g.disk_usage.insert(id, report);
+                    }
+                }
+                BackendEvent::Pruned(id, report) => {
+                    if g.watched_prune.contains(&id) {
+                        g.prune.insert(id, report);
+                    }
+                }
                 BackendEvent::CommandOutput(id, bytes) => {
                     if let Some(buf) = g.command_output.get_mut(&id)
                         && !bytes.is_empty()
@@ -479,6 +493,10 @@ impl Store {
             g.watched_container_files.clear();
             g.container_packages.clear();
             g.watched_container_packages.clear();
+            g.disk_usage.clear();
+            g.watched_disk_usage.clear();
+            g.prune.clear();
+            g.watched_prune.clear();
             g.command_output.clear();
             g.exec.clear();
             g.version += 1;
@@ -623,6 +641,48 @@ impl Store {
         let mut inner = self.inner.write();
         inner.watched_container_packages.remove(&id);
         inner.container_packages.remove(&id);
+    }
+
+    /// Register a per-command inbox before dispatching a disk usage query.
+    pub fn watch_disk_usage(&self, id: CommandId) {
+        let mut inner = self.inner.write();
+        inner.disk_usage.remove(&id);
+        inner.watched_disk_usage.insert(id);
+    }
+
+    /// Consume and return the disk usage report buffered for `id`, if any.
+    pub fn take_disk_usage(&self, id: CommandId) -> Option<DiskUsageReport> {
+        let mut inner = self.inner.write();
+        inner.watched_disk_usage.remove(&id);
+        inner.disk_usage.remove(&id)
+    }
+
+    /// Discard a watched disk usage inbox without consuming its report.
+    pub fn forget_disk_usage(&self, id: CommandId) {
+        let mut inner = self.inner.write();
+        inner.watched_disk_usage.remove(&id);
+        inner.disk_usage.remove(&id);
+    }
+
+    /// Register a per-command inbox before dispatching a prune.
+    pub fn watch_prune(&self, id: CommandId) {
+        let mut inner = self.inner.write();
+        inner.prune.remove(&id);
+        inner.watched_prune.insert(id);
+    }
+
+    /// Consume and return the prune report buffered for `id`, if any.
+    pub fn take_prune(&self, id: CommandId) -> Option<PruneReport> {
+        let mut inner = self.inner.write();
+        inner.watched_prune.remove(&id);
+        inner.prune.remove(&id)
+    }
+
+    /// Discard a watched prune inbox without consuming its report.
+    pub fn forget_prune(&self, id: CommandId) {
+        let mut inner = self.inner.write();
+        inner.watched_prune.remove(&id);
+        inner.prune.remove(&id);
     }
 
     /// Register a per-command output buffer before dispatching a command so live output is retained.
@@ -1618,5 +1678,68 @@ mod lifecycle_tests {
         s.apply(BackendEvent::ContainerPackages(CommandId(4), inv));
         s.clear_backend(&bid());
         assert!(s.take_container_packages(CommandId(4)).is_none());
+    }
+
+    #[test]
+    fn disk_usage_inbox_watches_takes_forgets_and_clears() {
+        let s = Store::new(StoreConfig::default());
+        let report = DiskUsageReport {
+            networks_total: 2,
+            ..DiskUsageReport::default()
+        };
+
+        // Unwatched reports are dropped.
+        s.apply(BackendEvent::DiskUsage(CommandId(1), report.clone()));
+        assert!(s.take_disk_usage(CommandId(1)).is_none());
+
+        // Watched report is retained without emitting a StoreChange.
+        let mut rx = s.subscribe();
+        s.watch_disk_usage(CommandId(2));
+        s.apply(BackendEvent::DiskUsage(CommandId(2), report.clone()));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(s.take_disk_usage(CommandId(2)), Some(report.clone()));
+        assert!(s.take_disk_usage(CommandId(2)).is_none());
+
+        // Forget discards any buffered report.
+        s.watch_disk_usage(CommandId(3));
+        s.apply(BackendEvent::DiskUsage(CommandId(3), report.clone()));
+        s.forget_disk_usage(CommandId(3));
+        assert!(s.take_disk_usage(CommandId(3)).is_none());
+
+        // clear_backend clears pending inboxes.
+        s.watch_disk_usage(CommandId(4));
+        s.apply(BackendEvent::DiskUsage(CommandId(4), report));
+        s.clear_backend(&bid());
+        assert!(s.take_disk_usage(CommandId(4)).is_none());
+    }
+
+    #[test]
+    fn prune_inbox_watches_takes_forgets_and_clears() {
+        let s = Store::new(StoreConfig::default());
+        let report = PruneReport {
+            containers: 1,
+            reclaimed_bytes: 4096,
+            ..PruneReport::default()
+        };
+
+        s.apply(BackendEvent::Pruned(CommandId(1), report));
+        assert!(s.take_prune(CommandId(1)).is_none());
+
+        let mut rx = s.subscribe();
+        s.watch_prune(CommandId(2));
+        s.apply(BackendEvent::Pruned(CommandId(2), report));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(s.take_prune(CommandId(2)), Some(report));
+        assert!(s.take_prune(CommandId(2)).is_none());
+
+        s.watch_prune(CommandId(3));
+        s.apply(BackendEvent::Pruned(CommandId(3), report));
+        s.forget_prune(CommandId(3));
+        assert!(s.take_prune(CommandId(3)).is_none());
+
+        s.watch_prune(CommandId(4));
+        s.apply(BackendEvent::Pruned(CommandId(4), report));
+        s.clear_backend(&bid());
+        assert!(s.take_prune(CommandId(4)).is_none());
     }
 }

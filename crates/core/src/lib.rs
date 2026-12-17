@@ -20,8 +20,9 @@ pub mod store;
 
 pub use backend::Backend;
 pub use command::{
-    Command, CommandEnvelope, ComposeWrite, ExecOpts, LogOpts, ManifestRef, ProjectRef,
-    RemoteComposeAction, RemoteStackFile, RemoteStackSpec,
+    Command, CommandEnvelope, ComposeWrite, ExecOpts, LogOpts, ManifestRef, NetworkSpec,
+    ProjectRef, PruneOpts, RemoteComposeAction, RemoteStackFile, RemoteStackSpec, RemoveOpts,
+    RunSpec, VolumeSpec,
 };
 pub use connection::{
     ConnectionProfile, ConnectionSource, ConnectionTestResult, SavedConnections,
@@ -32,8 +33,9 @@ pub use connection::{
 };
 pub use event::{
     BackendError, BackendEvent, ComposeFile, ConnState, ContainerEntry, ContainerEntryKind,
-    ContainerFile, ContainerFilesResponse, ContainerListing, EventSink, LifecycleEvent,
-    LifecycleKind, LogLevel, LogLine, LogStream, ResourceSnapshot, SinkClosed, StatsSample,
+    ContainerFile, ContainerFilesResponse, ContainerListing, DiskUsageCategory, DiskUsageReport,
+    EventSink, LifecycleEvent, LifecycleKind, LogLevel, LogLine, LogStream, PruneReport,
+    ResourceSnapshot, SinkClosed, StatsSample,
 };
 pub use fake::{FakeBackend, FakeError, FakeOptions};
 pub use health::{Health, HealthClass};

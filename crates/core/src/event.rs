@@ -194,6 +194,40 @@ pub enum ContainerFilesResponse {
     File(ContainerFile),
 }
 
+/// Size and reclaimable space of one resource class in a `DiskUsageReport`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiskUsageCategory {
+    pub total: u32,
+    pub active: u32,
+    pub size_bytes: u64,
+    pub reclaimable_bytes: u64,
+}
+
+/// Engine disk usage, as reported by `docker system df`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiskUsageReport {
+    pub images: DiskUsageCategory,
+    pub containers: DiskUsageCategory,
+    pub volumes: DiskUsageCategory,
+    pub build_cache: DiskUsageCategory,
+    pub networks_total: u32,
+    pub networks_unused: u32,
+}
+
+/// Counts of what a prune removed, plus the bytes reclaimed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PruneReport {
+    pub containers: u32,
+    pub images: u32,
+    pub volumes: u32,
+    pub networks: u32,
+    pub build_cache: u32,
+    pub reclaimed_bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum BackendEvent {
@@ -212,6 +246,8 @@ pub enum BackendEvent {
     /// Ordered TTY bytes. Always use EventSink::send, including for partial UTF-8.
     ExecOutput(ExecSessionId, Vec<u8>),
     ExecClosed(ExecSessionId, Result<(), BackendError>),
+    DiskUsage(CommandId, DiskUsageReport),
+    Pruned(CommandId, PruneReport),
 }
 
 /// The receiving end of the event channel was dropped.
@@ -538,5 +574,41 @@ mod tests {
         );
         let json = serde_json::to_string(&ev).unwrap();
         assert_eq!(serde_json::from_str::<BackendEvent>(&json).unwrap(), ev);
+    }
+
+    #[test]
+    fn disk_usage_and_prune_events_roundtrip() {
+        let report = DiskUsageReport {
+            images: DiskUsageCategory {
+                total: 6,
+                active: 4,
+                size_bytes: 1_000,
+                reclaimable_bytes: 200,
+            },
+            networks_total: 3,
+            networks_unused: 1,
+            ..DiskUsageReport::default()
+        };
+        let evs = [
+            BackendEvent::DiskUsage(CommandId(3), report),
+            BackendEvent::Pruned(
+                CommandId(4),
+                PruneReport {
+                    containers: 1,
+                    images: 2,
+                    volumes: 0,
+                    networks: 1,
+                    build_cache: 0,
+                    reclaimed_bytes: 12_300_000,
+                },
+            ),
+        ];
+        for ev in evs {
+            let json = serde_json::to_string(&ev).unwrap();
+            assert_eq!(serde_json::from_str::<BackendEvent>(&json).unwrap(), ev);
+        }
+        let partial: PruneReport = serde_json::from_str(r#"{"containers":2}"#).unwrap();
+        assert_eq!(partial.containers, 2);
+        assert_eq!(partial.reclaimed_bytes, 0);
     }
 }
