@@ -28,6 +28,7 @@ mod security;
 mod settings_modal;
 mod shell;
 mod stacks;
+mod switcher;
 mod terminal;
 pub mod theme;
 mod tree;

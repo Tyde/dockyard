@@ -13,6 +13,9 @@ pub(super) struct Overlay<'a> {
     pub(super) decorations: &'a Decorations,
     pub(super) current: usize,
     pub(super) hovered_range: Option<Range<usize>>,
+    /// Find matches to paint, and the index of the current one.
+    pub(super) matches: &'a [Range<usize>],
+    pub(super) current_match: Option<usize>,
 }
 
 #[derive(Default)]
@@ -141,6 +144,43 @@ impl canvas::Program<Message> for Overlay<'_> {
                 Size::new((bounds.width - (GUTTER - u)).max(0.0), ROW),
                 iced::Color::from_rgba(0.60, 0.67, 0.85, 0.065),
             );
+        }
+
+        // Find matches. Translucent, because this layer paints above the text.
+        if !self.matches.is_empty() {
+            let mut starts = Vec::with_capacity(lines.len());
+            let mut offset = 0;
+            for line in &lines {
+                starts.push(offset);
+                offset += line.len() + 1;
+            }
+            for (index, range) in self.matches.iter().enumerate() {
+                let fill = if self.current_match == Some(index) {
+                    T.bg.search_match_current
+                } else {
+                    T.bg.search_match
+                };
+                let mut line = starts
+                    .partition_point(|start| *start <= range.start)
+                    .saturating_sub(1);
+                while line < lines.len() && starts[line] < range.end {
+                    let line_start = starts[line];
+                    let line_end = line_start + lines[line].len();
+                    let from = range.start.max(line_start);
+                    let to = range.end.min(line_end);
+                    if from < to {
+                        let x1 =
+                            GUTTER + self.source[line_start..from].chars().count() as f32 * CELL;
+                        let x2 = GUTTER + self.source[line_start..to].chars().count() as f32 * CELL;
+                        frame.fill_rectangle(
+                            Point::new(x1, PAD + line as f32 * ROW + 1.0),
+                            Size::new((x2 - x1).max(0.0), ROW - 2.0),
+                            color(fill),
+                        );
+                    }
+                    line += 1;
+                }
+            }
         }
 
         // Subtle JetBrains-style hover highlight under the active hovered token.
@@ -440,6 +480,8 @@ mod tests {
             decorations: &decorations,
             current: 0,
             hovered_range: None,
+            matches: &[],
+            current_match: None,
         };
         let bounds = Rectangle {
             x: 100.,
@@ -475,6 +517,8 @@ mod tests {
             decorations: &decorations,
             current: 0,
             hovered_range: None,
+            matches: &[],
+            current_match: None,
         };
         let bounds = Rectangle {
             x: 0.0,
@@ -535,6 +579,8 @@ mod tests {
             decorations: &decorations,
             current: 0,
             hovered_range: None,
+            matches: &[],
+            current_match: None,
         };
         let (msg, _, _) = first
             .update(&mut state, &move_event, bounds, cursor)
@@ -555,6 +601,8 @@ mod tests {
             decorations: &decorations,
             current: 0,
             hovered_range: None,
+            matches: &[],
+            current_match: None,
         };
         let (msg, _, _) = second
             .update(&mut state, &move_event, bounds, cursor)

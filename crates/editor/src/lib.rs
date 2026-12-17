@@ -1,6 +1,7 @@
 //! Document history and syntax analysis, independent of the window toolkit.
 mod env;
 mod extensions;
+pub mod find;
 mod history;
 mod hover;
 pub mod lsp;

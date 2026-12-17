@@ -1,5 +1,6 @@
 //! The native editor owns shaping, selection, clipboard and viewport state per tab.
 mod drop_zone;
+pub(crate) mod find;
 mod hover;
 mod overlay;
 pub(crate) mod splits;
@@ -134,6 +135,8 @@ struct Tab {
     show_diff: bool,
     show_resolved: bool,
     resolved: Option<ResolvedCache>,
+    /// Bumped whenever `source` changes, so find matches know when to recompute.
+    revision: u64,
 }
 
 impl Tab {
@@ -154,6 +157,7 @@ impl Tab {
             show_diff: false,
             show_resolved: false,
             resolved: None,
+            revision: 0,
             syntax,
             source,
         }
@@ -195,6 +199,28 @@ impl Tab {
         self.mappings = self.syntax.mappings(&source);
         self.source = source;
         self.problem = 0;
+        self.revision += 1;
+    }
+
+    /// Replaces the whole document as a single undo step (used by Replace All).
+    fn replace_source(&mut self, source: String) {
+        let cursor = self.content.cursor();
+        if self.history.record(&source, cursor) {
+            self.content = text_editor::Content::with_text(&source);
+            self.content.move_to(cursor);
+            self.reparse(source);
+        }
+    }
+
+    /// Selects `range` (byte offsets) with the caret at its end.
+    fn select_bytes(&mut self, range: Range<usize>) {
+        let start = find::position_at(&self.source, range.start);
+        let end = find::position_at(&self.source, range.end);
+        let selection = (range.start != range.end).then_some(start);
+        self.content.move_to(text_editor::Cursor {
+            position: end,
+            selection,
+        });
     }
 
     fn replace(&mut self, range: Range<usize>, replacement: &str) {
@@ -320,10 +346,12 @@ pub struct Editor {
     tags_panel: Option<tags::TagsPanel>,
     read_only: bool,
     external_tabs: bool,
+    find: find::State,
 }
 
 #[derive(Clone, Debug)]
 pub enum Message {
+    Find(find::Msg),
     Layout(splits::Event<usize>),
     InPane(Pane, Box<Message>),
     BackgroundScroll(usize, operation::AbsoluteOffset),
@@ -441,6 +469,7 @@ impl Editor {
             tags_panel: None,
             read_only: false,
             external_tabs: false,
+            find: Default::default(),
         }
     }
 
@@ -475,6 +504,7 @@ impl Editor {
             tags_panel: None,
             read_only: false,
             external_tabs: false,
+            find: Default::default(),
         }
     }
 
@@ -504,6 +534,7 @@ impl Editor {
             tags_panel: None,
             read_only: false,
             external_tabs: true,
+            find: Default::default(),
         }
     }
 
@@ -1271,6 +1302,20 @@ impl Editor {
         store: &Store,
         backend: &BackendId,
     ) -> Task<Message> {
+        let task = self.update_message(message, store, backend);
+        self.sync_find();
+        task
+    }
+
+    fn update_message(
+        &mut self,
+        message: Message,
+        store: &Store,
+        backend: &BackendId,
+    ) -> Task<Message> {
+        if let Message::Find(msg) = message {
+            return self.update_find(msg);
+        }
         match message {
             Message::Layout(event) => {
                 let alternate = if let splits::Event::Split(_, key, _) = event {
@@ -1728,7 +1773,8 @@ impl Editor {
             | Message::ImageTagsVariant(_)
             | Message::ImageTagsRefresh
             | Message::ImageTagsApply(_)
-            | Message::ImageTagsCopy(_) => {}
+            | Message::ImageTagsCopy(_)
+            | Message::Find(_) => {}
         }
         let changed = old != tab.spans;
         let task = if changed || cursor != tab.content.cursor() {
@@ -1952,6 +1998,7 @@ impl Editor {
             column![tabs, h_divider()].into()
         };
         let read_only = self.read_only;
+        let highlights = self.find_highlights(selected, focused);
         let hover_open = focused && self.hover.is_open();
         let hovered_range = focused
             .then(|| self.hover.highlighted_range(selected))
@@ -2014,12 +2061,15 @@ impl Editor {
                 })
                 .on_action(Message::Action);
             let doc_key = (self.id, selected);
+            let no_matches: &[Range<usize>] = &[];
             let layer = canvas(overlay::Overlay {
                 doc_key,
                 source: &tab.source,
                 decorations: &tab.decorations,
                 current: tab.content.cursor().position.line,
                 hovered_range: hovered_range.clone(),
+                matches: highlights.map_or(no_matches, |(matches, _)| matches),
+                current_match: highlights.map(|(_, current)| current),
             })
             .width(Fill)
             .height(Fill);
@@ -2110,13 +2160,18 @@ impl Editor {
         } else if tab.show_resolved {
             column![tabs, resolved_view(tab, &self.env)]
         } else {
-            let mut code_body = column![
-                tabs,
+            let mut code_body = column![tabs];
+            if focused && self.find.open {
+                code_body = code_body
+                    .push(find::bar(&self.find, self.read_only).map(Message::Find))
+                    .push(h_divider());
+            }
+            let mut code_body = code_body.push(
                 container(editor)
                     .height(Fill)
                     .width(Fill)
-                    .style(|_| container::Style::default().background(color(T.bg.editor)))
-            ];
+                    .style(|_| container::Style::default().background(color(T.bg.editor))),
+            );
             if completing {
                 code_body = code_body.push(h_divider()).push(self.yaml.choices());
             } else if let Some(d) = diagnostics.get(tab.problem) {
@@ -2647,6 +2702,8 @@ fn resolved_view<'a>(tab: &'a Tab, env: &'a dockyard_editor::EnvMap) -> Element<
             decorations: &EMPTY_DECORATIONS,
             current: usize::MAX,
             hovered_range: None,
+            matches: &[],
+            current_match: None,
         })
         .width(Fill)
         .height(Fill);

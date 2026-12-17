@@ -310,6 +310,11 @@ impl Preview {
         Some(task.map(move |m| Message::Editor(request, m)))
     }
 
+    pub fn find_open(&self) -> bool {
+        self.current_editor()
+            .is_some_and(|(_, editor)| editor.find_open())
+    }
+
     pub fn hover_open(&self) -> bool {
         self.current()
             .and_then(|p| p.editor.as_ref())

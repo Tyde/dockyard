@@ -4,8 +4,8 @@ use crate::{
     T, color, compose, compose_output, connections, diagnostics, editor, files, font_ui_medium,
     font_ui_semibold, ghost_button_style, h_divider, host_terminal, image_actions, inspector,
     lifecycle, logs, menu, prefs, primary_button_style, problems, remote, resources, search,
-    secondary_button_style, security, settings_modal, stacks, terminal, tooltip_box, tree,
-    v_divider,
+    secondary_button_style, security, settings_modal, stacks, switcher, terminal, tooltip_box,
+    tree, v_divider,
 };
 use crate::{prune, resource_forms};
 use dock::{Place, Tab};
@@ -386,8 +386,25 @@ fn open_with_connections(
                     ) || (modifiers.command()
                         && matches!(
                             key.to_latin(physical_key),
-                            Some('k' | 's' | 'o' | 'n' | '1' | '4' | '5' | '6' | '7' | '8')
-                        ));
+                            Some(
+                                'k' | 's'
+                                    | 'o'
+                                    | 'n'
+                                    | '1'
+                                    | '4'
+                                    | '5'
+                                    | '6'
+                                    | '7'
+                                    | '8'
+                                    | 'e'
+                                    | 'f'
+                                    | 'g'
+                                    | 'h'
+                                    | 'r'
+                            )
+                        ))
+                        || key == Key::Named(Named::F3)
+                        || (modifiers.control() && key == Key::Named(Named::Tab));
                     if want {
                         return Some(Message::WindowKey(
                             id,
@@ -485,6 +502,7 @@ struct Shell {
     latest_failed: std::collections::HashSet<String>,
     logs: logs::Logs,
     search: search::Palette,
+    switcher: switcher::Switcher,
     menu: menu::Menu,
     selected: Option<ResourceId>,
     labels_expanded: bool,
@@ -576,6 +594,7 @@ enum Message {
     ShowTerminalTab(ExecSessionId),
     ShowHostTerminalTab,
     Search(search::Message),
+    Switcher(switcher::Message),
     OpenSearch,
     Key {
         key: Key,
@@ -824,6 +843,7 @@ impl Shell {
                 latest_failed: Default::default(),
                 logs: Default::default(),
                 search: Default::default(),
+                switcher: Default::default(),
                 menu: Default::default(),
                 selected: None,
                 labels_expanded: false,
@@ -884,6 +904,7 @@ impl Shell {
     fn overlay_open(&self) -> bool {
         self.settings_modal.is_open()
             || self.search.open
+            || self.switcher.open
             || self.menu.is_open()
             || self.logs.is_picker_open()
             || self.editor_tags_open()
@@ -1146,6 +1167,8 @@ impl Shell {
             connections,
             recent_stacks,
             has_connections: self.connections.is_some(),
+            can_find: self.editor.is_some()
+                || self.remote.as_ref().is_some_and(remote::Preview::visible),
             has_stacks: self.stacks.is_some(),
             can_add_stack_files,
             can_close_local_stack,
@@ -1530,6 +1553,100 @@ impl Shell {
         }
     }
 
+    fn find_open(&self) -> bool {
+        self.editor.as_ref().is_some_and(editor::Editor::find_open)
+            || self.remote.as_ref().is_some_and(remote::Preview::find_open)
+    }
+
+    /// Sends a message to the visible editor: the local Compose editor, or the active remote file.
+    fn editor_command(&mut self, msg: editor::Message) -> Task<Message> {
+        if self.editor.is_some() {
+            return self.update(Message::Editor(msg));
+        }
+        let request = self
+            .remote
+            .as_ref()
+            .and_then(remote::Preview::current_editor)
+            .map(|(request, _)| request);
+        match request {
+            Some(request) => self.update(Message::Remote(remote::Message::Editor(request, msg))),
+            None => Task::none(),
+        }
+    }
+
+    fn open_find(&mut self, replace: bool) -> Task<Message> {
+        self.dismiss_editor_hover();
+        self.editor_command(editor::Message::Find(editor::find::Msg::Open { replace }))
+    }
+
+    fn open_switcher(&mut self) -> Task<Message> {
+        let items = self.switcher_items();
+        if items.is_empty() {
+            return Task::none();
+        }
+        self.switcher.open(items);
+        switcher::focus().map(Message::Switcher)
+    }
+
+    /// Open files of the active stack first (current file leading), then recent stacks.
+    fn switcher_items(&self) -> Vec<switcher::Item> {
+        let remote_editor = self
+            .remote
+            .as_ref()
+            .and_then(remote::Preview::current_editor)
+            .map(|(_, editor)| editor);
+        let editor = self.editor.as_ref().or(remote_editor);
+        let names = editor.map(editor::Editor::tab_names).unwrap_or_default();
+        let active = editor.map_or(0, editor::Editor::active_tab);
+        let mut order: Vec<usize> = (0..names.len()).collect();
+        if active < names.len() {
+            let first = order.remove(active);
+            order.insert(0, first);
+        }
+        let mut items: Vec<switcher::Item> = order
+            .into_iter()
+            .map(|index| {
+                let name = names[index].as_str();
+                let short = name.rsplit('/').next().unwrap_or(name);
+                let subtitle = if short == name {
+                    "Open tab".to_owned()
+                } else {
+                    name.to_owned()
+                };
+                switcher::Item {
+                    badge: "File",
+                    title: short.to_owned(),
+                    subtitle,
+                    target: switcher::Target::Tab(index),
+                }
+            })
+            .collect();
+        if let Some(manager) = self.stacks.as_ref() {
+            for recent in manager.recent_stacks() {
+                items.push(switcher::Item {
+                    badge: "Stack",
+                    title: recent.name.clone(),
+                    subtitle: recent.compose_file.display().to_string(),
+                    target: switcher::Target::Stack(recent.compose_file.clone()),
+                });
+            }
+        }
+        items
+    }
+
+    fn activate_switch_target(&mut self, target: switcher::Target) -> Task<Message> {
+        match target {
+            switcher::Target::Tab(index) => {
+                self.prefer_inspector = false;
+                let select = self.editor_command(editor::Message::Select(index));
+                Task::batch([select, self.focus_editor_task()])
+            }
+            switcher::Target::Stack(path) => {
+                self.update(Message::Stacks(stacks::Message::OpenRecent(path)))
+            }
+        }
+    }
+
     fn open_search(&mut self) -> Task<Message> {
         self.menu.close();
         self.logs.close_picker();
@@ -1575,6 +1692,9 @@ impl Shell {
                 self.update(Message::Stacks(stacks::Message::OpenRecent(path)))
             }
             search::Target::Action(action) => match action {
+                search::QuickAction::FindInFile => self.open_find(false),
+                search::QuickAction::ReplaceInFile => self.open_find(true),
+                search::QuickAction::SwitchFile => self.open_switcher(),
                 search::QuickAction::AllLogs => self.update(Message::All),
                 search::QuickAction::ToggleServices => self.update(Message::Tool(Tool::Services)),
                 search::QuickAction::Assistant => self.begin_investigation(None),
@@ -4158,6 +4278,16 @@ impl Shell {
                     return self.open_search();
                 }
             }
+            Message::Switcher(msg) => match msg {
+                switcher::Message::Query(query) => self.switcher.set_query(query),
+                switcher::Message::Pick(index) => {
+                    if let Some(target) = self.switcher.pick(index) {
+                        return self.activate_switch_target(target);
+                    }
+                }
+                switcher::Message::Close => self.switcher.close(),
+                switcher::Message::Noop => {}
+            },
             Message::Search(msg) => match msg {
                 search::Message::Query(query) => {
                     self.search.query = query;
@@ -4298,6 +4428,27 @@ impl Shell {
                     }
                     return Task::none();
                 }
+                if self.switcher.open {
+                    match key {
+                        Key::Named(Named::Escape) => self.switcher.close(),
+                        Key::Named(Named::ArrowUp) => self.switcher.move_by(-1),
+                        Key::Named(Named::ArrowDown) => self.switcher.move_by(1),
+                        Key::Named(Named::Tab) if modifiers.control() => {
+                            self.switcher
+                                .move_by(if modifiers.shift() { -1 } else { 1 });
+                        }
+                        Key::Named(Named::Enter) => {
+                            if let Some(target) = self.switcher.accept() {
+                                return self.activate_switch_target(target);
+                            }
+                        }
+                        _ if modifiers.command() && key.to_latin(physical_key) == Some('e') => {
+                            self.switcher.close();
+                        }
+                        _ => {}
+                    }
+                    return Task::none();
+                }
                 if self.menu.is_open() {
                     match key {
                         Key::Named(Named::Escape) => self.menu.close(),
@@ -4340,6 +4491,39 @@ impl Shell {
                         return remote.close_tags(&self.store).map(Message::Remote);
                     }
                     return Task::none();
+                }
+                if self.find_open() {
+                    let backwards = modifiers.shift();
+                    let step = if backwards {
+                        editor::find::Msg::Prev
+                    } else {
+                        editor::find::Msg::Next
+                    };
+                    let find_message = match key {
+                        Key::Named(Named::Escape) => Some(editor::find::Msg::Close),
+                        // Enter reaches here uncaptured only when the find field has focus.
+                        Key::Named(Named::Enter) if !captured => Some(step),
+                        Key::Named(Named::F3) => Some(step),
+                        _ if modifiers.command() && key.to_latin(physical_key) == Some('g') => {
+                            Some(step)
+                        }
+                        _ => None,
+                    };
+                    if let Some(msg) = find_message {
+                        return self.editor_command(editor::Message::Find(msg));
+                    }
+                }
+                if modifiers.command() {
+                    match key.to_latin(physical_key) {
+                        Some('f') => return self.open_find(false),
+                        Some('h') => return self.open_find(true),
+                        Some('r') if cfg!(target_os = "macos") => return self.open_find(true),
+                        Some('e') => return self.open_switcher(),
+                        _ => {}
+                    }
+                }
+                if key == Key::Named(Named::Tab) && modifiers.control() {
+                    return self.open_switcher();
                 }
                 if modifiers.command() && key.to_latin(physical_key) == Some('k') {
                     return self.open_search();
@@ -5506,6 +5690,8 @@ impl Shell {
                     .map(Message::Connections)
             ]
             .into()
+        } else if self.switcher.open {
+            stack![root, self.switcher.view().map(Message::Switcher)].into()
         } else if self.search.open {
             stack![root, self.search.view().map(Message::Search)].into()
         } else if let Some(menu) = self.menu.view(self.window) {
@@ -9452,5 +9638,194 @@ mod settings_modal_tests {
         let _ = shell.update(Message::SettingsModal(settings_modal::Message::Ok));
         assert_eq!(shell.settings().layout, layout);
         assert_eq!(shell.settings().editor.indent, 3);
+    }
+}
+
+#[cfg(test)]
+mod find_switcher_tests {
+    use super::*;
+    use dockyard_core::{Backend, FakeBackend};
+    use iced::widget::text_editor::Action;
+
+    fn boot() -> Shell {
+        let store = Store::new(Default::default());
+        let backend = FakeBackend::mockup(Default::default()).remove(0);
+        let (commands, _rx) = tokio::sync::mpsc::channel(4);
+        let (shell, _) = Shell::boot(
+            store,
+            backend.id(),
+            Some(Workspace::Examples(vec![], None)),
+            Some(DockerActions {
+                commands,
+                endpoint: "Fixture".into(),
+                fake: true,
+            }),
+        );
+        shell
+    }
+
+    fn press(
+        shell: &mut Shell,
+        key: Key,
+        code: keyboard::key::Code,
+        modifiers: Modifiers,
+        captured: bool,
+    ) {
+        let _ = shell.update(Message::Key {
+            key,
+            physical_key: keyboard::key::Physical::Code(code),
+            modifiers,
+            captured,
+        });
+    }
+
+    fn use_single_line_editor(shell: &mut Shell, text: &str) {
+        shell.editor = Some(editor::Editor::compose("docker-compose.yml", text, vec![]));
+    }
+
+    #[test]
+    fn cmd_f_opens_the_bar_prefilled_from_selection_and_escape_closes_keeping_selection() {
+        let mut shell = boot();
+        use_single_line_editor(&mut shell, "image: nginx");
+        let _ = shell.update(Message::Editor(editor::Message::Action(Action::SelectAll)));
+        press(
+            &mut shell,
+            Key::Character("f".into()),
+            keyboard::key::Code::KeyF,
+            Modifiers::COMMAND,
+            false,
+        );
+        let editor = shell.editor.as_ref().unwrap();
+        assert!(editor.find_open());
+        assert_eq!(editor.find_query(), "image: nginx");
+
+        press(
+            &mut shell,
+            Key::Named(Named::Escape),
+            keyboard::key::Code::Escape,
+            Modifiers::empty(),
+            false,
+        );
+        let editor = shell.editor.as_ref().unwrap();
+        assert!(!editor.find_open());
+        assert_eq!(editor.selected_text().as_deref(), Some("image: nginx"));
+    }
+
+    #[test]
+    fn enter_moves_between_matches_only_when_the_bar_has_focus() {
+        let mut shell = boot();
+        use_single_line_editor(&mut shell, "a b a b");
+        press(
+            &mut shell,
+            Key::Character("f".into()),
+            keyboard::key::Code::KeyF,
+            Modifiers::COMMAND,
+            false,
+        );
+        let _ = shell.update(Message::Editor(editor::Message::Find(
+            editor::find::Msg::Query("a".into()),
+        )));
+        assert_eq!(shell.editor.as_ref().unwrap().selected_range(), 0..1);
+
+        // The text editor consumes Enter (captured), so the bar must not move.
+        press(
+            &mut shell,
+            Key::Named(Named::Enter),
+            keyboard::key::Code::Enter,
+            Modifiers::empty(),
+            true,
+        );
+        assert_eq!(shell.editor.as_ref().unwrap().selected_range(), 0..1);
+
+        press(
+            &mut shell,
+            Key::Named(Named::Enter),
+            keyboard::key::Code::Enter,
+            Modifiers::empty(),
+            false,
+        );
+        assert_eq!(shell.editor.as_ref().unwrap().selected_range(), 4..5);
+
+        press(
+            &mut shell,
+            Key::Named(Named::Enter),
+            keyboard::key::Code::Enter,
+            Modifiers::SHIFT,
+            false,
+        );
+        assert_eq!(shell.editor.as_ref().unwrap().selected_range(), 0..1);
+
+        press(
+            &mut shell,
+            Key::Named(Named::F3),
+            keyboard::key::Code::F3,
+            Modifiers::empty(),
+            false,
+        );
+        assert_eq!(shell.editor.as_ref().unwrap().selected_range(), 4..5);
+    }
+
+    #[test]
+    fn ctrl_tab_opens_the_switcher_and_enter_focuses_the_next_file() {
+        let mut shell = boot();
+        assert_eq!(shell.editor.as_ref().unwrap().active_tab(), 0);
+        press(
+            &mut shell,
+            Key::Named(Named::Tab),
+            keyboard::key::Code::Tab,
+            Modifiers::CTRL,
+            false,
+        );
+        assert!(shell.switcher.open);
+        press(
+            &mut shell,
+            Key::Named(Named::Enter),
+            keyboard::key::Code::Enter,
+            Modifiers::empty(),
+            false,
+        );
+        assert!(!shell.switcher.open);
+        assert_eq!(shell.editor.as_ref().unwrap().active_tab(), 1);
+    }
+
+    #[test]
+    fn switcher_filters_open_files_and_escape_closes_it() {
+        let mut shell = boot();
+        press(
+            &mut shell,
+            Key::Character("e".into()),
+            keyboard::key::Code::KeyE,
+            Modifiers::COMMAND,
+            false,
+        );
+        assert!(shell.switcher.open);
+        let _ = shell.update(Message::Switcher(switcher::Message::Query(
+            "dockerfile".into(),
+        )));
+        press(
+            &mut shell,
+            Key::Named(Named::Enter),
+            keyboard::key::Code::Enter,
+            Modifiers::empty(),
+            false,
+        );
+        assert_eq!(shell.editor.as_ref().unwrap().active_tab(), 1);
+
+        press(
+            &mut shell,
+            Key::Character("e".into()),
+            keyboard::key::Code::KeyE,
+            Modifiers::COMMAND,
+            false,
+        );
+        assert!(shell.switcher.open);
+        press(
+            &mut shell,
+            Key::Named(Named::Escape),
+            keyboard::key::Code::Escape,
+            Modifiers::empty(),
+            false,
+        );
+        assert!(!shell.switcher.open);
     }
 }

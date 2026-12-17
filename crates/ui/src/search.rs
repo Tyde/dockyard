@@ -67,6 +67,9 @@ pub(crate) enum QuickAction {
     CreateVolume,
     CreateNetwork,
     Prune,
+    FindInFile,
+    ReplaceInFile,
+    SwitchFile,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -94,6 +97,7 @@ pub(crate) struct Context {
     pub can_remove_container: bool,
     pub can_create_resource: bool,
     pub can_prune: bool,
+    pub can_find: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -373,6 +377,23 @@ impl Palette {
                 "Save Compose file",
                 "Write pending edits to disk",
                 QuickAction::SaveCompose,
+            ));
+        }
+        if ctx.can_find {
+            actions.push((
+                "Find in file",
+                "Search the open file (Cmd/Ctrl+F)",
+                QuickAction::FindInFile,
+            ));
+            actions.push((
+                "Replace in file",
+                "Find and replace in the open file (Cmd/Ctrl+R)",
+                QuickAction::ReplaceInFile,
+            ));
+            actions.push((
+                "Switch file…",
+                "Jump between open files and recent stacks (Ctrl+Tab)",
+                QuickAction::SwitchFile,
             ));
         }
         if ctx.has_compose_output {

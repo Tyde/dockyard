@@ -134,6 +134,10 @@ pub struct Backgrounds {
     pub accent_button: Rgba,
     /// Primary button hover/pressed background.
     pub accent_button_hover: Rgba,
+    /// Editor find matches. Translucent: the highlight layer paints above the text.
+    pub search_match: Rgba,
+    /// The current find match, brighter than the other matches.
+    pub search_match_current: Rgba,
 }
 
 /// Text and foreground colours.
@@ -283,6 +287,18 @@ impl Theme {
                 brand: Rgba::rgb(0x0E1A2B),
                 accent_button: Rgba::rgb(0x2F6BE8),
                 accent_button_hover: Rgba::rgb(0x255ED9),
+                search_match: Rgba {
+                    r: 0x32,
+                    g: 0x59,
+                    b: 0x3D,
+                    a: 0xD9,
+                },
+                search_match_current: Rgba {
+                    r: 0x61,
+                    g: 0xA8,
+                    b: 0x63,
+                    a: 0x8C,
+                },
             },
             text: TextColors {
                 primary: Rgba::rgb(0xDFE1E5),
