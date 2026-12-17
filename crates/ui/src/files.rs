@@ -1197,7 +1197,10 @@ impl Browser {
     }
 }
 
-async fn save_to_chosen_path(file_name: String, bytes: Vec<u8>) -> Result<Option<String>, String> {
+pub(crate) async fn save_to_chosen_path(
+    file_name: String,
+    bytes: Vec<u8>,
+) -> Result<Option<String>, String> {
     let Some(handle) = rfd::AsyncFileDialog::new()
         .set_file_name(file_name)
         .save_file()

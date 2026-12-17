@@ -27,6 +27,7 @@ mod search;
 mod security;
 mod settings_modal;
 mod shell;
+mod sparkline;
 mod stacks;
 mod switcher;
 mod terminal;
@@ -49,6 +50,21 @@ pub use shell::{
     run_compose, run_demo, run_demo_with, run_docker, run_simulation, run_ssh,
 };
 pub use stacks::{CreateLocalStackRequest, OpenedLocalStack, SiblingFileCreated, StackHost};
+
+/// Initial log tail for newly followed containers, mirrored from the shell's settings.
+static LOG_TAIL: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(dockyard_core::DEFAULT_LOG_TAIL);
+
+/// Initial number of log lines requested when a container's logs are followed. Reflects the
+/// Settings dialog as soon as it is applied, so the backend task reads it per container.
+pub fn log_tail() -> u32 {
+    LOG_TAIL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Replaces the value returned by [`log_tail`]. The shell calls this whenever settings apply.
+pub fn set_log_tail(tail: u32) {
+    LOG_TAIL.store(tail, std::sync::atomic::Ordering::Relaxed);
+}
 
 // UI actions share the upper end of the ID space. Log subscriptions count up from 1.
 fn next_command_id() -> dockyard_core::CommandId {

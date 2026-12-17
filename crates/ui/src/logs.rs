@@ -4,13 +4,16 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use dockyard_core::{BackendId, LogLevel, LogLine, ResourceId, ResourceKind, Store};
+use dockyard_editor::find::{self, Query};
 use iced::advanced::text::{Alignment, LineHeight, Shaping, Text, Wrapping};
 use iced::advanced::widget::Tree;
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, renderer};
 use iced::widget::{
-    Space, button, column, container, mouse_area, row, scrollable, text, text_input, tooltip,
+    Space, button, column, container, mouse_area, pick_list, row, scrollable, text, text_input,
+    tooltip,
 };
 use iced::{Element, Event, Font, Length, Padding, Pixels, Point, Rectangle, Size, alignment};
+use jiff::Timestamp;
 
 use crate::{
     T, click_anchor, color, font_ui_medium, ghost_button_style, h_divider, icons,
@@ -28,8 +31,118 @@ pub(crate) enum LevelFilter {
     Error,
 }
 
+/// Time range filter: lines older than the window (measured back from now) are hidden.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TimeRange {
+    #[default]
+    All,
+    Last5Min,
+    Last15Min,
+    LastHour,
+    Last24Hours,
+}
+
+impl TimeRange {
+    pub(crate) const ALL: [TimeRange; 5] = [
+        TimeRange::All,
+        TimeRange::Last5Min,
+        TimeRange::Last15Min,
+        TimeRange::LastHour,
+        TimeRange::Last24Hours,
+    ];
+
+    /// Length of the window in milliseconds, or `None` for no limit.
+    fn window_millis(self) -> Option<i64> {
+        const MINUTE: i64 = 60_000;
+        match self {
+            TimeRange::All => None,
+            TimeRange::Last5Min => Some(5 * MINUTE),
+            TimeRange::Last15Min => Some(15 * MINUTE),
+            TimeRange::LastHour => Some(60 * MINUTE),
+            TimeRange::Last24Hours => Some(24 * 60 * MINUTE),
+        }
+    }
+}
+
+impl std::fmt::Display for TimeRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            TimeRange::All => "All time",
+            TimeRange::Last5Min => "Last 5 min",
+            TimeRange::Last15Min => "Last 15 min",
+            TimeRange::LastHour => "Last 1 h",
+            TimeRange::Last24Hours => "Last 24 h",
+        })
+    }
+}
+
+/// Whether a line stamped `at` falls inside `range` measured back from `now`.
+pub(crate) fn within_range(at: Timestamp, now: Timestamp, range: TimeRange) -> bool {
+    range
+        .window_millis()
+        .is_none_or(|window| now.as_millisecond() - at.as_millisecond() <= window)
+}
+
+/// Plain text for exported lines: optional UTC timestamp, source name, then the message with
+/// ANSI escapes removed. One line per log line, each ending in `\n`.
+pub(crate) fn export_text<'a>(
+    lines: impl IntoIterator<Item = (Timestamp, &'a str, &'a str)>,
+    timestamps: bool,
+) -> String {
+    let mut out = String::new();
+    for (at, source, text) in lines {
+        let mut parts: Vec<String> = Vec::with_capacity(3);
+        if timestamps {
+            parts.push(at.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
+        }
+        if !source.is_empty() {
+            parts.push(source.to_owned());
+        }
+        parts.push(strip_ansi(text).into_owned());
+        out.push_str(&parts.join(" "));
+        out.push('\n');
+    }
+    out
+}
+
+/// A file-name-safe stem: anything outside ASCII letters, digits, `-`, `_` and `.` becomes `-`.
+fn file_stem(name: &str) -> String {
+    let stem: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if stem.trim_matches(['-', '.']).is_empty() {
+        "logs".into()
+    } else {
+        stem
+    }
+}
+
+/// How the search box matches lines for one refilter pass.
+#[derive(Debug, Default)]
+struct Probe {
+    /// False when the search box is empty or holds an invalid regex: every visible line
+    /// stays visible and nothing is highlighted.
+    active: bool,
+    /// Lowercased substring for plain search.
+    plain: String,
+    /// Compiled through `dockyard_editor::find` when regex search is on.
+    regex: Option<Query>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Action {
+    /// Save `text` with the native save dialog, proposing `file_name`.
+    Export {
+        file_name: String,
+        text: String,
+    },
     Inspect(ResourceId),
     Explain(ResourceId, u64),
     Copy(String),
@@ -67,6 +180,14 @@ pub(crate) enum Message {
     ExplainSelected,
     /// Handled by the shell: open the Problems panel.
     Problems,
+    ToggleRegex,
+    ToggleOnlyMatches,
+    NextMatch,
+    PrevMatch,
+    Range(TimeRange),
+    Export,
+    /// Result of the save dialog started for [`Action::Export`].
+    ExportDone(Result<Option<String>, String>),
     Noop,
 }
 
@@ -97,6 +218,18 @@ pub(crate) struct Logs {
     query: String,
     level: LevelFilter,
     hits: Vec<usize>,
+    /// Entry indexes of lines that match the search, ascending.
+    search_hits: Vec<usize>,
+    /// Position in `search_hits` of the match last navigated to.
+    search_cursor: Option<usize>,
+    regex: bool,
+    /// When on, the search hides lines that do not match; when off, matches are only marked.
+    only_matches: bool,
+    /// Why the regex does not compile; set while regex search is on and the pattern is bad.
+    search_error: Option<String>,
+    range: TimeRange,
+    /// Clock for the time range, refreshed with each refilter.
+    now: Timestamp,
     selected_entry: Option<usize>,
     last_click: Option<(usize, std::time::Instant)>,
     offset: f32,
@@ -124,6 +257,13 @@ impl Default for Logs {
             query: String::new(),
             level: LevelFilter::All,
             hits: Vec::new(),
+            search_hits: Vec::new(),
+            search_cursor: None,
+            regex: false,
+            only_matches: true,
+            search_error: None,
+            range: TimeRange::All,
+            now: Timestamp::now(),
             selected_entry: None,
             last_click: None,
             offset: 0.0,
@@ -256,10 +396,15 @@ impl Logs {
                 let first = self.entries.len();
                 self.entries.extend(new_entries);
                 if !changed {
-                    let query = self.query.to_lowercase();
+                    let probe = self.search_probe().unwrap_or_default();
                     for i in first..self.entries.len() {
-                        if self.matches(&self.entries[i], &query) {
-                            self.hits.push(i);
+                        if let Some(matched) = self.classify(&self.entries[i], &probe) {
+                            if matched {
+                                self.search_hits.push(i);
+                            }
+                            if self.shows(&probe, matched) {
+                                self.hits.push(i);
+                            }
                         }
                     }
                 }
@@ -280,7 +425,9 @@ impl Logs {
                 changed = true;
             }
         }
-        if changed {
+        let now = Timestamp::now();
+        let window_moved = self.range != TimeRange::All && now != self.now;
+        if changed || window_moved {
             self.selected_entry =
                 selected_seq.and_then(|seq| self.entries.iter().position(|e| e.seq == seq));
             self.refilter();
@@ -435,31 +582,98 @@ impl Logs {
             self.offset.min(self.max_offset())
         };
     }
-    fn matches(&self, entry: &Entry, query: &str) -> bool {
+    /// Builds the search for the current box contents. An invalid regex is an error; an empty
+    /// box is inactive.
+    fn search_probe(&self) -> Result<Probe, String> {
+        if self.query.is_empty() {
+            return Ok(Probe::default());
+        }
+        if self.regex {
+            let query = Query {
+                text: self.query.clone(),
+                case_sensitive: false,
+                whole_word: false,
+                regex: true,
+            };
+            // An empty haystack still compiles the pattern, so syntax errors surface here.
+            find::find_all("", &query)?;
+            return Ok(Probe {
+                active: true,
+                plain: String::new(),
+                regex: Some(query),
+            });
+        }
+        Ok(Probe {
+            active: true,
+            plain: self.query.to_lowercase(),
+            regex: None,
+        })
+    }
+
+    /// `None` when the line is hidden by level, source or time range; otherwise whether it
+    /// matches the search.
+    fn classify(&self, entry: &Entry, probe: &Probe) -> Option<bool> {
         let level_ok = match self.level {
             LevelFilter::All => true,
             LevelFilter::Warn => matches!(entry.line.level, LogLevel::Warn | LogLevel::Error),
             LevelFilter::Error => entry.line.level == LogLevel::Error,
         };
-        level_ok
-            && !self.disabled.contains(&entry.id)
-            && (query.is_empty()
-                || strip_ansi(&entry.line.text).to_lowercase().contains(query)
-                || self
-                    .services
-                    .iter()
-                    .find(|src| src.id == entry.id)
-                    .is_some_and(|src| src.name.to_lowercase().contains(query)))
+        if !level_ok
+            || self.disabled.contains(&entry.id)
+            || !within_range(entry.line.at, self.now, self.range)
+        {
+            return None;
+        }
+        Some(probe.active && self.line_matches(entry, probe))
     }
+
+    fn line_matches(&self, entry: &Entry, probe: &Probe) -> bool {
+        let text = strip_ansi(&entry.line.text);
+        if let Some(query) = &probe.regex {
+            return find::find_all(&text, query).is_ok_and(|found| !found.is_empty());
+        }
+        text.to_lowercase().contains(&probe.plain)
+            || self
+                .services
+                .iter()
+                .find(|src| src.id == entry.id)
+                .is_some_and(|src| src.name.to_lowercase().contains(&probe.plain))
+    }
+
+    /// Whether a visible line appears in the list. With "Only matches" on, a search hides
+    /// lines that do not match.
+    fn shows(&self, probe: &Probe, matched: bool) -> bool {
+        !probe.active || matched || !self.only_matches
+    }
+
     fn refilter(&mut self) {
-        let query = self.query.to_lowercase();
-        self.hits = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| self.matches(entry, &query))
-            .map(|(i, _)| i)
-            .collect();
+        self.now = Timestamp::now();
+        self.search_error = None;
+        let probe = match self.search_probe() {
+            Ok(probe) => probe,
+            Err(error) => {
+                self.search_error = Some(error);
+                Probe::default()
+            }
+        };
+        let mut hits = Vec::new();
+        let mut search_hits = Vec::new();
+        for (i, entry) in self.entries.iter().enumerate() {
+            let Some(matched) = self.classify(entry, &probe) else {
+                continue;
+            };
+            if matched {
+                search_hits.push(i);
+            }
+            if self.shows(&probe, matched) {
+                hits.push(i);
+            }
+        }
+        self.hits = hits;
+        self.search_hits = search_hits;
+        self.search_cursor = self
+            .search_cursor
+            .filter(|cursor| *cursor < self.search_hits.len());
         if let Some(sel) = self.selected_entry
             && !self.hits.contains(&sel)
         {
@@ -471,11 +685,97 @@ impl Logs {
             self.offset.min(self.max_offset())
         };
     }
+
+    /// Moves to the next or previous matching line (wrapping) and scrolls it into view.
+    fn step_match(&mut self, forward: bool) {
+        let len = self.search_hits.len();
+        if len == 0 {
+            self.search_cursor = None;
+            return;
+        }
+        let next = match self.search_cursor {
+            None if forward => 0,
+            None => len - 1,
+            Some(cursor) if forward => (cursor + 1) % len,
+            Some(cursor) => (cursor + len - 1) % len,
+        };
+        self.search_cursor = Some(next);
+        let entry_index = self.search_hits[next];
+        if let Some(position) = self.hits.iter().position(|&hit| hit == entry_index) {
+            self.selected_entry = Some(entry_index);
+            self.follow = false;
+            self.offset = self
+                .row_layout(self.viewport.get().width)
+                .top(position)
+                .min(self.max_offset());
+        }
+    }
+
+    /// Visible lines as `(time, source, text)` for export, oldest first.
+    fn export_rows(&self) -> Vec<(Timestamp, &str, &str)> {
+        self.hits
+            .iter()
+            .map(|&i| {
+                let entry = &self.entries[i];
+                let source = self
+                    .services
+                    .iter()
+                    .find(|src| src.id == entry.id)
+                    .map_or("", |src| src.name.as_str());
+                (entry.line.at, source, entry.line.text.as_str())
+            })
+            .collect()
+    }
+
+    /// Default export name: `<container>-logs-<yyyyMMdd-HHmmss>.log` (UTC stamp).
+    fn export_file_name(&self) -> String {
+        let base = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.services.iter().find(|src| &src.id == id))
+            .map(|src| src.name.clone())
+            .or_else(|| self.scope_label.clone())
+            .unwrap_or_else(|| "logs".into());
+        let stamp = Timestamp::now().strftime("%Y%m%d-%H%M%S");
+        format!("{}-logs-{stamp}.log", file_stem(&base))
+    }
+
     pub(crate) fn update(&mut self, msg: Message) -> Option<Action> {
         match msg {
             Message::Filter(q) => {
                 self.query = q;
+                self.search_cursor = None;
                 self.refilter();
+            }
+            Message::ToggleRegex => {
+                self.regex = !self.regex;
+                self.search_cursor = None;
+                self.refilter();
+            }
+            Message::ToggleOnlyMatches => {
+                self.only_matches = !self.only_matches;
+                self.refilter();
+            }
+            Message::NextMatch => self.step_match(true),
+            Message::PrevMatch => self.step_match(false),
+            Message::Range(range) => {
+                self.range = range;
+                self.refilter();
+            }
+            Message::Export => {
+                if self.hits.is_empty() {
+                    return None;
+                }
+                let text = export_text(self.export_rows(), self.timestamps);
+                return Some(Action::Export {
+                    file_name: self.export_file_name(),
+                    text,
+                });
+            }
+            Message::ExportDone(result) => {
+                if let Err(error) = result {
+                    tracing::warn!(%error, "saving the log export failed");
+                }
             }
             Message::Level(level) => {
                 self.level = level;
@@ -1004,8 +1304,9 @@ impl Logs {
             "Show or hide the timestamp column",
         ));
         bar = bar.push(v_divider(16.0)).push(
-            text_input("Filter logs", &self.query)
+            text_input("Search logs", &self.query)
                 .on_input(Message::Filter)
+                .on_submit(Message::NextMatch)
                 .padding([u, u * 2.])
                 .style(crate::filter_style)
                 .size(T.fonts.log_size)
@@ -1014,6 +1315,56 @@ impl Logs {
         if !self.query.is_empty() {
             bar = bar.push(crate::clear_filter(Message::Filter(String::new())));
         }
+        bar = bar.push(display_pill(
+            "Regex",
+            self.regex,
+            Message::ToggleRegex,
+            "Treat the search as a regular expression",
+        ));
+        bar = bar.push(display_pill(
+            "Only matches",
+            self.only_matches,
+            Message::ToggleOnlyMatches,
+            "Show only matching lines; turn off to keep every line and mark the matches",
+        ));
+        if !self.query.is_empty() {
+            let (label, tint) = match &self.search_error {
+                Some(error) => (error.clone(), T.text.error),
+                None => match self.search_hits.len() {
+                    0 => ("No matches".to_owned(), T.text.muted),
+                    1 => ("1 match".to_owned(), T.text.secondary),
+                    n => (format!("{n} matches"), T.text.secondary),
+                },
+            };
+            let has_matches = self.search_error.is_none() && !self.search_hits.is_empty();
+            let stepper = |glyph: &'static str, msg: Message| {
+                button(text(glyph).size(T.fonts.log_size))
+                    .padding([0.0, u * 1.5])
+                    .style(secondary_button_style)
+                    .on_press_maybe(has_matches.then_some(msg))
+            };
+            bar = bar.push(
+                row![
+                    text(label).size(T.fonts.log_size).color(color(tint)),
+                    stepper("▲", Message::PrevMatch),
+                    stepper("▼", Message::NextMatch),
+                ]
+                .spacing(u)
+                .align_y(alignment::Vertical::Center),
+            );
+        }
+        bar = bar.push(
+            pick_list(TimeRange::ALL, Some(self.range), Message::Range)
+                .text_size(T.fonts.log_size)
+                .padding([u * 0.75, u * 1.5])
+                .style(crate::pick_list_style),
+        );
+        bar = bar.push(
+            button(text("Export…").size(T.fonts.log_size))
+                .padding([u, u * 2.])
+                .style(secondary_button_style)
+                .on_press_maybe((!self.hits.is_empty()).then_some(Message::Export)),
+        );
         let following = self.follow;
         let follow_btn = button(
             row![
@@ -1441,6 +1792,10 @@ impl Logs {
         Element::new(LogRows {
             entries: &self.entries,
             hits: &self.hits,
+            search_hits: &self.search_hits,
+            current_match: self
+                .search_cursor
+                .and_then(|cursor| self.search_hits.get(cursor).copied()),
             services: &self.services,
             selected_entry: self.selected_entry,
             offset: self.offset,
@@ -1608,6 +1963,10 @@ fn without_leading_timestamp(text: &str) -> &str {
 struct LogRows<'a> {
     entries: &'a [Entry],
     hits: &'a [usize],
+    /// Entry indexes that match the search, ascending.
+    search_hits: &'a [usize],
+    /// The match the search stepper is on (an entry index).
+    current_match: Option<usize>,
     services: &'a [Source],
     selected_entry: Option<usize>,
     offset: f32,
@@ -1783,6 +2142,20 @@ impl Widget<Message, iced::Theme, iced::Renderer> for LogRows<'_> {
                     .tag
                     .clone()
                     .unwrap_or_else(|| format!("{:?}", entry.line.level).to_uppercase());
+                if self.search_hits.binary_search(&hit_idx).is_ok() {
+                    let tint = if self.current_match == Some(hit_idx) {
+                        T.bg.search_match_current
+                    } else {
+                        T.bg.search_match
+                    };
+                    r.fill_quad(
+                        renderer::Quad {
+                            bounds: Rectangle::new(Point::new(b.x, y), Size::new(b.width, row_h)),
+                            ..Default::default()
+                        },
+                        color(tint),
+                    );
+                }
                 let x = b.x + T.sizes.unit * 3.0;
                 let mut cells: Vec<(String, f32, f32, crate::theme::Rgba)> = Vec::with_capacity(3);
                 if self.timestamps {
@@ -2497,6 +2870,168 @@ mod tests {
             "No containers selected — click to choose"
         );
         assert!(trigger_tooltip(&all[..1], 3, None).starts_with("Showing: "));
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    use dockyard_core::{
+        BackendEvent, Health, LogStream, ResourceKind, ResourceSnapshot, StoreConfig,
+    };
+
+    /// One container `api` with the given `(time, text)` lines.
+    fn store_with(lines: &[(String, &str)]) -> (Store, BackendId, ResourceId) {
+        let store = Store::new(StoreConfig::default());
+        let backend = BackendId("docker:test".into());
+        let api = ResourceId::new(&backend, ResourceKind::Container, "api");
+        store.apply(BackendEvent::Upsert(ResourceSnapshot {
+            id: api.clone(),
+            parent: None,
+            name: "api".into(),
+            health: Health::Running,
+            labels: Default::default(),
+            detail: Default::default(),
+        }));
+        for (time, text) in lines {
+            store.apply(BackendEvent::Log(
+                api.clone(),
+                LogLine {
+                    at: time.parse().unwrap(),
+                    stream: LogStream::Stdout,
+                    level: LogLevel::Info,
+                    tag: None,
+                    text: (*text).into(),
+                },
+            ));
+        }
+        (store, backend, api)
+    }
+
+    fn fixed_lines() -> Vec<(String, &'static str)> {
+        [
+            ("2026-01-01T00:00:01Z", "GET /api 200"),
+            ("2026-01-01T00:00:02Z", "Error: db down"),
+            ("2026-01-01T00:00:03Z", "error again"),
+            ("2026-01-01T00:00:04Z", "healthy"),
+        ]
+        .into_iter()
+        .map(|(time, text)| (time.to_owned(), text))
+        .collect()
+    }
+
+    #[test]
+    fn search_counts_matches_and_steps_through_them() {
+        let (store, backend, api) = store_with(&fixed_lines());
+        let mut logs = Logs::default();
+        logs.refresh(&store, &backend);
+        logs.select(&store, Some(&api));
+        logs.update(Message::Filter("ERROR".into()));
+        assert_eq!(logs.search_hits.len(), 2, "case-insensitive substring");
+        assert_eq!(logs.hits.len(), 2, "only matches is on by default");
+
+        logs.update(Message::ToggleOnlyMatches);
+        assert_eq!(logs.hits.len(), 4, "highlight mode keeps every line");
+        assert_eq!(logs.search_hits.len(), 2);
+
+        logs.update(Message::NextMatch);
+        assert_eq!(logs.search_cursor, Some(0));
+        assert_eq!(logs.selected_entry, Some(logs.search_hits[0]));
+        logs.update(Message::NextMatch);
+        assert_eq!(logs.search_cursor, Some(1));
+        logs.update(Message::NextMatch);
+        assert_eq!(logs.search_cursor, Some(0), "wraps forward");
+        logs.update(Message::PrevMatch);
+        assert_eq!(logs.search_cursor, Some(1), "wraps backward");
+    }
+
+    #[test]
+    fn regex_search_and_invalid_pattern_error_state() {
+        let (store, backend, _api) = store_with(&fixed_lines());
+        let mut logs = Logs::default();
+        logs.refresh(&store, &backend);
+        logs.update(Message::ToggleRegex);
+        logs.update(Message::Filter("(".into()));
+        assert!(logs.search_error.is_some());
+        assert_eq!(logs.hits.len(), 4, "an invalid pattern hides nothing");
+        assert!(logs.search_hits.is_empty());
+
+        logs.update(Message::Filter("^error".into()));
+        assert_eq!(logs.search_error, None);
+        assert_eq!(
+            logs.search_hits.len(),
+            2,
+            "anchored regex is case-insensitive"
+        );
+        logs.update(Message::Filter("err(or)".into()));
+        assert_eq!(logs.hits.len(), 2);
+    }
+
+    #[test]
+    fn time_range_filters_by_line_timestamp() {
+        let now: Timestamp = "2026-01-01T01:00:00Z".parse().unwrap();
+        let at = |t: &str| t.parse::<Timestamp>().unwrap();
+        let ten_minutes_old = at("2026-01-01T00:50:00Z");
+        let hour_old = at("2026-01-01T00:00:00Z");
+        assert!(within_range(ten_minutes_old, now, TimeRange::All));
+        assert!(!within_range(ten_minutes_old, now, TimeRange::Last5Min));
+        assert!(within_range(ten_minutes_old, now, TimeRange::Last15Min));
+        assert!(
+            within_range(hour_old, now, TimeRange::LastHour),
+            "boundary is inclusive"
+        );
+        assert!(!within_range(hour_old, now, TimeRange::Last15Min));
+        assert!(within_range(hour_old, now, TimeRange::Last24Hours));
+        // The line stamped one minute ago is inside every bounded range the Logs state uses.
+        let recent = Timestamp::now() - jiff::SignedDuration::from_secs(60);
+        let old = Timestamp::now() - jiff::SignedDuration::from_secs(2 * 3600);
+        let (store, backend, _api) =
+            store_with(&[(recent.to_string(), "recent"), (old.to_string(), "old")]);
+        let mut logs = Logs::default();
+        logs.refresh(&store, &backend);
+        assert_eq!(logs.hits.len(), 2);
+        logs.update(Message::Range(TimeRange::Last5Min));
+        assert_eq!(logs.hits.len(), 1);
+        logs.update(Message::Range(TimeRange::LastHour));
+        assert_eq!(logs.hits.len(), 1);
+        logs.update(Message::Range(TimeRange::Last24Hours));
+        assert_eq!(logs.hits.len(), 2);
+        assert_eq!(TimeRange::default().to_string(), "All time");
+    }
+
+    #[test]
+    fn export_formats_visible_lines_without_ansi() {
+        let t: Timestamp = "2026-01-01T00:00:01.250Z".parse().unwrap();
+        assert_eq!(
+            export_text([(t, "api", "\x1b[31mred\x1b[0m msg")], true),
+            "2026-01-01T00:00:01.250Z api red msg\n"
+        );
+        assert_eq!(
+            export_text([(t, "", "bare"), (t, "db", "two")], false),
+            "bare\ndb two\n"
+        );
+        assert_eq!(export_text(std::iter::empty(), true), "");
+
+        let (store, backend, api) = store_with(&fixed_lines());
+        let mut logs = Logs::default();
+        logs.refresh(&store, &backend);
+        logs.select(&store, Some(&api));
+        logs.update(Message::Filter("error".into()));
+        let Some(Action::Export { file_name, text }) = logs.update(Message::Export) else {
+            panic!("export should produce an action");
+        };
+        assert!(file_name.starts_with("api-logs-") && file_name.ends_with(".log"));
+        assert_eq!(file_name.len(), "api-logs-".len() + 15 + ".log".len());
+        assert_eq!(text.lines().count(), 2);
+        assert!(
+            text.lines()
+                .all(|line| line.contains("api") && line.contains("rror"))
+        );
+        assert_eq!(file_stem("a/b c"), "a-b-c");
+        assert_eq!(file_stem(" .. "), "logs");
+
+        logs.update(Message::Filter("nothing matches this".into()));
+        assert_eq!(logs.update(Message::Export), None, "no lines, no export");
     }
 }
 

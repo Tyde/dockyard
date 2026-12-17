@@ -124,6 +124,15 @@ pub(crate) fn view<'a, M: Clone + 'a>(
     .flatten();
     let detail = snapshot.detail;
     let stats = store.latest_stats(&snapshot.id);
+    // Stopped containers keep their last samples, but their sparkline shows "—".
+    let live = matches!(
+        snapshot.health,
+        Health::Running
+            | Health::Healthy
+            | Health::Starting
+            | Health::Restarting
+            | Health::Degraded { .. }
+    );
     let kind = kind_label(snapshot.id.kind).to_lowercase();
     let now = jiff::Timestamp::now();
     let base_state = health_label(&snapshot.health);
@@ -287,6 +296,16 @@ pub(crate) fn view<'a, M: Clone + 'a>(
                     column![cpu_metric, mem_metric].spacing(unit(2.0)).into()
                 };
                 body = body.push(metrics);
+                if live {
+                    let series = crate::sparkline::series(&store.stats(&snapshot.id), limit);
+                    body = body.push(crate::sparkline::view(
+                        series,
+                        format!("{cpu:.1}%"),
+                        bytes(memory),
+                    ));
+                } else {
+                    body = body.push(crate::sparkline::unavailable());
+                }
                 body = body.push(
                     row![
                         text("Net I/O")

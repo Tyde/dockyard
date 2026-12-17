@@ -57,6 +57,7 @@ async fn exercise_exec() {
                 session,
                 cmd: vec!["/bin/sh".into()],
                 tty: true,
+                user: None,
             },
         ),
     )
@@ -137,6 +138,7 @@ async fn exercise_exec() {
                 session: ExecSessionId(102),
                 cmd: vec!["sh".into()],
                 tty: true,
+                user: None,
             },
         ),
     )
@@ -159,6 +161,7 @@ async fn exercise_exec() {
                 session: ExecSessionId(103),
                 cmd: vec!["fail".into()],
                 tty: true,
+                user: None,
             },
         ),
     )

@@ -2421,6 +2421,7 @@ mod tests {
                     session,
                     cmd: vec![],
                     tty: true,
+                    user: None,
                 },
             ),
         };

@@ -2686,6 +2686,7 @@ impl Shell {
         self.active_profile = Some(switched.profile);
         let mut terminals = terminal::Tabs::new(switched.docker.clone());
         terminals.set_shell(&self.settings.exec.default_shell);
+        terminals.set_user(self.settings.exec.user.as_deref());
         self.terminals = Some(terminals);
         let mut lc = lifecycle::Controls::new(switched.docker.clone());
         lc.set_production(prod);
@@ -3058,10 +3059,12 @@ impl Shell {
     /// editor, registry and safety gates.
     fn apply_runtime_settings(&mut self, settings: &Settings) {
         prefs::apply(settings);
+        crate::set_log_tail(settings.logs.tail);
         self.logs
             .set_display(settings.logs.wrap, settings.logs.timestamps);
         if let Some(terminals) = &mut self.terminals {
             terminals.set_shell(&settings.exec.default_shell);
+            terminals.set_user(settings.exec.user.as_deref());
         }
     }
 
@@ -3384,7 +3387,10 @@ impl Shell {
                         .as_ref()
                         .is_some_and(lifecycle::Controls::busy);
                 if let Some(tabs) = &mut self.terminals {
-                    if matches!(msg, terminal::Message::Open(..)) {
+                    if matches!(
+                        msg,
+                        terminal::Message::Open(..) | terminal::Message::OpenWith { .. }
+                    ) {
                         self.show_logs = true;
                         self.show_problems = false;
                         self.show_security = false;
@@ -4255,6 +4261,12 @@ impl Shell {
                 }
                 Some(logs::Action::FocusPicker) => {
                     return iced::widget::operation::focus(logs::PICKER_INPUT_ID);
+                }
+                Some(logs::Action::Export { file_name, text }) => {
+                    return Task::perform(
+                        crate::files::save_to_chosen_path(file_name, text.into_bytes()),
+                        |result| Message::Logs(logs::Message::ExportDone(result)),
+                    );
                 }
                 Some(logs::Action::DisplayChanged { wrap, timestamps }) => {
                     self.change_settings(|settings| {

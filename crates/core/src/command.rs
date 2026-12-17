@@ -14,6 +14,9 @@ pub struct ExecOpts {
     pub cmd: Vec<String>,
     #[serde(default)]
     pub tty: bool,
+    /// User to run the command as (`docker exec --user`). `None` uses the image default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -515,6 +518,27 @@ pub struct CommandEnvelope {
 mod tests {
     use super::*;
     use crate::ids::{BackendId, ResourceKind};
+
+    #[test]
+    fn exec_opts_without_user_still_parse_and_skip_absent_user() {
+        let legacy = r#"{"session":7,"cmd":["/bin/sh"],"tty":true}"#;
+        let opts: ExecOpts = serde_json::from_str(legacy).unwrap();
+        assert_eq!(opts.user, None);
+        assert_eq!(opts.cmd, ["/bin/sh"]);
+        assert!(!serde_json::to_string(&opts).unwrap().contains("user"));
+        let with_user = ExecOpts {
+            user: Some("root".into()),
+            ..opts
+        };
+        let text = serde_json::to_string(&with_user).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ExecOpts>(&text)
+                .unwrap()
+                .user
+                .as_deref(),
+            Some("root")
+        );
+    }
 
     #[test]
     fn target() {

@@ -9,7 +9,7 @@ use dockyard_core::{
     default_settings_path,
 };
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
@@ -31,16 +31,12 @@ fn fake_remote_provider(project: String) -> Arc<dyn dockyard_ui::Provider> {
     Arc::new(dockyard_compose::Services::new(Some(project), None).with_fake_registry(true))
 }
 
-/// Initial log tail for followed containers, from `settings.json` at startup.
-static LOG_TAIL: OnceLock<u32> = OnceLock::new();
-
 fn run(options: options::Options) -> Result<()> {
     let settings_path = default_settings_path();
     let settings = settings_path
         .as_deref()
         .map(Settings::load_from)
         .unwrap_or_default();
-    let _ = LOG_TAIL.set(settings.logs.tail);
     let loaded = options
         .compose
         .as_deref()
@@ -186,12 +182,8 @@ pub(crate) async fn follow_containers(
             if following.insert(id.clone(), version) != Some(version) {
                 next += 1;
                 let opts = LogOpts {
-                    tail: Some(
-                        LOG_TAIL
-                            .get()
-                            .copied()
-                            .unwrap_or(dockyard_core::DEFAULT_LOG_TAIL),
-                    ),
+                    // Read per container so Settings changes apply to the next follow.
+                    tail: Some(dockyard_ui::log_tail()),
                     since: None,
                     previous: false,
                     timestamps: true,
@@ -230,6 +222,34 @@ pub(crate) async fn follow_containers(
 mod tests {
     use super::*;
     use dockyard_core::{Backend, BackendEvent, FakeBackend, ResourceId};
+    #[tokio::test]
+    async fn log_tail_setting_applies_to_the_next_follow() {
+        let store = Store::new(Default::default());
+        let backend = FakeBackend::mockup(Default::default()).remove(0);
+        let first = backend
+            .data()
+            .resources
+            .iter()
+            .find(|s| s.id.kind == ResourceKind::Container)
+            .unwrap()
+            .clone();
+        store.apply(BackendEvent::Upsert(first.clone()));
+        let tail_of = |msg: CommandEnvelope| match msg.cmd {
+            Command::FollowLogs(_, opts) => opts.tail,
+            other => panic!("unexpected command {other:?}"),
+        };
+        dockyard_ui::set_log_tail(37);
+        let (tx, mut rx) = mpsc::channel(10);
+        let task = tokio::spawn(follow_containers(store.clone(), backend.id(), tx));
+        let got = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tail_of(got), Some(37));
+        task.abort();
+        dockyard_ui::set_log_tail(dockyard_core::DEFAULT_LOG_TAIL);
+    }
+
     #[tokio::test]
     async fn follows_existing_and_new_containers_once() {
         // Force lag recovery when removal and re-addition happen in one batch.

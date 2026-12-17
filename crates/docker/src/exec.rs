@@ -60,6 +60,7 @@ pub(super) async fn start(
                 attach_stderr: Some(true),
                 tty: Some(opts.tty),
                 cmd: Some(opts.cmd),
+                user: opts.user,
                 ..Default::default()
             },
         )
