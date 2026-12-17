@@ -44,6 +44,7 @@ pub(crate) enum Message {
     MoveSelection(isize),
     Activate,
     Copy,
+    Attach,
     Download,
     DownloadDone {
         token: u64,
@@ -307,6 +308,7 @@ impl Browser {
                 self.activate_selected(store);
                 Task::none()
             }
+            Message::Attach => Task::none(),
             Message::Copy => {
                 if !self.copy_enabled() {
                     return Task::none();
@@ -532,6 +534,32 @@ impl Browser {
         }
     }
 
+    pub(crate) fn attachment(&self) -> Option<(ResourceId, String, String)> {
+        let (label, raw) = if let Some(path) = &self.selected_path {
+            let value = self.selected_text()?;
+            (format!("{} · container file", path), value.to_owned())
+        } else {
+            if self.listing_loading || self.listing_error.is_some() {
+                return None;
+            }
+            (
+                format!("{} · container directory", self.path),
+                self.entries
+                    .iter()
+                    .take(200)
+                    .map(|e| e.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        };
+        let clean: String = raw
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+            .take(8192)
+            .collect();
+        Some((self.container.clone(), label, clean))
+    }
+
     fn selected_text(&self) -> Option<&str> {
         if self.file_loading {
             return None;
@@ -608,10 +636,19 @@ impl Browser {
             tooltip::Position::Bottom,
         );
         let header = container(
-            row![title, badge, up, refresh, close]
-                .spacing(U * 1.0)
-                .align_y(Alignment::Center)
-                .width(Fill),
+            row![
+                title,
+                badge,
+                up,
+                refresh,
+                button(text("Attach to Assistant").size(T.fonts.log_size))
+                    .on_press_maybe(self.attachment().is_some().then_some(Message::Attach))
+                    .style(secondary_button_style),
+                close
+            ]
+            .spacing(U * 1.0)
+            .align_y(Alignment::Center)
+            .width(Fill),
         )
         .padding([0.0, U * 2.5])
         .height(HEADER_H)

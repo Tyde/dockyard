@@ -2,7 +2,7 @@
 
 ## Overview
 
-The assistant crate runs Rig on an asynchronous task. The UI collects an allowlisted snapshot from Store and the editor. Only the approved sources and question history enter the model request loop. The indexed read_evidence tool has no Docker command sender. A pre-output streaming failure can trigger one non-streamed request containing all approved evidence. Cancellation drops the task and a generation counter rejects late events.
+The assistant crate runs Rig on an asynchronous task. The UI collects an allowlisted snapshot from Store and the editor. Only the approved sources and question history enter the model request loop. The indexed read_evidence and category search tools have no Docker command sender. The initial prompt includes the service and runtime summary. Logs, events and metrics are indexed for retrieval. The proposal tool emits YAML to the UI for local review. A pre-output streaming failure can trigger one non-streamed request containing all approved evidence. Cancellation drops the task and a generation counter rejects late events.
 
 Dockyard is a native Rust app. [The binary](../app/src/main.rs) owns the Tokio runtime,
 chooses Docker or FakeBackend and wires optional Compose support. The iced UI owns local

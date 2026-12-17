@@ -157,6 +157,8 @@ pub(crate) fn snapshots(
             "dockhand_data":dockhand_data,
             "image": config.and_then(|c| c.image.as_ref()),
             "image_digest": c.image,
+            "exposed_ports": config.and_then(|c| c.exposed_ports.as_ref()),
+            "healthcheck_configured": config.and_then(|c| c.healthcheck.as_ref()).and_then(|h| h.test.as_ref()).map(|test| !test.is_empty() && test.first().is_none_or(|v| v != "NONE")),
             "ports": ports,
             "network": network_names.join(", "),
             "restart": host.and_then(|h| h.restart_policy.as_ref()).and_then(|p| p.name).map(|v| v.to_string()),

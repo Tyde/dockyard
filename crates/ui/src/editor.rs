@@ -105,6 +105,20 @@ struct ResolvedCache {
     unresolved_count: usize,
 }
 
+#[derive(Clone, PartialEq)]
+pub(crate) struct ServiceBlock {
+    pub name: String,
+    pub target: Option<ResourceId>,
+    pub range: Range<usize>,
+    pub yaml: String,
+    pub line: usize,
+    editor_id: u64,
+    document: String,
+    tab: usize,
+    file: String,
+    pub writable: bool,
+}
+
 struct Tab {
     name: String,
     content: text_editor::Content,
@@ -322,7 +336,7 @@ pub enum Message {
     Inspect(ResourceId),
     Scrolled(operation::AbsoluteOffset),
     Problem(usize),
-    Explain(String),
+    Explain(usize, String),
     Apply(usize),
     ToggleDiff,
     ToggleResolved,
@@ -642,6 +656,96 @@ impl Editor {
         })
     }
 
+    pub fn diagnostic_service(&self, index: usize, detail: &str) -> Option<ServiceBlock> {
+        let tab = &self.tabs[self.active];
+        let diag = tab.decorations.diagnostics.get(index)?;
+        if diag.message != detail {
+            return None;
+        }
+        let line = tab
+            .source
+            .get(..diag.range.start)?
+            .bytes()
+            .filter(|b| *b == b'\n')
+            .count();
+        let mapping = tab
+            .mappings
+            .iter()
+            .filter(|m| m.line <= line && m.path.len() <= 2)
+            .max_by_key(|m| m.line)?;
+        if mapping.path.len() != 2 || mapping.path[0] != "services" {
+            return None;
+        }
+        self.service_block(self.active, mapping.line)
+    }
+    pub fn service_for_target(&self, target: &ResourceId) -> Option<ServiceBlock> {
+        let (index, line) = self.find_definition(target)?;
+        self.service_block(index, line)
+    }
+    pub fn current_block(&self, block: &ServiceBlock) -> bool {
+        self.id == block.editor_id
+            && self.active == block.tab
+            && self.tabs[self.active].name == block.file
+            && self.active_text() == block.document
+            && !self.read_only
+            && !self.tabs[self.active].show_resolved
+            && !self.tabs[self.active].show_diff
+    }
+    fn service_block(&self, index: usize, line: usize) -> Option<ServiceBlock> {
+        let tab = &self.tabs[index];
+        let mapping = tab
+            .mappings
+            .iter()
+            .find(|m| m.line == line && m.path.len() == 2 && m.path[0] == "services")?;
+        let name = mapping.path[1].clone();
+        let start = tab
+            .source
+            .split_inclusive('\n')
+            .take(line)
+            .map(str::len)
+            .sum::<usize>();
+        let mut lines = tab.source.get(start..)?.split_inclusive('\n');
+        let header = lines.next()?;
+        if header
+            .trim()
+            .split('#')
+            .next()?
+            .trim()
+            .strip_suffix(':')?
+            .trim_matches(['\'', '"'])
+            != name
+        {
+            return None;
+        }
+        let indent = header.len() - header.trim_start().len();
+        let mut end = start + header.len();
+        for row in lines {
+            if !row.trim().is_empty() && row.len() - row.trim_start().len() <= indent {
+                break;
+            }
+            end += row.len();
+        }
+        let target = tab
+            .decorations
+            .gutters
+            .iter()
+            .find(|g| {
+                g.line == line && g.target.kind == dockyard_core::ResourceKind::ComposeService
+            })
+            .map(|g| g.target.clone());
+        Some(ServiceBlock {
+            name,
+            target,
+            range: start..end,
+            yaml: tab.source[start..end].into(),
+            line,
+            editor_id: self.id,
+            document: tab.source.clone(),
+            file: tab.name.clone(),
+            tab: index,
+            writable: !self.read_only,
+        })
+    }
     pub fn assistant_limit(&self, target: &ResourceId) -> Option<String> {
         let (index, _) = self.find_definition(target)?;
         let tab = &self.tabs[index];
@@ -1611,7 +1715,7 @@ impl Editor {
             | Message::HoverShow(_)
             | Message::HoverHide(_)
             | Message::HoverDismiss
-            | Message::Explain(_)
+            | Message::Explain(..)
             | Message::HoverNoop
             | Message::HoverCopy(_)
             | Message::UpdateEnvVar { .. }
@@ -1670,7 +1774,7 @@ impl Editor {
                     .map(move |msg| match msg {
                         Message::Layout(_)
                         | Message::Inspect(_)
-                        | Message::Explain(_)
+                        | Message::Explain(..)
                         | Message::Save
                         | Message::BackgroundScroll(..)
                         | Message::HoverNoop => msg,
@@ -2036,7 +2140,7 @@ impl Editor {
                     button(text("Explain").size(T.fonts.log_size))
                         .style(link_button_style(T.text.warn_card_title))
                         .padding([U * 0.75, U * 1.5])
-                        .on_press(Message::Explain(d.message.clone())),
+                        .on_press(Message::Explain(tab.problem, d.message.clone())),
                 );
                 if diagnostics.len() > 1 {
                     warning = warning

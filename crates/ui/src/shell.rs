@@ -2679,7 +2679,7 @@ impl Shell {
             }
             Message::Problems(problems::Message::Investigate(item)) => match item.target {
                 problems::Target::Container(id) => return self.investigate_problem(id, item.title),
-                problems::Target::File(_) => return self.explain_file(item.title),
+                problems::Target::File(index) => return self.explain_diagnostic(index, item.title),
             },
             Message::Problems(problems::Message::Open(problems::Target::Container(id))) => {
                 self.show_inspector = true;
@@ -2762,6 +2762,13 @@ impl Shell {
                 }
                 if self.files.is_some() && !self.files_usable() {
                     return self.close_files();
+                }
+                if matches!(msg, files::Message::Attach) {
+                    if let Some(data) = self.files.as_ref().and_then(files::Browser::attachment) {
+                        let close = self.close_files();
+                        return Task::batch([close, self.attach_file(data)]);
+                    }
+                    return Task::none();
                 }
                 if let Some(browser) = &mut self.files {
                     return browser.update(msg, &self.store).map(Message::Files);
@@ -3320,10 +3327,13 @@ impl Shell {
                     return task.map(Message::Remote);
                 }
             }
-            Message::Editor(editor::Message::Explain(detail))
-            | Message::Remote(remote::Message::Editor(_, editor::Message::Explain(detail))) => {
+            Message::Editor(editor::Message::Explain(index, detail))
+            | Message::Remote(remote::Message::Editor(
+                _,
+                editor::Message::Explain(index, detail),
+            )) => {
                 self.dismiss_editor_hover();
-                return self.explain_file(detail);
+                return self.explain_diagnostic(index, detail);
             }
             Message::Remote(msg) => {
                 if let Some(remote) = &mut self.remote {

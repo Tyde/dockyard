@@ -100,6 +100,12 @@ impl Syntax {
         }
     }
 
+    pub fn has_error(&self) -> bool {
+        self.tree
+            .as_ref()
+            .is_none_or(|tree| tree.root_node().has_error())
+    }
+
     pub fn language(&self) -> Language {
         self.language
     }

@@ -398,7 +398,7 @@ impl HoverState {
                     button(text("Explain in Assistant").size(T.fonts.log_size))
                         .style(link_button_style(T.text.warn_card_title))
                         .padding([U * 0.5, U * 1.5])
-                        .on_press(Message::Explain(diag.message.clone())),
+                        .on_press(Message::Explain(*diag_idx, diag.message.clone())),
                 );
                 diag_col = diag_col.push(item_col);
             }

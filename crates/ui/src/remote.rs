@@ -289,6 +289,10 @@ impl Preview {
         (0..self.tabs.len()).find(|&i| Some(i) != self.active && matches(i))
     }
 
+    pub fn current_editor(&self) -> Option<(CommandId, &editor::Editor)> {
+        let p = self.current()?;
+        Some((p.request, p.editor.as_ref()?))
+    }
     pub fn assistant_limit(&self, target: &ResourceId) -> Option<String> {
         let index = self.find_definition_tab(target)?;
         self.tabs[index].editor.as_ref()?.assistant_limit(target)

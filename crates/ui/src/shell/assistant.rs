@@ -12,6 +12,11 @@ pub(super) struct Panel {
     editing: bool,
     target: Option<ResourceId>,
     file: Option<String>,
+    block: Option<editor::ServiceBlock>,
+    remote_request: Option<CommandId>,
+    proposal: Option<String>,
+    review: Option<String>,
+    attached: Option<Source>,
     line: Option<u64>,
     omitted: usize,
     related: bool,
@@ -23,6 +28,7 @@ pub(super) struct Panel {
     history: Vec<(String, String)>,
     partial: String,
     reads: Vec<usize>,
+    show_reads: bool,
     snapshot: bool,
     error: Option<String>,
     generation: u64,
@@ -40,6 +46,11 @@ impl Panel {
 #[derive(Clone, Debug)]
 pub(super) enum Action {
     Begin,
+    Reads,
+    Copy(String),
+    Review(String),
+    Apply,
+    Discard,
     Settings,
     Edit(assistant_settings::Message),
     Reset,
@@ -94,6 +105,77 @@ impl Shell {
     }
     pub(super) fn begin_investigation(&mut self, finding: Option<FindingKind>) -> Task<Message> {
         self.investigate_target(self.selected.clone(), finding)
+    }
+    fn active_document(&self) -> Option<(Option<CommandId>, &editor::Editor)> {
+        if let Some(e) = &self.editor {
+            return Some((None, e));
+        }
+        self.remote
+            .as_ref()?
+            .current_editor()
+            .map(|(req, e)| (Some(req), e))
+    }
+    pub(super) fn explain_diagnostic(&mut self, index: usize, detail: String) -> Task<Message> {
+        let Some((request, block)) = self
+            .active_document()
+            .and_then(|(req, e)| e.diagnostic_service(index, &detail).map(|b| (req, b)))
+        else {
+            return self.explain_file(detail);
+        };
+        let task = self.explain_file(detail);
+        self.assistant.target = block.target.clone();
+        self.assistant.remote_request = request;
+        self.assistant.block = Some(block);
+        self.refresh_sources();
+        task
+    }
+    pub(super) fn attach_file(
+        &mut self,
+        (id, label, content): (ResourceId, String, String),
+    ) -> Task<Message> {
+        let task = self.investigate_target(Some(id.clone()), None);
+        let p = &mut self.assistant;
+        p.logs = false;
+        p.related = false;
+        p.preview = true;
+        p.attached = Some(Source {
+            target: id,
+            label,
+            detail: content
+                .lines()
+                .map(evidence::redact)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            log: None,
+        });
+        p.input = "Explain this attachment in the context of the container.".into();
+        self.refresh_sources();
+        task
+    }
+    fn apply_review(&mut self) -> Task<Message> {
+        let p = &self.assistant;
+        let (Some(block), Some(next)) = (&p.block, &p.review) else {
+            return Task::none();
+        };
+        if self.is_read_only()
+            || !block.writable
+            || !self
+                .active_document()
+                .is_some_and(|(req, e)| req == p.remote_request && e.current_block(block))
+        {
+            self.assistant.error =
+                Some("The document changed or is read-only. Reopen the diagnostic.".into());
+            return Task::none();
+        }
+        let edit = editor::Message::HoverReplace(block.range.clone(), next.clone());
+        let msg = match p.remote_request {
+            Some(req) => Message::Remote(remote::Message::Editor(req, edit)),
+            None => Message::Editor(edit),
+        };
+        self.assistant.review = None;
+        self.assistant.proposal = None;
+        self.prefer_inspector = false;
+        self.update(msg)
     }
     pub(super) fn explain_file(&mut self, detail: String) -> Task<Message> {
         let task = self.investigate_target(None, None);
@@ -156,13 +238,39 @@ impl Shell {
     }
     fn refresh_sources(&mut self) {
         let p = &self.assistant;
-        let Some(id) = &p.target else { return };
+        let mut prefix = Vec::new();
+        if let Some(block) = &p.block {
+            let target = block.target.clone().unwrap_or_else(|| {
+                ResourceId::new(
+                    &self.backend,
+                    ResourceKind::ComposeService,
+                    format!("editor/{}", block.name),
+                )
+            });
+            prefix.push(evidence::service_source(target, &block.name, &block.yaml));
+        }
+        if let Some(file) = &p.attached {
+            prefix.push(file.clone())
+        }
+        let Some(id) = &p.target else {
+            self.assistant.sources = prefix;
+            return;
+        };
         let mut omitted = 0;
         let mut sources = if id.kind == ResourceKind::Container {
             evidence::collect(&self.store, id, p.related, p.logs)
         } else {
             let mut ids = Vec::new();
-            inspector::descendants(&self.store, id, &mut ids);
+            let scope = if p.related && id.kind == ResourceKind::ComposeService {
+                self.store
+                    .get(id)
+                    .and_then(|s| s.parent)
+                    .filter(|i| i.kind == ResourceKind::ComposeProject)
+                    .unwrap_or_else(|| id.clone())
+            } else {
+                id.clone()
+            };
+            inspector::descendants(&self.store, &scope, &mut ids);
             ids.sort_by_key(|target| {
                 std::cmp::Reverse(
                     self.diagnostics
@@ -191,6 +299,38 @@ impl Shell {
         let mut extra = Vec::new();
         for source in sources.iter().filter(|s| s.label.ends_with(" · container")) {
             let target = &source.target;
+            if let Some(report) = self.security.report_for(target) {
+                let detail = report
+                    .vulnerabilities
+                    .iter()
+                    .take(15)
+                    .map(|v| {
+                        format!(
+                            "{} {:?} {} {}",
+                            v.id, v.severity, v.package, v.installed_version
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                extra.push(Source {
+                    target: target.clone(),
+                    label: source.label.replace(" · container", " · security"),
+                    detail,
+                    log: None,
+                });
+            }
+            if let Some(service) = self.definition_target(target)
+                && p.block.as_ref().and_then(|b| b.target.as_ref()) != Some(&service)
+                && let Some(block) = self
+                    .active_document()
+                    .and_then(|(_, e)| e.service_for_target(&service))
+            {
+                extra.push(evidence::service_source(
+                    target.clone(),
+                    &block.name,
+                    &block.yaml,
+                ));
+            }
             for f in self.diagnostics.for_resource(target) {
                 extra.push(Source {
                     target: target.clone(),
@@ -225,8 +365,13 @@ impl Shell {
                 {
                     extra.push(Source {
                         target: target.clone(),
-                        label: source.label.replace(" · container", " · Compose"),
-                        detail: format!("{} in file: {}", d.field, d.file),
+                        label: source.label.replace(" · container", " · diff"),
+                        detail: format!(
+                            "{} in file: {}, live: {}",
+                            d.field,
+                            d.file,
+                            d.live.as_deref().unwrap_or("unknown")
+                        ),
                         log: None,
                     });
                 }
@@ -235,11 +380,33 @@ impl Shell {
         let at = usize::from(p.line.is_some());
         sources.splice(at..at, extra);
         self.assistant.omitted = omitted;
-        self.assistant.sources = sources;
+        prefix.extend(sources);
+        self.assistant.sources = prefix;
     }
     pub(super) fn assistant_update(&mut self, a: Action) -> Task<Message> {
         let p = &mut self.assistant;
         match a {
+            Action::Copy(text) => return clipboard::write(text),
+            Action::Review(yaml) => {
+                if p.running.is_some() {
+                    return Task::none();
+                }
+                p.review = None;
+                p.error = None;
+                if let Some(block) = &p.block {
+                    match crate::assistant_patch::prepare(&block.name, &block.yaml, &yaml) {
+                        Ok(next) if next != block.yaml => p.review = Some(next),
+                        Ok(_) => p.error = Some("This change is already present.".into()),
+                        Err(e) => p.error = Some(e),
+                    }
+                } else {
+                    p.error =
+                        Some("Open a service diagnostic to review changes against its YAML.".into())
+                }
+            }
+            Action::Apply => return self.apply_review(),
+            Action::Discard => p.review = None,
+            Action::Reads => p.show_reads = !p.show_reads,
             Action::Begin => return self.begin_investigation(None),
             Action::Reset => p.clear(),
             Action::Settings => {
@@ -282,8 +449,26 @@ impl Shell {
                 let Some(s) = p.sources.get(i).cloned() else {
                     return Task::none();
                 };
+                if i == 0
+                    && let Some(block) = self.assistant.block.clone()
+                {
+                    if !self.active_document().is_some_and(|(req, e)| {
+                        req == self.assistant.remote_request && e.current_block(&block)
+                    }) {
+                        self.assistant.error =
+                            Some("The source document changed. Reopen this diagnostic.".into());
+                        return Task::none();
+                    }
+                    let jump = editor::Message::JumpLine(block.line);
+                    let msg = match self.assistant.remote_request {
+                        Some(req) => Message::Remote(remote::Message::Editor(req, jump)),
+                        None => Message::Editor(jump),
+                    };
+                    self.prefer_inspector = false;
+                    return self.update(msg);
+                }
                 if self.store.get(&s.target).is_none() {
-                    p.error = Some("Resource no longer available".into());
+                    self.assistant.error = Some("Resource no longer available".into());
                     return Task::none();
                 }
                 if s.label.ends_with(" · Compose") {
@@ -324,6 +509,8 @@ impl Shell {
                 p.partial.clear();
                 p.reads.clear();
                 p.snapshot = false;
+                p.proposal = None;
+                p.review = None;
                 p.approved = true;
                 let mut question = format!(
                     "Previous exchanges: {:?}\nQuestion: {}",
@@ -354,6 +541,7 @@ impl Shell {
                 return task;
             }
             Action::Delta(g, v) if g == p.generation => match v {
+                Event::Proposal(yaml) => p.proposal = Some(yaml),
                 Event::Read(index) => p.reads.push(index),
                 Event::Snapshot => p.snapshot = true,
                 Event::Text(delta) => p.partial.push_str(&delta),
@@ -427,7 +615,27 @@ impl Shell {
             );
             if let Some(detail) = &p.file {
                 body = body.push(small(detail.clone()));
-            } else if !p.approved {
+            }
+            if let Some(b) = &p.block {
+                body = body
+                    .push(title(format!("{} · line {}", b.name, b.line + 1)))
+                    .push(
+                        small(
+                            p.sources
+                                .first()
+                                .map(|s| s.detail.clone())
+                                .unwrap_or_default(),
+                        )
+                        .font(crate::font_code()),
+                    );
+            }
+            if p.attached.is_some() {
+                body = body.push(
+                    small("Check the attached contents for secrets before sending.".into())
+                        .color(color(T.status.warn)),
+                );
+            }
+            if !p.approved && p.target.is_some() {
                 body = body
                     .push(small(
                         "Review the information shared with this model.".into(),
@@ -435,7 +643,12 @@ impl Shell {
                     .push(
                         p.target
                             .as_ref()
-                            .is_some_and(|id| id.kind == ResourceKind::Container)
+                            .is_some_and(|id| {
+                                matches!(
+                                    id.kind,
+                                    ResourceKind::Container | ResourceKind::ComposeService
+                                )
+                            })
                             .then(|| {
                                 link(
                                     format!(
@@ -470,30 +683,97 @@ impl Shell {
             for (q, a) in &p.history {
                 body = body
                     .push(title(q.clone()))
-                    .push(text(a).size(T.fonts.ui_size));
+                    .push(crate::assistant_markdown::view(
+                        a,
+                        |s| action(Action::Copy(s)),
+                        |i| action(Action::Open(i)),
+                        |s| action(Action::Review(s)),
+                    ));
+            }
+            if let Some(next) = &p.review
+                && let Some(block) = &p.block
+            {
+                let before = block.yaml.lines().collect::<Vec<_>>();
+                let after = next.lines().collect::<Vec<_>>();
+                let start = before
+                    .iter()
+                    .zip(&after)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let end = before[start..]
+                    .iter()
+                    .rev()
+                    .zip(after[start..].iter().rev())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                body = body.push(title(format!("Review · {}", block.name)));
+                for line in &before[start..before.len() - end] {
+                    body = body.push(
+                        small(format!("- {line}"))
+                            .font(crate::font_code())
+                            .color(color(T.text.error)),
+                    )
+                }
+                for line in &after[start..after.len() - end] {
+                    body = body.push(
+                        small(format!("+ {line}"))
+                            .font(crate::font_code())
+                            .color(color(T.status.ok)),
+                    )
+                }
+                body = body.push(row![
+                    button(text("Apply in editor").size(T.fonts.log_size))
+                        .style(primary_button_style)
+                        .on_press_maybe(
+                            (!self.is_read_only() && block.writable)
+                                .then_some(action(Action::Apply))
+                        ),
+                    link("Discard".into(), Action::Discard)
+                ]);
+            } else if let Some(yaml) = &p.proposal
+                && !busy
+            {
+                body = body.push(link(
+                    "Review proposed change".into(),
+                    Action::Review(yaml.clone()),
+                ));
             }
             if p.snapshot {
                 body = body.push(small(
                     "Using the approved snapshot after a streaming error.".into(),
                 ));
             }
-            if let Some(i) = p.reads.last()
-                && let Some(s) = p.sources.get(*i)
-            {
+            if !p.reads.is_empty() {
                 body = body.push(link(
-                    format!("Read [{}] {} ↗", i, s.label),
-                    Action::Open(*i),
+                    format!(
+                        "{} {} evidence reads",
+                        if p.show_reads { "▾" } else { "▸" },
+                        p.reads.len()
+                    ),
+                    Action::Reads,
                 ));
+                if p.show_reads {
+                    for &i in &p.reads {
+                        if let Some(s) = p.sources.get(i) {
+                            body = body.push(link(format!("[{i}] {} ↗", s.label), Action::Open(i)))
+                        }
+                    }
+                }
             }
             if busy {
-                body = body
-                    .push(title("Investigating…".into()))
-                    .push(text(&p.partial).size(T.fonts.ui_size))
+                body =
+                    body.push(title("Investigating…".into()))
+                        .push(crate::assistant_markdown::view(
+                            &p.partial,
+                            |s| action(Action::Copy(s)),
+                            |i| action(Action::Open(i)),
+                            |s| action(Action::Review(s)),
+                        ))
             }
             if let Some(e) = &p.error {
                 body = body.push(small(e.clone()).color(color(T.text.error)))
             }
-            if p.file.is_none() {
+            if !p.sources.is_empty() {
                 body = body.push(link(
                     format!(
                         "{} {} sources",
@@ -706,5 +986,69 @@ mod tests {
         let _ = shell.explain_file("password=secret".into());
         assert!(!shell.assistant.file.as_ref().unwrap().contains("secret"));
         assert!(shell.assistant.sources.is_empty() && !shell.assistant.approved);
+    }
+
+    #[test]
+    fn diagnostic_supplies_service_without_credentials_and_review_preserves_siblings() {
+        let store = Store::new(Default::default());
+        let backend = BackendId("test".into());
+        let (mut shell, _) = Shell::boot(store, backend, None, None);
+        let yaml = "services:\n  app:\n    image: shop/app:2\n    ports: [\"8443:9000\"]\n    restart: unless-stopped\n    environment:\n      SECRET: do-not-share\n  other:\n    image: unrelated:3\n";
+        let mut doc = editor::Editor::compose(
+            "compose.yml",
+            yaml,
+            vec![Arc::new(dockyard_compose::Services::new(
+                Some("demo".into()),
+                None,
+            ))],
+        );
+        doc.refresh(&shell.store, &shell.backend);
+        let (_, issues) = doc.issues().unwrap();
+        let (index, (_, msg)) = issues
+            .into_iter()
+            .enumerate()
+            .find(|(_, (_, m))| m.contains("Published service"))
+            .unwrap();
+        shell.editor = Some(doc);
+        let _ = shell.explain_diagnostic(index, msg);
+        let first = &shell.assistant.sources[0];
+        assert!(
+            first.detail.contains("shop/app:2") && first.detail.contains("8443:9000"),
+            "{}",
+            first.detail
+        );
+        assert!(!first.detail.contains("do-not-share") && !first.detail.contains("unrelated"));
+        let _ = shell.assistant_update(Action::Review("healthcheck:\n  test: [CMD, true]".into()));
+        assert!(
+            shell.assistant.review.is_some(),
+            "{:?}",
+            shell.assistant.error
+        );
+        let _ = shell.assistant_update(Action::Apply);
+        let text = shell.editor.as_ref().unwrap().active_text();
+        assert!(
+            text.contains("healthcheck:")
+                && text.contains("do-not-share")
+                && text.contains("unrelated:3")
+        );
+        let _ = shell.update(Message::Editor(editor::Message::Undo));
+        assert_eq!(shell.editor.as_ref().unwrap().active_text(), yaml);
+        let _ = shell.assistant_update(Action::Review("mem_limit: 256m".into()));
+        let _ = shell.update(Message::Editor(editor::Message::HoverReplace(
+            0..0,
+            "# unsaved edit\n".into(),
+        )));
+        let _ = shell.assistant_update(Action::Apply);
+        assert!(
+            shell
+                .assistant
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("document changed"))
+        );
+        assert_eq!(
+            shell.editor.as_ref().unwrap().active_text(),
+            format!("# unsaved edit\n{yaml}")
+        );
     }
 }
