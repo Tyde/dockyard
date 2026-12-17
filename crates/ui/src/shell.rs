@@ -3,8 +3,9 @@ mod dock;
 use crate::{
     T, color, compose, compose_output, connections, diagnostics, editor, files, font_ui_medium,
     font_ui_semibold, ghost_button_style, h_divider, host_terminal, image_actions, inspector,
-    lifecycle, logs, menu, primary_button_style, problems, remote, resources, search,
-    secondary_button_style, security, stacks, terminal, tooltip_box, tree, v_divider,
+    lifecycle, logs, menu, prefs, primary_button_style, problems, remote, resources, search,
+    secondary_button_style, security, settings_modal, stacks, terminal, tooltip_box, tree,
+    v_divider,
 };
 use crate::{prune, resource_forms};
 use dock::{Place, Tab};
@@ -508,12 +509,16 @@ struct Shell {
     settings: Settings,
     settings_path: Option<PathBuf>,
     settings_dirty: bool,
+    settings_modal: settings_modal::Controls,
 }
 
 #[derive(Clone, Debug)]
 enum Message {
     /// Debounced save of pending settings changes.
     SettingsTick,
+    /// Opens the Settings dialog (Cmd/Ctrl+, , toolbar gear, Search Everywhere).
+    OpenSettings,
+    SettingsModal(settings_modal::Message),
     SelectAssistant(bool),
     InvestigateAssistant(dockyard_diagnostics::FindingKind),
     Assistant(assistant::Action),
@@ -842,6 +847,7 @@ impl Shell {
                 settings: Settings::default(),
                 settings_path: None,
                 settings_dirty: false,
+                settings_modal: Default::default(),
             },
             Task::batch([
                 Task::done(Message::Refresh {
@@ -876,7 +882,8 @@ impl Shell {
     }
 
     fn overlay_open(&self) -> bool {
-        self.search.open
+        self.settings_modal.is_open()
+            || self.search.open
             || self.menu.is_open()
             || self.logs.is_picker_open()
             || self.editor_tags_open()
@@ -1244,6 +1251,9 @@ impl Shell {
     }
 
     fn active_image_lookup(&self) -> Option<dockyard_editor::ImageContextLookupFn> {
+        if !prefs::registry_lookups() {
+            return None;
+        }
         self.image_lookup
             .clone()
             .or_else(|| {
@@ -1681,6 +1691,7 @@ impl Shell {
                     }
                     Task::none()
                 }
+                search::QuickAction::Settings => self.update(Message::OpenSettings),
                 search::QuickAction::ManageConnections => {
                     self.update(Message::Connections(connections::Message::OpenModal))
                 }
@@ -2917,12 +2928,45 @@ impl Shell {
             bottom: layout.bottom_height.unwrap_or(defaults.bottom),
         };
         self.window = restored_window_size(&settings.window);
-        if let Some(terminals) = &mut self.terminals {
-            terminals.set_shell(&settings.exec.default_shell);
-        }
+        self.apply_runtime_settings(&settings);
         self.settings = settings;
         self.settings_path = path;
         self.settings_dirty = false;
+    }
+
+    /// Applies preferences that widgets read directly: log display, exec shell and the
+    /// editor, registry and safety gates.
+    fn apply_runtime_settings(&mut self, settings: &Settings) {
+        prefs::apply(settings);
+        self.logs
+            .set_display(settings.logs.wrap, settings.logs.timestamps);
+        if let Some(terminals) = &mut self.terminals {
+            terminals.set_shell(&settings.exec.default_shell);
+        }
+    }
+
+    /// Takes the preferences chosen in the Settings dialog. Layout and window state stay as
+    /// they are, because the dialog does not edit them.
+    fn commit_settings(&mut self, mut next: Settings) {
+        next.version = self.settings.version;
+        next.layout = self.settings.layout.clone();
+        next.window = self.settings.window.clone();
+        self.apply_runtime_settings(&next);
+        self.replace_settings(next);
+    }
+
+    /// Edits one setting in place, marking settings dirty only when a value changes.
+    fn change_settings(&mut self, change: impl FnOnce(&mut Settings)) {
+        let mut next = self.settings.clone();
+        change(&mut next);
+        self.replace_settings(next);
+    }
+
+    fn replace_settings(&mut self, next: Settings) {
+        if next != self.settings {
+            self.settings = next;
+            self.settings_dirty = true;
+        }
     }
 
     /// Current settings, including layout changes made since startup.
@@ -2972,6 +3016,23 @@ impl Shell {
     fn apply_update(&mut self, msg: Message) -> Task<Message> {
         match msg {
             Message::SettingsTick => self.flush_settings(),
+            Message::OpenSettings => {
+                self.menu.close();
+                self.search.close();
+                self.settings_modal
+                    .open(&self.settings, self.is_production());
+            }
+            Message::SettingsModal(msg) => match self.settings_modal.update(msg) {
+                Some(settings_modal::Outcome::Apply(settings)) => self.commit_settings(settings),
+                Some(settings_modal::Outcome::ManageConnections) => {
+                    return self.update(Message::Connections(connections::Message::OpenModal));
+                }
+                Some(settings_modal::Outcome::OpenAssistant) => {
+                    self.assistant_selected = true;
+                    return self.update(Message::Assistant(assistant::Action::Settings));
+                }
+                None => {}
+            },
             Message::WindowKey(id, key, physical_key, modifiers, captured) => {
                 if id == self.dock.main
                     || (self.dock.is_logs_window(id) && self.logs.is_picker_open())
@@ -4075,6 +4136,12 @@ impl Shell {
                 Some(logs::Action::FocusPicker) => {
                     return iced::widget::operation::focus(logs::PICKER_INPUT_ID);
                 }
+                Some(logs::Action::DisplayChanged { wrap, timestamps }) => {
+                    self.change_settings(|settings| {
+                        settings.logs.wrap = wrap;
+                        settings.logs.timestamps = timestamps;
+                    });
+                }
                 None => {}
             },
             Message::CopyField(label, value) => {
@@ -4123,6 +4190,13 @@ impl Shell {
                 modifiers,
                 captured,
             } => {
+                if self.settings_modal.is_open() {
+                    if key == Key::Named(Named::Escape) {
+                        return self
+                            .update(Message::SettingsModal(settings_modal::Message::Cancel));
+                    }
+                    return Task::none();
+                }
                 if self
                     .stacks
                     .as_ref()
@@ -4273,6 +4347,7 @@ impl Shell {
                 if modifiers.command() && !captured {
                     match key.to_latin(physical_key) {
                         Some('s') => self.save_compose(),
+                        Some(',') => return self.update(Message::OpenSettings),
                         Some('o') if self.stacks.is_some() => {
                             return self.update(Message::Stacks(stacks::Message::PickComposeFile));
                         }
@@ -4719,6 +4794,25 @@ impl Shell {
                 .style(secondary_button_style)
                 .on_press(Message::SwitchPane)
             }),
+            tooltip(
+                button(
+                    container(crate::icons::gear(if self.settings_modal.is_open() {
+                        T.text.on_accent
+                    } else {
+                        T.text.secondary
+                    }))
+                    .center(26.0),
+                )
+                .padding(0)
+                .style(ghost_button_style(self.settings_modal.is_open()))
+                .on_press(Message::OpenSettings),
+                tooltip_box(if cfg!(target_os = "macos") {
+                    "Settings (⌘,)"
+                } else {
+                    "Settings (Ctrl+,)"
+                }),
+                tooltip::Position::Bottom,
+            ),
             tooltip(
                 button(
                     container(
@@ -5349,6 +5443,9 @@ impl Shell {
         .spacing(U / 4.)
         .into();
 
+        if let Some(modal) = self.settings_modal.view() {
+            return stack![root, modal.map(Message::SettingsModal)].into();
+        }
         if let Some(stacks) = &self.stacks
             && stacks.is_modal_open()
         {
@@ -9235,5 +9332,125 @@ mod settings_tests {
         let _ = shell.update(Message::SettingsTick);
         assert!(!shell.settings_dirty);
         assert!(shell.settings().layout.inspector_width.is_some());
+    }
+}
+
+#[cfg(test)]
+mod settings_modal_tests {
+    use super::*;
+    use dockyard_core::{Settings, Store};
+
+    fn boot() -> Shell {
+        let (mut shell, _) = Shell::boot(
+            Store::new(Default::default()),
+            BackendId("docker:local".into()),
+            Some(Workspace::Examples(vec![], None)),
+            None,
+        );
+        shell.apply_settings(Settings::default(), None);
+        shell
+    }
+
+    fn key(key: Key, physical: keyboard::key::Code, modifiers: Modifiers) -> Message {
+        Message::Key {
+            key,
+            physical_key: keyboard::key::Physical::Code(physical),
+            modifiers,
+            captured: false,
+        }
+    }
+
+    #[test]
+    fn ctrl_comma_opens_settings_and_escape_discards_the_draft() {
+        let mut shell = boot();
+        let _ = shell.update(key(
+            Key::Character(",".into()),
+            keyboard::key::Code::Comma,
+            Modifiers::COMMAND,
+        ));
+        assert!(shell.settings_modal.is_open());
+        let _ = shell.update(Message::SettingsModal(settings_modal::Message::Wrap(true)));
+        let _ = shell.update(key(
+            Key::Named(Named::Escape),
+            keyboard::key::Code::Escape,
+            Modifiers::empty(),
+        ));
+        assert!(!shell.settings_modal.is_open());
+        assert!(!shell.settings().logs.wrap);
+    }
+
+    #[test]
+    fn search_action_opens_settings_and_manage_connections_hands_off() {
+        let mut shell = boot();
+        let _ = shell.activate_search_target(search::Target::Action(search::QuickAction::Settings));
+        assert!(shell.settings_modal.is_open());
+        let _ = shell.update(Message::SettingsModal(
+            settings_modal::Message::ManageConnections,
+        ));
+        assert!(!shell.settings_modal.is_open());
+    }
+
+    #[test]
+    fn apply_persists_to_settings_and_ok_closes() {
+        let mut shell = boot();
+        let _ = shell.update(Message::OpenSettings);
+        let _ = shell.update(Message::SettingsModal(settings_modal::Message::Timestamps(
+            false,
+        )));
+        let _ = shell.update(Message::SettingsModal(settings_modal::Message::Apply));
+        assert!(shell.settings_dirty);
+        assert!(!shell.settings().logs.timestamps);
+        assert!(shell.settings_modal.is_open());
+        let _ = shell.update(Message::SettingsModal(settings_modal::Message::Ok));
+        assert!(!shell.settings_modal.is_open());
+    }
+
+    #[test]
+    fn invalid_tail_is_rejected_and_out_of_range_is_clamped() {
+        let mut shell = boot();
+        let _ = shell.update(Message::OpenSettings);
+        let _ = shell.update(Message::SettingsModal(settings_modal::Message::TailInput(
+            "ten".into(),
+        )));
+        let _ = shell.update(Message::SettingsModal(settings_modal::Message::Ok));
+        assert!(shell.settings_modal.is_open());
+        assert_eq!(shell.settings().logs.tail, Settings::default().logs.tail);
+
+        let _ = shell.update(Message::SettingsModal(settings_modal::Message::TailInput(
+            "99999".into(),
+        )));
+        let _ = shell.update(Message::SettingsModal(settings_modal::Message::Ok));
+        assert_eq!(shell.settings().logs.tail, dockyard_core::MAX_LOG_TAIL);
+    }
+
+    #[test]
+    fn logs_toolbar_toggles_sync_with_settings_both_ways() {
+        let mut shell = boot();
+        let _ = shell.update(Message::Logs(logs::Message::ToggleWrap));
+        let _ = shell.update(Message::Logs(logs::Message::ToggleTimestamps));
+        assert!(shell.settings().logs.wrap);
+        assert!(!shell.settings().logs.timestamps);
+        assert!(shell.settings_dirty);
+        assert_eq!(shell.logs.display(), (true, false));
+
+        let _ = shell.update(Message::OpenSettings);
+        let _ = shell.update(Message::SettingsModal(settings_modal::Message::Wrap(false)));
+        let _ = shell.update(Message::SettingsModal(settings_modal::Message::Ok));
+        assert!(!shell.settings().logs.wrap);
+        assert_eq!(shell.logs.display(), (false, false));
+    }
+
+    #[test]
+    fn settings_round_trip_keeps_layout_and_window_state() {
+        let mut shell = boot();
+        shell.show_inspector = false;
+        let _ = shell.update(Message::Resize(Size::new(1200., 800.)));
+        let layout = shell.settings().layout.clone();
+        assert!(!layout.inspector_visible);
+        let _ = shell.update(Message::OpenSettings);
+        let _ = shell.update(Message::SettingsModal(settings_modal::Message::Indent(1)));
+        let _ = shell.update(Message::SettingsModal(settings_modal::Message::Ok));
+        assert_eq!(shell.settings().layout, layout);
+        assert_eq!(shell.settings().editor.indent, 3);
     }
 }

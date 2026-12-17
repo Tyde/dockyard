@@ -832,6 +832,19 @@ pub(crate) fn modal<'a, M: Clone + 'a>(
     close: M,
     absorb: M,
 ) -> Element<'a, M> {
+    modal_sized(MODAL_WIDTH, title, body, footer, error, close, absorb)
+}
+
+/// [`modal`] with a card of `width` logical pixels, for dialogs with side panels.
+pub(crate) fn modal_sized<'a, M: Clone + 'a>(
+    width: f32,
+    title: String,
+    body: Element<'a, M>,
+    footer: Element<'a, M>,
+    error: Option<String>,
+    close: M,
+    absorb: M,
+) -> Element<'a, M> {
     let mut body_col = column![body].spacing(U * 2.0);
     if let Some(message) = error {
         body_col = body_col.push(
@@ -854,7 +867,7 @@ pub(crate) fn modal<'a, M: Clone + 'a>(
         h_divider(),
         container(footer).padding([U * 2.0, U * 3.0]).width(Fill),
     ])
-    .width(MODAL_WIDTH)
+    .width(width)
     .clip(true)
     .style(|_| container::Style {
         background: Some(color(T.bg.panel).into()),

@@ -35,6 +35,11 @@ pub(crate) enum Action {
     Copy(String),
     ClearScope,
     FocusPicker,
+    /// Wrap or timestamp display changed; the shell keeps these in settings.
+    DisplayChanged {
+        wrap: bool,
+        timestamps: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +58,8 @@ pub(crate) enum Message {
     PickerSelectAll,
     PickerSelectNone,
     Follow,
+    ToggleWrap,
+    ToggleTimestamps,
     Scroll(f32),
     ClickRow(usize),
     CopySelected,
@@ -94,6 +101,8 @@ pub(crate) struct Logs {
     last_click: Option<(usize, std::time::Instant)>,
     offset: f32,
     follow: bool,
+    wrap: bool,
+    timestamps: bool,
     viewport: Rc<Cell<Size>>,
     picker_open: bool,
     picker_anchor: Option<Rectangle>,
@@ -119,6 +128,8 @@ impl Default for Logs {
             last_click: None,
             offset: 0.0,
             follow: true,
+            wrap: false,
+            timestamps: true,
             viewport: Rc::new(Cell::new(Size::ZERO)),
             picker_open: false,
             picker_anchor: None,
@@ -374,12 +385,55 @@ impl Logs {
             return false;
         };
         self.selected_entry = Some(index);
-        self.offset = (position as f32 * T.sizes.log_row).min(self.max_offset());
+        self.offset = self
+            .row_layout(self.viewport.get().width)
+            .top(position)
+            .min(self.max_offset());
         true
     }
 
     fn max_offset(&self) -> f32 {
-        (self.hits.len() as f32 * T.sizes.log_row - self.viewport.get().height).max(0.0)
+        let rows = self.row_layout(self.viewport.get().width);
+        (rows.total() - self.viewport.get().height).max(0.0)
+    }
+
+    fn row_layout(&self, width: f32) -> RowLayout {
+        RowLayout::new(
+            &self.entries,
+            &self.hits,
+            self.wrap,
+            self.timestamps,
+            source_column_width(&self.services),
+            width,
+        )
+    }
+
+    fn display_action(&self) -> Action {
+        Action::DisplayChanged {
+            wrap: self.wrap,
+            timestamps: self.timestamps,
+        }
+    }
+
+    /// Applies persisted display preferences without emitting an action.
+    pub(crate) fn set_display(&mut self, wrap: bool, timestamps: bool) {
+        self.wrap = wrap;
+        self.timestamps = timestamps;
+        self.clamp_offset();
+    }
+
+    /// Wrap and timestamp display as currently shown in the toolbar.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn display(&self) -> (bool, bool) {
+        (self.wrap, self.timestamps)
+    }
+
+    fn clamp_offset(&mut self) {
+        self.offset = if self.follow {
+            self.max_offset()
+        } else {
+            self.offset.min(self.max_offset())
+        };
     }
     fn matches(&self, entry: &Entry, query: &str) -> bool {
         let level_ok = match self.level {
@@ -495,6 +549,16 @@ impl Logs {
                     }
                 }
                 self.refilter();
+            }
+            Message::ToggleWrap => {
+                self.wrap = !self.wrap;
+                self.clamp_offset();
+                return Some(self.display_action());
+            }
+            Message::ToggleTimestamps => {
+                self.timestamps = !self.timestamps;
+                self.clamp_offset();
+                return Some(self.display_action());
             }
             Message::Follow => {
                 self.follow = !self.follow;
@@ -913,6 +977,32 @@ impl Logs {
                 ));
         }
 
+        let display_pill = |label: &'static str, on: bool, msg: Message, tip: &'static str| {
+            tooltip(
+                button(text(label).size(T.fonts.log_size).color(color(if on {
+                    T.text.on_accent
+                } else {
+                    T.text.secondary
+                })))
+                .padding([u * 0.75, u * 1.75])
+                .style(ghost_button_style(on))
+                .on_press(msg),
+                tooltip_box(tip),
+                tooltip::Position::Top,
+            )
+        };
+        bar = bar.push(display_pill(
+            "Wrap",
+            self.wrap,
+            Message::ToggleWrap,
+            "Wrap long lines instead of scrolling sideways",
+        ));
+        bar = bar.push(display_pill(
+            "Timestamps",
+            self.timestamps,
+            Message::ToggleTimestamps,
+            "Show or hide the timestamp column",
+        ));
         bar = bar.push(v_divider(16.0)).push(
             text_input("Filter logs", &self.query)
                 .on_input(Message::Filter)
@@ -1355,6 +1445,8 @@ impl Logs {
             selected_entry: self.selected_entry,
             offset: self.offset,
             follow: self.follow,
+            wrap: self.wrap,
+            timestamps: self.timestamps,
             viewport: self.viewport.clone(),
         })
     }
@@ -1520,8 +1612,31 @@ struct LogRows<'a> {
     selected_entry: Option<usize>,
     offset: f32,
     follow: bool,
+    wrap: bool,
+    timestamps: bool,
     viewport: Rc<Cell<Size>>,
 }
+impl LogRows<'_> {
+    fn rows(&self, width: f32) -> RowLayout {
+        RowLayout::new(
+            self.entries,
+            self.hits,
+            self.wrap,
+            self.timestamps,
+            source_column_width(self.services),
+            width,
+        )
+    }
+
+    fn scroll_offset(&self, rows: &RowLayout, height: f32) -> f32 {
+        if self.follow {
+            (rows.total() - height).max(0.0)
+        } else {
+            self.offset
+        }
+    }
+}
+
 impl Widget<Message, iced::Theme, iced::Renderer> for LogRows<'_> {
     fn size(&self) -> Size<Length> {
         Size::new(Length::Fill, Length::Fill)
@@ -1562,13 +1677,9 @@ impl Widget<Message, iced::Theme, iced::Renderer> for LogRows<'_> {
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if let Some(p) = cursor.position_in(bounds) {
-                    let h = T.sizes.log_row;
-                    let offset = if self.follow {
-                        (self.hits.len() as f32 * h - bounds.height).max(0.0)
-                    } else {
-                        self.offset
-                    };
-                    let i = ((p.y + offset) / h) as usize;
+                    let rows = self.rows(bounds.width);
+                    let offset = self.scroll_offset(&rows, bounds.height);
+                    let i = rows.index_at(p.y + offset);
                     if i < self.hits.len() {
                         shell.publish(Message::ClickRow(i));
                         shell.capture_event();
@@ -1589,32 +1700,26 @@ impl Widget<Message, iced::Theme, iced::Renderer> for LogRows<'_> {
         _: &Rectangle,
     ) {
         use iced::advanced::Renderer as _;
-        use iced::advanced::text::Renderer as _;
         let b = layout.bounds();
         let h = T.sizes.log_row;
-        let offset = if self.follow {
-            (self.hits.len() as f32 * h - b.height).max(0.0)
-        } else {
-            self.offset
-        };
-        let hover = cursor.position_in(b).map(|p| ((p.y + offset) / h) as usize);
-        let first = (offset / h).floor() as usize;
-        let last = (((offset + b.height) / h).ceil() as usize + 1).min(self.hits.len());
+        let rows = self.rows(b.width);
+        let offset = self.scroll_offset(&rows, b.height);
+        let hover = cursor.position_in(b).map(|p| rows.index_at(p.y + offset));
+        let first = rows.index_at(offset);
+        let last = rows
+            .index_at(offset + b.height)
+            .saturating_add(2)
+            .min(self.hits.len());
         let font = Font {
             family: iced::font::Family::Name(T.fonts.code_family),
             ..Font::default()
         };
-        let cw = T.fonts.log_size * 0.6;
-        let source_width = self
-            .services
-            .iter()
-            .map(|src| src.name.chars().count())
-            .max()
-            .unwrap_or_default()
-            .clamp(8, MAX_CHARS + 1) as f32
-            * cw;
-        let level_x = b.x + T.sizes.unit * 3. + 16. * cw + source_width;
-        let message_x = level_x + 7. * cw;
+        let cw = char_width();
+        let source_width = source_column_width(self.services);
+        let source_x = b.x + T.sizes.unit * 3.0 + time_lead(self.timestamps);
+        let level_x = b.x + level_offset(self.timestamps, source_width);
+        let message_x = b.x + message_offset(self.timestamps, source_width);
+        let columns = message_columns(b.width, self.timestamps, source_width);
         renderer.with_layer(b, |r| {
             r.fill_quad(
                 renderer::Quad {
@@ -1626,7 +1731,9 @@ impl Widget<Message, iced::Theme, iced::Renderer> for LogRows<'_> {
             for i in first..last {
                 let hit_idx = self.hits[i];
                 let entry = &self.entries[hit_idx];
-                let y = b.y + i as f32 * h - offset;
+                let row_top = rows.top(i);
+                let row_h = rows.top(i + 1) - row_top;
+                let y = b.y + row_top - offset;
                 let selected = self.selected_entry == Some(hit_idx);
                 let (tint, level_color) = match entry.line.level {
                     LogLevel::Warn => (Some(T.bg.warn), T.status.warn),
@@ -1636,14 +1743,14 @@ impl Widget<Message, iced::Theme, iced::Renderer> for LogRows<'_> {
                 if selected {
                     r.fill_quad(
                         renderer::Quad {
-                            bounds: Rectangle::new(Point::new(b.x, y), Size::new(b.width, h)),
+                            bounds: Rectangle::new(Point::new(b.x, y), Size::new(b.width, row_h)),
                             ..Default::default()
                         },
                         color(T.bg.selection),
                     );
                     r.fill_quad(
                         renderer::Quad {
-                            bounds: Rectangle::new(Point::new(b.x, y), Size::new(2.0, h)),
+                            bounds: Rectangle::new(Point::new(b.x, y), Size::new(2.0, row_h)),
                             ..Default::default()
                         },
                         color(T.border.accent),
@@ -1651,7 +1758,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for LogRows<'_> {
                 } else if let Some(bg) = tint {
                     r.fill_quad(
                         renderer::Quad {
-                            bounds: Rectangle::new(Point::new(b.x, y), Size::new(b.width, h)),
+                            bounds: Rectangle::new(Point::new(b.x, y), Size::new(b.width, row_h)),
                             ..Default::default()
                         },
                         color(bg),
@@ -1659,7 +1766,7 @@ impl Widget<Message, iced::Theme, iced::Renderer> for LogRows<'_> {
                 } else if hover == Some(i) {
                     r.fill_quad(
                         renderer::Quad {
-                            bounds: Rectangle::new(Point::new(b.x, y), Size::new(b.width, h)),
+                            bounds: Rectangle::new(Point::new(b.x, y), Size::new(b.width, row_h)),
                             ..Default::default()
                         },
                         iced::Color::from_rgba(1.0, 1.0, 1.0, 0.03),
@@ -1671,16 +1778,17 @@ impl Widget<Message, iced::Theme, iced::Renderer> for LogRows<'_> {
                     .position(|src| src.id == entry.id)
                     .unwrap_or(0);
                 let name = self.services.get(svc).map_or("", |src| src.name.as_str());
-                let time = entry.line.at.strftime("%H:%M:%S%.3f").to_string();
                 let level = entry
                     .line
                     .tag
                     .clone()
                     .unwrap_or_else(|| format!("{:?}", entry.line.level).to_uppercase());
                 let x = b.x + T.sizes.unit * 3.0;
-                for (s, px, width, c) in [
-                    (
-                        time.to_owned(),
+                let mut cells: Vec<(String, f32, f32, crate::theme::Rgba)> = Vec::with_capacity(3);
+                if self.timestamps {
+                    let time = entry.line.at.strftime("%H:%M:%S%.3f").to_string();
+                    cells.push((
+                        time,
                         x,
                         12.0 * cw,
                         if selected {
@@ -1690,53 +1798,46 @@ impl Widget<Message, iced::Theme, iced::Renderer> for LogRows<'_> {
                         } else {
                             T.text.line_number
                         },
-                    ),
-                    (
-                        source_label(name),
-                        x + 14.0 * cw,
-                        source_width,
-                        T.log_color(svc),
-                    ),
-                    (
-                        level,
-                        level_x,
-                        5.0 * cw,
-                        if selected && entry.line.level == LogLevel::Error {
-                            T.text.error_on_selection
-                        } else if selected && entry.line.level == LogLevel::Warn {
-                            T.text.warn_card_title
-                        } else {
-                            level_color
-                        },
-                    ),
-                    (
-                        without_leading_timestamp(&strip_ansi(&entry.line.text)).to_owned(),
+                    ));
+                }
+                cells.push((source_label(name), source_x, source_width, T.log_color(svc)));
+                cells.push((
+                    level,
+                    level_x,
+                    5.0 * cw,
+                    if selected && entry.line.level == LogLevel::Error {
+                        T.text.error_on_selection
+                    } else if selected && entry.line.level == LogLevel::Warn {
+                        T.text.warn_card_title
+                    } else {
+                        level_color
+                    },
+                ));
+                let message = message_text(entry);
+                let message_w = (b.x + b.width - message_x).max(0.0);
+                let lines = if self.wrap {
+                    wrap_lines(&message, columns)
+                } else {
+                    vec![message]
+                };
+                for (s, px, width, c) in cells {
+                    draw_cell(r, font, s, px, y, width, h, c, b);
+                }
+                for (line_no, line) in lines.into_iter().enumerate() {
+                    draw_cell(
+                        r,
+                        font,
+                        line,
                         message_x,
-                        (b.x + b.width - message_x).max(0.0),
+                        y + line_no as f32 * h,
+                        message_w,
+                        h,
                         T.text.primary,
-                    ),
-                ] {
-                    r.fill_text(
-                        Text {
-                            content: s,
-                            bounds: Size::new(width, h),
-                            size: Pixels(T.fonts.log_size),
-                            line_height: LineHeight::Absolute(Pixels(h)),
-                            font,
-                            align_x: Alignment::Left,
-                            align_y: alignment::Vertical::Center,
-                            shaping: Shaping::Basic,
-                            wrapping: Wrapping::None,
-                        },
-                        Point::new(px, y + h / 2.0),
-                        color(c),
-                        Rectangle::new(Point::new(px, y), Size::new(width, h))
-                            .intersection(&b)
-                            .unwrap_or(Rectangle::new(Point::ORIGIN, Size::ZERO)),
+                        b,
                     );
                 }
             }
-            let total_h = self.hits.len() as f32 * h;
+            let total_h = rows.total();
             if total_h > b.height && b.height > 0.0 {
                 let thumb_h = ((b.height / total_h) * b.height).max(20.0).min(b.height);
                 let max_off = (total_h - b.height).max(1.0);
@@ -1767,19 +1868,163 @@ impl Widget<Message, iced::Theme, iced::Renderer> for LogRows<'_> {
     ) -> mouse::Interaction {
         let b = layout.bounds();
         if let Some(p) = cursor.position_in(b) {
-            let h = T.sizes.log_row;
-            let offset = if self.follow {
-                (self.hits.len() as f32 * h - b.height).max(0.0)
-            } else {
-                self.offset
-            };
-            let i = ((p.y + offset) / h) as usize;
-            if i < self.hits.len() {
+            let rows = self.rows(b.width);
+            let offset = self.scroll_offset(&rows, b.height);
+            if rows.index_at(p.y + offset) < self.hits.len() {
                 return mouse::Interaction::Pointer;
             }
         }
         mouse::Interaction::default()
     }
+}
+
+/// Paints one text cell in a row. Single-line cells sit on the row's centre line.
+#[allow(clippy::too_many_arguments)]
+fn draw_cell(
+    r: &mut iced::Renderer,
+    font: Font,
+    content: String,
+    px: f32,
+    y: f32,
+    width: f32,
+    h: f32,
+    c: crate::theme::Rgba,
+    clip: Rectangle,
+) {
+    use iced::advanced::text::Renderer as _;
+    r.fill_text(
+        Text {
+            content,
+            bounds: Size::new(width, h),
+            size: Pixels(T.fonts.log_size),
+            line_height: LineHeight::Absolute(Pixels(h)),
+            font,
+            align_x: Alignment::Left,
+            align_y: alignment::Vertical::Center,
+            shaping: Shaping::Basic,
+            wrapping: Wrapping::None,
+        },
+        Point::new(px, y + h / 2.0),
+        color(c),
+        Rectangle::new(Point::new(px, y), Size::new(width, h))
+            .intersection(&clip)
+            .unwrap_or(Rectangle::new(Point::ORIGIN, Size::ZERO)),
+    );
+}
+
+/// Vertical placement of the visible rows. Each row is one log line tall, or one row per
+/// wrapped line when wrapping. Wrapping keeps a prefix table so scrolling stays exact.
+struct RowLayout {
+    line: f32,
+    count: usize,
+    /// Top of every row followed by the total height. Present only when wrapping.
+    tops: Option<Vec<f32>>,
+}
+
+impl RowLayout {
+    fn new(
+        entries: &[Entry],
+        hits: &[usize],
+        wrap: bool,
+        timestamps: bool,
+        source_width: f32,
+        width: f32,
+    ) -> Self {
+        let line = T.sizes.log_row;
+        let count = hits.len();
+        if !wrap {
+            return Self {
+                line,
+                count,
+                tops: None,
+            };
+        }
+        let columns = message_columns(width, timestamps, source_width);
+        let mut tops = Vec::with_capacity(count + 1);
+        let mut y = 0.0;
+        tops.push(y);
+        for &hit in hits {
+            let lines = wrapped_line_count(&message_text(&entries[hit]), columns);
+            y += lines as f32 * line;
+            tops.push(y);
+        }
+        Self {
+            line,
+            count,
+            tops: Some(tops),
+        }
+    }
+
+    fn total(&self) -> f32 {
+        self.top(self.count)
+    }
+
+    fn top(&self, row: usize) -> f32 {
+        match &self.tops {
+            Some(tops) => tops[row.min(tops.len() - 1)],
+            None => row as f32 * self.line,
+        }
+    }
+
+    /// Index of the row under `y`. Past the last row this returns the row count.
+    fn index_at(&self, y: f32) -> usize {
+        match &self.tops {
+            Some(tops) => tops.partition_point(|&top| top <= y).saturating_sub(1),
+            None => (y / self.line).max(0.0) as usize,
+        }
+    }
+}
+
+fn char_width() -> f32 {
+    T.fonts.log_size * 0.6
+}
+
+fn source_column_width(services: &[Source]) -> f32 {
+    services
+        .iter()
+        .map(|src| src.name.chars().count())
+        .max()
+        .unwrap_or_default()
+        .clamp(8, MAX_CHARS + 1) as f32
+        * char_width()
+}
+
+/// Space before the source column: the timestamp column and its gap, when shown.
+fn time_lead(timestamps: bool) -> f32 {
+    if timestamps { 14.0 * char_width() } else { 0.0 }
+}
+
+/// Offset of the level column from the row's left edge.
+fn level_offset(timestamps: bool, source_width: f32) -> f32 {
+    T.sizes.unit * 3.0 + time_lead(timestamps) + 2.0 * char_width() + source_width
+}
+
+fn message_offset(timestamps: bool, source_width: f32) -> f32 {
+    level_offset(timestamps, source_width) + 7.0 * char_width()
+}
+
+fn message_columns(width: f32, timestamps: bool, source_width: f32) -> usize {
+    let available = width - message_offset(timestamps, source_width);
+    ((available / char_width()).floor().max(1.0)) as usize
+}
+
+fn message_text(entry: &Entry) -> String {
+    without_leading_timestamp(&strip_ansi(&entry.line.text)).to_owned()
+}
+
+fn wrapped_line_count(text: &str, columns: usize) -> usize {
+    text.chars().count().div_ceil(columns).max(1)
+}
+
+fn wrap_lines(text: &str, columns: usize) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return vec![String::new()];
+    }
+    chars
+        .chunks(columns)
+        .map(|chunk| chunk.iter().collect())
+        .collect()
 }
 
 #[cfg(test)]
@@ -2252,5 +2497,46 @@ mod tests {
             "No containers selected — click to choose"
         );
         assert!(trigger_tooltip(&all[..1], 3, None).starts_with("Showing: "));
+    }
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+
+    #[test]
+    fn wrapped_rows_split_long_messages_and_keep_scroll_math_exact() {
+        assert_eq!(wrap_lines("abcdefghij", 4), ["abcd", "efgh", "ij"]);
+        assert_eq!(wrap_lines("", 4), [""]);
+        assert_eq!(wrapped_line_count("abcdefghij", 4), 3);
+        assert_eq!(wrapped_line_count("", 4), 1);
+
+        let wrapped = RowLayout {
+            line: 10.0,
+            count: 3,
+            tops: Some(vec![0.0, 10.0, 40.0, 50.0]),
+        };
+        assert_eq!(wrapped.total(), 50.0);
+        assert_eq!(wrapped.top(2), 40.0);
+        assert_eq!(wrapped.index_at(9.9), 0);
+        assert_eq!(wrapped.index_at(10.0), 1);
+        assert_eq!(wrapped.index_at(45.0), 2);
+        assert_eq!(wrapped.index_at(50.0), 3);
+
+        let fixed = RowLayout {
+            line: 10.0,
+            count: 3,
+            tops: None,
+        };
+        assert_eq!(fixed.total(), 30.0);
+        assert_eq!(fixed.index_at(25.0), 2);
+    }
+
+    #[test]
+    fn timestamp_column_only_shifts_the_columns_after_it() {
+        let shown = message_offset(true, 100.0);
+        let hidden = message_offset(false, 100.0);
+        assert!((shown - hidden - time_lead(true)).abs() < f32::EPSILON);
+        assert!(message_columns(1000.0, false, 100.0) > message_columns(1000.0, true, 100.0));
     }
 }

@@ -284,7 +284,7 @@ impl Controls {
 
     /// Whether the typed `prune` word is required before the final Prune button enables.
     fn needs_typed(&self) -> bool {
-        self.selection.volumes || self.production
+        self.selection.volumes || (self.production && crate::prefs::typed_confirm_on_production())
     }
 
     fn typed_ok(&self) -> bool {

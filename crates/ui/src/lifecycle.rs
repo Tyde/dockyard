@@ -57,6 +57,15 @@ pub(crate) fn is_active(s: &ResourceSnapshot) -> bool {
 }
 
 impl Action {
+    /// Non-destructive actions that the `confirm_destructive` preference may run without asking.
+    /// Remove always asks.
+    fn skippable(self) -> bool {
+        matches!(
+            self,
+            Action::Start | Action::Stop | Action::Restart | Action::Pause | Action::Unpause
+        )
+    }
+
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Start => "Start",
@@ -192,6 +201,11 @@ impl Controls {
         self.confirmation.as_ref()
     }
 
+    /// Production asks for the typed name only while the Settings preference requires it.
+    fn typed_required(&self) -> bool {
+        self.production && crate::prefs::typed_confirm_on_production()
+    }
+
     /// Remove needs Force while the container is active and, on Production, the typed name.
     fn confirm_ready(&self, r: &Request, store: &Store) -> bool {
         if r.action != Action::Remove {
@@ -200,7 +214,7 @@ impl Controls {
         let Some(s) = store.get(&r.id) else {
             return false;
         };
-        (!is_active(&s) || r.remove.force) && (!self.production || self.typed == r.name)
+        (!is_active(&s) || r.remove.force) && (!self.typed_required() || self.typed == r.name)
     }
 
     pub fn refresh(&mut self, store: &Store, selected: Option<&ResourceId>) {
@@ -250,9 +264,14 @@ impl Controls {
         }
         match message {
             Message::Ask(r) if r.current(store, selected) => {
-                self.confirmation = Some(r);
-                self.typed.clear();
-                self.feedback = None;
+                if crate::prefs::needs_confirmation(self.production, r.action.skippable()) {
+                    self.confirmation = Some(r);
+                    self.typed.clear();
+                    self.feedback = None;
+                } else {
+                    self.feedback = None;
+                    self.dispatch(r, store, selected);
+                }
             }
             Message::SetForce(force) => {
                 if let Some(r) = &mut self.confirmation {
@@ -274,24 +293,29 @@ impl Controls {
             {
                 self.confirmation = None;
                 self.typed.clear();
-                if !r.current(store, selected) {
-                    return;
-                }
-                let id = crate::next_command_id();
-                let cmd = r.action.command(&r);
-                let label = format!("{} {}", r.action.label(), r.name);
-                self.feedback = Some(
-                    match self.docker.commands.try_send(CommandEnvelope { id, cmd }) {
-                        Ok(()) => {
-                            self.pending = Some(id);
-                            (r.id, label, false)
-                        }
-                        Err(err) => (r.id, format!("Could not send request · {err}"), true),
-                    },
-                );
+                self.dispatch(r, store, selected);
             }
             _ => {}
         }
+    }
+
+    /// Sends a request that is confirmed or skipped past confirmation. Stale targets are dropped.
+    fn dispatch(&mut self, r: Request, store: &Store, selected: Option<&ResourceId>) {
+        if !r.current(store, selected) {
+            return;
+        }
+        let id = crate::next_command_id();
+        let cmd = r.action.command(&r);
+        let label = format!("{} {}", r.action.label(), r.name);
+        self.feedback = Some(
+            match self.docker.commands.try_send(CommandEnvelope { id, cmd }) {
+                Ok(()) => {
+                    self.pending = Some(id);
+                    (r.id, label, false)
+                }
+                Err(err) => (r.id, format!("Could not send request · {err}"), true),
+            },
+        );
     }
 
     pub fn view<'a, M: Clone + 'a>(
@@ -372,7 +396,7 @@ impl Controls {
                 if is_active(s) && !r.remove.force {
                     hint = Some("Stop the container or check Force".to_owned());
                 }
-                if self.production {
+                if self.typed_required() {
                     card_col = card_col.push(
                         column![
                             small(format!("Type \"{}\" to confirm removal", r.name))
@@ -726,5 +750,49 @@ mod tests {
         let r = remove_request(&store, &target);
         controls.update(Message::Ask(r), &store, Some(&target), false);
         assert!(!controls.has_confirmation());
+    }
+
+    #[test]
+    fn confirm_off_skips_stop_on_non_production_but_never_remove() {
+        let (store, mut controls, mut rx, r) = fixture();
+        let id = Some(&r.id);
+        let mut settings = dockyard_core::Settings::default();
+        settings.safety.confirm_destructive = false;
+        crate::prefs::apply(&settings);
+
+        controls.update(Message::Ask(r.clone()), &store, id, true);
+        assert!(controls.confirmation().is_none());
+        let stop = rx.try_recv().unwrap();
+        assert_eq!(stop.cmd, Command::Stop(r.id.clone()));
+        store.apply(BackendEvent::CommandDone(stop.id, Ok(())));
+        controls.refresh(&store, id);
+
+        let remove = remove_request(&store, &r.id);
+        controls.update(Message::Ask(remove.clone()), &store, id, true);
+        assert!(controls.confirmation().is_some());
+        assert!(rx.try_recv().is_err());
+        crate::prefs::apply(&dockyard_core::Settings::default());
+    }
+
+    #[test]
+    fn typed_confirmation_preference_controls_production_remove_typing() {
+        let (store, mut controls, mut rx, r) = fixture();
+        let id = Some(&r.id);
+        controls.set_production(true);
+        let remove = remove_request(&store, &r.id);
+
+        // Typed confirmation on (default): Production Remove waits for the typed name.
+        controls.update(Message::Ask(remove.clone()), &store, id, true);
+        controls.update(Message::SetForce(true), &store, id, true);
+        controls.update(Message::Confirm(remove.clone()), &store, id, true);
+        assert!(rx.try_recv().is_err());
+
+        // Typed confirmation off: the tinted confirmation alone is enough.
+        let mut settings = dockyard_core::Settings::default();
+        settings.safety.typed_confirm_on_production = false;
+        crate::prefs::apply(&settings);
+        controls.update(Message::Confirm(remove.clone()), &store, id, true);
+        assert!(rx.try_recv().is_ok());
+        crate::prefs::apply(&dockyard_core::Settings::default());
     }
 }

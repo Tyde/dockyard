@@ -304,6 +304,9 @@ impl HoverState {
         if let Some(cached) = self.cached_image(&cache_key) {
             return Task::done(Message::ImageVersions(cache_key, Box::new(cached)));
         }
+        if !crate::prefs::registry_lookups() {
+            return Task::none();
+        }
         let Some(lookup) = providers.iter().find_map(|p| p.image_lookup_with_context()) else {
             return Task::none();
         };
@@ -328,6 +331,9 @@ impl HoverState {
             if let Some(active) = &mut self.active {
                 active.info.image_update = Some(cached);
             }
+            return Task::none();
+        }
+        if !crate::prefs::registry_lookups() {
             return Task::none();
         }
         let Some(lookup) = providers.iter().find_map(|p| p.image_lookup_with_context()) else {
@@ -835,6 +841,24 @@ impl HoverState {
             body = body.push(reg_col);
         }
 
+        if active.info.image_update.is_none()
+            && active.info.image_query.is_some()
+            && !crate::prefs::registry_lookups()
+        {
+            body = body.push(
+                column![
+                    text("REGISTRY VERSIONS")
+                        .size(10.5)
+                        .font(font_ui_medium())
+                        .color(color(T.text.muted)),
+                    text("Registry lookups are disabled in Settings")
+                        .size(T.fonts.log_size)
+                        .color(color(T.text.muted)),
+                ]
+                .spacing(U * 0.5),
+            );
+        }
+
         let chrome_h = if active.diagnostics.is_empty() {
             100.0
         } else {
@@ -1296,5 +1320,41 @@ mod tests {
                 .view(0, Size::new(800.0, 600.0), Default::default(), false)
                 .is_some()
         );
+    }
+
+    /// Counts registry requests made through the image lookup hook.
+    struct RegistryCounter(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl dockyard_editor::Provider for RegistryCounter {
+        fn provide(&self, _: &dockyard_editor::Document<'_>, _: &mut dockyard_editor::Decorations) {
+        }
+
+        fn image_lookup_with_context(&self) -> Option<dockyard_editor::ImageContextLookupFn> {
+            let calls = self.0.clone();
+            Some(Arc::new(move |image_ref: String, _| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let info = dockyard_editor::ImageUpdateInfo::loading(&image_ref, "");
+                let future: dockyard_editor::ImageLookupFuture = Box::pin(async move { info });
+                future
+            }))
+        }
+    }
+
+    #[test]
+    fn registry_lookups_off_never_reach_the_registry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let providers: Vec<Arc<dyn dockyard_editor::Provider>> =
+            vec![Arc::new(RegistryCounter(calls.clone()))];
+        let mut settings = dockyard_core::Settings::default();
+        settings.editor.registry_lookups = false;
+        crate::prefs::apply(&settings);
+        let mut hover = HoverState::default();
+        let _ = hover.fetch_image("nginx".into(), "nginx:1.27".into(), None, &providers);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        crate::prefs::apply(&dockyard_core::Settings::default());
+        let _ = hover.fetch_image("nginx".into(), "nginx:1.27".into(), None, &providers);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

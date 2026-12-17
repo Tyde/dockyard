@@ -404,7 +404,13 @@ impl Controls {
     /// typed name.
     fn confirm_ready(&self, r: &Request, store: &Store) -> bool {
         r.ready(store)
-            && (!self.production || r.id.kind != ResourceKind::Volume || self.typed == r.name)
+            && (!self.typed_required() || r.id.kind != ResourceKind::Volume || self.typed == r.name)
+    }
+
+    /// Production volume removal asks for the typed name only while the Settings preference
+    /// requires it.
+    fn typed_required(&self) -> bool {
+        self.production && crate::prefs::typed_confirm_on_production()
     }
 
     /// The confirmation card for `s`, when one is open for it.
@@ -484,7 +490,7 @@ impl Controls {
                         .size(14.0)
                         .text_size(T.fonts.log_size),
                 );
-                if production {
+                if production && crate::prefs::typed_confirm_on_production() {
                     card_col = card_col.push(
                         small(format!("Type {} to confirm", s.name)).color(color(T.text.primary)),
                     );

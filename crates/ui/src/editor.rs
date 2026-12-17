@@ -420,7 +420,7 @@ fn binding(
         }
         if key.key == Key::Named(Named::Tab) && key.modifiers.is_empty() {
             return Some(Binding::Custom(Message::Action(text_editor::Action::Edit(
-                text_editor::Edit::Paste(Arc::new("  ".into())),
+                text_editor::Edit::Paste(Arc::new(" ".repeat(crate::prefs::indent()))),
             ))));
         }
     }

@@ -524,10 +524,13 @@ impl TagsPanel {
             } else if filtered.is_empty() {
                 let mut empty_col = column![
                     text(if total_count == 0 {
-                        self.info
-                            .note
-                            .clone()
-                            .unwrap_or_else(|| "No tags returned by registry.".into())
+                        self.info.note.clone().unwrap_or_else(|| {
+                            if crate::prefs::registry_lookups() {
+                                "No tags returned by registry.".into()
+                            } else {
+                                "Registry lookups are disabled in Settings.".into()
+                            }
+                        })
                     } else {
                         "No tags match the active filter.".into()
                     })

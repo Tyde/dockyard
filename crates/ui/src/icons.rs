@@ -21,6 +21,7 @@ enum Glyph {
     TemplateDb,
     TemplateCache,
     TemplateLayers,
+    Gear,
 }
 
 struct VectorIcon {
@@ -218,6 +219,19 @@ impl<M> canvas::Program<M> for VectorIcon {
                 });
                 frame.stroke(&path, stroke);
             }
+            Glyph::Gear => {
+                let ring = Path::circle(p(8.0, 8.0), w * 2.6 / 16.0);
+                frame.stroke(&ring, stroke);
+                let teeth = Path::new(|b| {
+                    for step in 0..8 {
+                        let angle = step as f32 * std::f32::consts::FRAC_PI_4;
+                        let (sin, cos) = angle.sin_cos();
+                        b.move_to(p(8.0 + 4.6 * cos, 8.0 + 4.6 * sin));
+                        b.line_to(p(8.0 + 6.4 * cos, 8.0 + 6.4 * sin));
+                    }
+                });
+                frame.stroke(&teeth, stroke);
+            }
         }
         vec![frame.into_geometry()]
     }
@@ -264,6 +278,10 @@ pub(crate) fn reload<'a, M: 'a>(tint: Rgba) -> Element<'a, M> {
 
 pub(crate) fn file_import<'a, M: 'a>(tint: Rgba) -> Element<'a, M> {
     render(Glyph::FileImport, 14.0, tint)
+}
+
+pub(crate) fn gear<'a, M: 'a>(tint: Rgba) -> Element<'a, M> {
+    render(Glyph::Gear, 15.0, tint)
 }
 
 pub(crate) fn template_icon<'a, M: 'a>(id: &str, tint: Rgba) -> Element<'a, M> {

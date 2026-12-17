@@ -344,7 +344,8 @@ impl Controls {
                 }
             );
             let is_down = matches!(intent, Intent::Down { .. });
-            let require_typed = is_down || self.production;
+            let require_typed =
+                is_down || (self.production && crate::prefs::typed_confirm_on_production());
             let (raw_title, impact) = match intent {
                 Intent::Up => (
                     format!("Start project {}?", self.project_name()),
@@ -669,7 +670,8 @@ impl Controls {
             }
             Message::Confirm if enabled && !self.busy() => {
                 let intent = self.confirmation.clone()?;
-                let require_typed = matches!(intent, Intent::Down { .. }) || self.production;
+                let require_typed = matches!(intent, Intent::Down { .. })
+                    || (self.production && crate::prefs::typed_confirm_on_production());
                 if require_typed && self.typed_project != self.project_name() {
                     return None;
                 }

@@ -38,6 +38,9 @@ impl Yaml {
     }
 
     pub fn start(&mut self, source: String) -> Task<Message> {
+        if !crate::prefs::yaml_lsp() {
+            return Task::none();
+        }
         let (client, rx, worker) = Client::start(source);
         self.client = Some(client);
         self.version = 1;

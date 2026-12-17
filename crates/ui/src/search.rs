@@ -57,6 +57,7 @@ pub(crate) enum QuickAction {
     ShowDefinition,
     ToggleLiveDiff,
     ManageConnections,
+    Settings,
     Reconnect,
     PullImage,
     RunImage,
@@ -529,6 +530,11 @@ impl Palette {
                 QuickAction::Reconnect,
             ));
         }
+        actions.push((
+            "Settings…",
+            "Preferences: logs, exec, editor and safety",
+            QuickAction::Settings,
+        ));
         for (title, subtitle, action) in actions {
             all.push(Item {
                 kind_badge: "Action",
