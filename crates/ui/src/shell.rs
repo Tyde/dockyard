@@ -1,3 +1,4 @@
+mod assistant;
 mod dock;
 use crate::{
     T, color, compose, compose_output, connections, diagnostics, editor, files, font_ui_medium,
@@ -156,6 +157,7 @@ pub struct AppWorkspace {
     pub connections: Arc<dyn connections::ConnectionHost>,
     pub stacks: Option<Arc<dyn stacks::StackHost>>,
     pub security: Option<Arc<dyn security::SecurityHost>>,
+    pub assistant: dockyard_assistant::Config,
     pub image_lookup: Option<dockyard_editor::ImageContextLookupFn>,
 }
 
@@ -197,6 +199,7 @@ pub fn run_app(workspace: AppWorkspace) -> iced::Result {
         workspace.stacks,
         workspace.security,
         workspace.image_lookup,
+        Some(workspace.assistant),
     )
 }
 
@@ -252,7 +255,7 @@ fn open(
     docker: Option<DockerActions>,
 ) -> iced::Result {
     open_with_connections(
-        store, backend, workspace, docker, None, None, None, None, None, None,
+        store, backend, workspace, docker, None, None, None, None, None, None, None,
     )
 }
 
@@ -268,6 +271,7 @@ fn open_with_connections(
     stack_host: Option<Arc<dyn stacks::StackHost>>,
     security_host: Option<Arc<dyn security::SecurityHost>>,
     image_lookup: Option<dockyard_editor::ImageContextLookupFn>,
+    assistant_host: Option<dockyard_assistant::Config>,
 ) -> iced::Result {
     iced::daemon(
         move || {
@@ -283,6 +287,9 @@ fn open_with_connections(
                 security_host.clone(),
                 image_lookup.clone(),
             );
+            shell.assistant.settings = assistant_host
+                .clone()
+                .map(crate::assistant_settings::Settings::new);
             let (id, open) = iced::window::open(iced::window::Settings {
                 size: Size::new(T.sizes.window_width, T.sizes.window_height),
                 min_size: Some(Size::new(
@@ -430,6 +437,9 @@ struct Shell {
     dock: dock::Dock,
     panels: PanelSizes,
     prefer_inspector: bool,
+    assistant_selected: bool,
+    assistant: assistant::Panel,
+
     show_tree: bool,
     show_inspector: bool,
     show_logs: bool,
@@ -441,6 +451,9 @@ struct Shell {
 
 #[derive(Clone, Debug)]
 enum Message {
+    SelectAssistant(bool),
+    InvestigateAssistant(dockyard_diagnostics::FindingKind),
+    Assistant(assistant::Action),
     Refresh {
         resources: bool,
         logs: bool,
@@ -725,6 +738,9 @@ impl Shell {
                 window: Size::new(T.sizes.window_width, T.sizes.window_height),
                 panels: PanelSizes::default(),
                 prefer_inspector: false,
+                assistant_selected: false,
+                assistant: assistant::Panel::default(),
+
                 show_tree: true,
                 show_inspector: true,
                 show_logs: true,
@@ -1428,6 +1444,7 @@ impl Shell {
             search::Target::Action(action) => match action {
                 search::QuickAction::AllLogs => self.update(Message::All),
                 search::QuickAction::ToggleServices => self.update(Message::Tool(Tool::Services)),
+                search::QuickAction::Assistant => self.begin_investigation(None),
                 search::QuickAction::ToggleInspector => self.update(Message::Tool(Tool::Inspector)),
                 search::QuickAction::ToggleLogs => self.update(Message::Tool(Tool::Logs)),
                 search::QuickAction::ToggleSecurity => self.update(Message::Tool(Tool::Security)),
@@ -2096,6 +2113,8 @@ impl Shell {
 
         let prod = switched.profile.production;
         let fake = switched.docker.fake;
+        self.assistant.clear();
+        self.assistant_selected = false;
         self.backend = switched.backend;
         self.endpoint = Some(switched.docker.endpoint.clone());
         self.fake = fake;
@@ -2110,6 +2129,7 @@ impl Shell {
         self.show_compose_output = false;
         self.show_security = false;
         self.show_host_terminal = false;
+        self.assistant.clear();
         self.security.reset();
         self.latest_cache.clear();
         self.latest_in_flight.clear();
@@ -2473,6 +2493,9 @@ impl Shell {
                 self.dismiss_editor_hover();
                 self.drag_split(split, delta);
             }
+            Message::SelectAssistant(selected) => self.assistant_selected = selected,
+            Message::InvestigateAssistant(kind) => return self.begin_investigation(Some(kind)),
+            Message::Assistant(action) => return self.assistant_update(action),
             Message::SwitchPane => self.prefer_inspector = !self.prefer_inspector,
             Message::Reload => {
                 if let Some(remote) = &mut self.remote {
@@ -3094,6 +3117,7 @@ impl Shell {
                         self.store.connection(&self.backend),
                         Some(ConnState::Disconnected { .. })
                     ) {
+                        self.assistant.clear();
                         self.security.reset();
                         self.diagnostics.clear_security();
                         self.latest_cache.clear();
@@ -4448,55 +4472,59 @@ impl Shell {
                         Message::DragSplit(Split::Inspector, dx)
                     }));
                 }
-                upper.push(inspector::view(
-                    &self.store,
-                    &self.diagnostics,
-                    self.selected.as_ref(),
-                    fill_inspector && self.window.width > T.sizes.tree_width * 3.,
-                    if fill_inspector {
-                        Fill
-                    } else {
-                        iced::Length::Fixed(sizes.inspector)
-                    },
-                    self.labels_expanded,
-                    copied_label,
-                    (&drift_notices, show_diff),
-                    inspector_security,
-                    inspector_latest,
-                    inspector::Links {
-                        navigate: Message::Navigate,
-                        show_fix: |service: &str| {
-                            let prefix = format!("{service} · ");
-                            let has_fix = self
-                                .editor
-                                .as_ref()
-                                .is_some_and(|editor| editor.fix_index(&prefix).is_some())
-                                || self
-                                    .remote
-                                    .as_ref()
-                                    .is_some_and(|remote| remote.fix_index(&prefix).is_some());
-                            has_fix.then_some(Message::ShowFix(prefix))
+                let right_header = self.right_tabs();
+                let right_body: Element<'_, Message> = if self.assistant_selected {
+                    self.assistant_view()
+                } else {
+                    inspector::view(
+                        &self.store,
+                        &self.diagnostics,
+                        self.selected.as_ref(),
+                        fill_inspector && self.window.width > T.sizes.tree_width * 3.,
+                        if fill_inspector {
+                            Fill
+                        } else {
+                            iced::Length::Fixed(sizes.inspector)
                         },
-                        show_definition: |id: &ResourceId| {
-                            self.has_definition(id)
-                                .then(|| Message::ShowDefinition(id.clone()))
+                        self.labels_expanded,
+                        copied_label,
+                        (&drift_notices, show_diff),
+                        inspector_security,
+                        inspector_latest,
+                        inspector::Links {
+                            navigate: Message::Navigate,
+                            show_fix: |service: &str| {
+                                let prefix = format!("{service} · ");
+                                let has_fix =
+                                    self.editor
+                                        .as_ref()
+                                        .is_some_and(|editor| editor.fix_index(&prefix).is_some())
+                                        || self.remote.as_ref().is_some_and(|remote| {
+                                            remote.fix_index(&prefix).is_some()
+                                        });
+                                has_fix.then_some(Message::ShowFix(prefix))
+                            },
+                            show_definition: |id: &ResourceId| {
+                                self.has_definition(id)
+                                    .then(|| Message::ShowDefinition(id.clone()))
+                            },
+                            copy: Message::CopyField,
+                            toggle_labels: Message::ToggleLabels,
+                            investigate: Message::InvestigateAssistant,
                         },
-                        copy: Message::CopyField,
-                        toggle_labels: Message::ToggleLabels,
-                    },
-                    |snapshot| {
-                        self.lifecycle.as_ref().map(|controls| {
-                            let launch = self.terminals.as_ref().map(|tabs| {
-                                tabs.launch(
-                                    &self.store,
-                                    snapshot,
-                                    self.lifecycle_enabled() && !controls.busy(),
-                                    lifecycle::can_exec(snapshot),
-                                )
-                                .map(Message::Terminal)
-                            });
-                            let files_button: Option<Element<'_, Message>> =
-                                if snapshot.id.kind == ResourceKind::Container
+                        |snapshot| {
+                            self.lifecycle.as_ref().map(|controls| {
+                                let launch = self.terminals.as_ref().map(|tabs| {
+                                    tabs.launch(
+                                        &self.store,
+                                        snapshot,
+                                        self.lifecycle_enabled() && !controls.busy(),
+                                        lifecycle::can_exec(snapshot),
+                                    )
+                                    .map(Message::Terminal)
+                                });
+                                let files_button: Option<Element<'_, Message>> = if snapshot.id.kind
+                                    == ResourceKind::Container
                                     && self.docker.is_some()
                                 {
                                     let connected = matches!(
@@ -4521,17 +4549,27 @@ impl Shell {
                                 } else {
                                     None
                                 };
-                            controls.view(
-                                &self.store,
-                                snapshot,
-                                self.lifecycle_enabled(),
-                                launch,
-                                files_button,
-                                Message::Lifecycle,
-                            )
+                                controls.view(
+                                    &self.store,
+                                    snapshot,
+                                    self.lifecycle_enabled(),
+                                    launch,
+                                    files_button,
+                                    Message::Lifecycle,
+                                )
+                            })
+                        },
+                    )
+                };
+                upper.push(
+                    container(column![right_header, h_divider(), right_body].height(Fill))
+                        .width(if fill_inspector {
+                            Fill
+                        } else {
+                            iced::Length::Fixed(sizes.inspector)
                         })
-                    },
-                ))
+                        .height(Fill),
+                )
             }
         };
         let workspace = self.workspace(upper.into(), sizes.bottom);
@@ -5500,6 +5538,20 @@ mod tests {
         store.apply(BackendEvent::Removed(selected.clone()));
         let _ = shell.update(refresh);
         assert_ne!(shell.selected, Some(selected));
+    }
+
+    #[test]
+    fn right_panel_tabs_switch_without_changing_selection() {
+        let store = Store::new(Default::default());
+        let backend = FakeBackend::mockup(Default::default()).remove(0);
+        let (mut shell, _) = Shell::boot(store, backend.id(), None, None);
+        assert!(!shell.assistant_selected);
+        let selected = shell.selected.clone();
+        let _ = shell.update(Message::SelectAssistant(true));
+        assert!(shell.assistant_selected);
+        assert_eq!(shell.selected, selected);
+        let _ = shell.update(Message::SelectAssistant(false));
+        assert!(!shell.assistant_selected);
     }
 
     #[test]

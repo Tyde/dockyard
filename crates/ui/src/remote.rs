@@ -289,6 +289,10 @@ impl Preview {
         (0..self.tabs.len()).find(|&i| Some(i) != self.active && matches(i))
     }
 
+    pub fn assistant_limit(&self, target: &ResourceId) -> Option<String> {
+        let index = self.find_definition_tab(target)?;
+        self.tabs[index].editor.as_ref()?.assistant_limit(target)
+    }
     pub fn has_definition(&self, target: &ResourceId) -> bool {
         self.find_definition_tab(target).is_some()
     }

@@ -641,6 +641,22 @@ impl Editor {
         })
     }
 
+    pub fn assistant_limit(&self, target: &ResourceId) -> Option<String> {
+        let (index, _) = self.find_definition(target)?;
+        let tab = &self.tabs[index];
+        let service = target.key.rsplit('/').next()?;
+        let mapping = tab
+            .mappings
+            .iter()
+            .find(|m| m.path == ["services", service, "mem_limit"])?;
+        let raw = tab.source.get(mapping.value.clone()?)?;
+        let bytes = dockyard_diagnostics::memory_limit_bytes(raw)?;
+        Some(format!(
+            "Line {} · mem_limit {} bytes",
+            mapping.line + 1,
+            bytes
+        ))
+    }
     pub fn has_definition(&self, target: &ResourceId) -> bool {
         self.find_definition(target).is_some()
     }

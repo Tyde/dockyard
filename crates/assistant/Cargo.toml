@@ -1,0 +1,19 @@
+[package]
+name = "dockyard-assistant"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+dockyard-core.workspace = true
+serde.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+rig = { version = "=0.48.0-rc.2", default-features = false, features = ["agent", "reqwest", "rustls"] }
+
+futures-util = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }

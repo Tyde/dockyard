@@ -2,7 +2,7 @@
 
 use crate::{
     T, color, diagnostics::Diagnostics, font_code, font_code_medium, font_ui_medium,
-    font_ui_semibold, ghost_button_style, h_divider, link_button_style, tooltip_box,
+    font_ui_semibold, ghost_button_style, link_button_style, tooltip_box,
 };
 use dockyard_core::{
     ContainerScanReport, Health,
@@ -64,6 +64,7 @@ pub(crate) struct Links<N, F, D, C, M> {
     pub show_definition: D,
     pub copy: C,
     pub toggle_labels: M,
+    pub investigate: fn(FindingKind) -> M,
 }
 
 /// Render details for a selection. The inspector owns the snapshot and strings it displays,
@@ -90,7 +91,6 @@ pub(crate) fn view<'a, M: Clone + 'a>(
     actions: impl FnOnce(&dockyard_core::ResourceSnapshot) -> Option<Element<'a, M>>,
 ) -> Element<'a, M> {
     let Some(snapshot) = selected.and_then(|id| store.get(id)) else {
-        let header = panel_header("none", copied_label);
         let empty_content: Element<'_, M> = if panel_width == Length::Fill {
             crate::logo::welcome_lockup("Select a resource to inspect")
         } else {
@@ -105,7 +105,7 @@ pub(crate) fn view<'a, M: Clone + 'a>(
             .into()
         };
         let empty = container(empty_content).center(Length::Fill);
-        return container(column![header, h_divider(), empty].height(Length::Fill))
+        return container(column![empty].height(Length::Fill))
             .width(panel_width)
             .height(Length::Fill)
             .style(|_| container::Style {
@@ -208,6 +208,7 @@ pub(crate) fn view<'a, M: Clone + 'a>(
         &snapshot.id,
         &links.navigate,
         &links.show_fix,
+        links.investigate,
     );
 
     let mut body = column![resource_header].spacing(unit(3.0));
@@ -491,8 +492,7 @@ pub(crate) fn view<'a, M: Clone + 'a>(
         .height(Length::Fill);
     container(
         column![
-            panel_header(&kind, copied_label),
-            h_divider(),
+            copied_label.map(|_| panel_header(&kind, copied_label)),
             iced::widget::keyed_column([(key, scroll.into())]).height(Length::Fill),
         ]
         .height(Length::Fill),
@@ -508,7 +508,7 @@ pub(crate) fn view<'a, M: Clone + 'a>(
 
 fn panel_header<'a, M: 'a>(kind: &str, copied_label: Option<&str>) -> Element<'a, M> {
     let mut row_items = row![
-        text("Inspector")
+        text(kind.to_owned())
             .font(font_ui_semibold())
             .size(T.fonts.ui_size)
             .color(color(T.text.primary)),
@@ -532,11 +532,6 @@ fn panel_header<'a, M: 'a>(kind: &str, copied_label: Option<&str>) -> Element<'a
             }),
         );
     }
-    row_items = row_items.push(
-        text(kind.to_owned())
-            .size(T.fonts.log_size)
-            .color(color(T.text.secondary)),
-    );
     container(row_items)
         .padding([0.0, unit(3.0)])
         .height(T.sizes.panel_header)
@@ -655,6 +650,7 @@ fn finding_cards<'a, M: Clone + 'a>(
     id: &ResourceId,
     navigate: &impl Fn(ResourceId) -> M,
     show_fix: &impl Fn(&str) -> Option<M>,
+    investigate: fn(FindingKind) -> M,
 ) -> (Vec<Element<'a, M>>, Vec<Element<'a, M>>) {
     if id.kind == ResourceKind::Container {
         let own: Vec<_> = diagnostics
@@ -668,7 +664,7 @@ fn finding_cards<'a, M: Clone + 'a>(
                     .flatten()
                     .and_then(|service| show_fix(&service))
                     .map(|message| ("Show mem_limit fix".to_string(), message));
-                card(f, None, link)
+                card(f, None, link, Some(investigate(f.kind)))
             })
             .collect();
         if !own.is_empty() {
@@ -690,6 +686,7 @@ fn finding_cards<'a, M: Clone + 'a>(
         finding,
         Some(&name),
         Some((format!("Show {name}"), navigate(other))),
+        None,
     )];
     (Vec::new(), elsewhere)
 }
@@ -708,6 +705,7 @@ fn card<'a, M: Clone + 'a>(
     finding: &Finding,
     name: Option<&str>,
     link: Option<(String, M)>,
+    investigate: Option<M>,
 ) -> Element<'a, M> {
     let error = finding.severity == Severity::Error;
     let (background, title, detail) = if error {
@@ -743,6 +741,17 @@ fn card<'a, M: Clone + 'a>(
             button(text(label).size(T.fonts.log_size).color(color(link_tint)))
                 .padding([unit(0.75), unit(1.0)])
                 .style(link_button_style(link_tint))
+                .on_press(message),
+        );
+    }
+    if let Some(message) = investigate {
+        lines = lines.push(
+            button(text("Investigate"))
+                .style(link_button_style(if error {
+                    T.text.link_on_panel
+                } else {
+                    T.text.warn_card_title
+                }))
                 .on_press(message),
         );
     }
@@ -1690,6 +1699,7 @@ mod tests {
         }));
         let diag = Diagnostics::default();
         let make_links = || Links {
+            investigate: |_| (),
             navigate: |_: ResourceId| (),
             show_fix: |_: &str| None,
             show_definition: |_: &ResourceId| None,

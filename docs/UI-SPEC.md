@@ -5,6 +5,12 @@ but with Dockyard's own name and icon. Do not use JetBrains logos or trademarks.
 
 ## Current Docker UI
 
+### Assistant
+
+Choose **Investigate** on a container finding or **Open Assistant** in Search Everywhere. The Assistant shares the Inspector divider and editor tab styling. Review the expandable source list and choose whether to include related containers or recent logs. Filtering may miss secrets. Approval covers this fixed snapshot and follow-ups. Recheck recovery collects a new snapshot for review. Choose New to change targets.
+
+Use Settings to set an OpenAI-compatible base URL (including /v1 where required), model and optional API key. Model discovery queries /models. Test connection sends a small prompt. Save stores the endpoint and model in assistant.json. Keys use Keychain on macOS and remain in memory elsewhere. DOCKYARD_AI_BASE_URL, DOCKYARD_AI_MODEL and DOCKYARD_AI_API_KEY supply launch settings. Fake mode runs locally without a provider.
+
 The sections below this summary describe the target design. Use the Phase 2 checklist in
 [WORKPLAN.md](WORKPLAN.md#phase-2-docker-usability-first) for implementation status.
 

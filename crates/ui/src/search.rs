@@ -31,6 +31,7 @@ pub(crate) enum QuickAction {
     AllLogs,
     ToggleServices,
     ToggleInspector,
+    Assistant,
     ToggleLogs,
     ToggleSecurity,
     ToggleProblems,
@@ -298,6 +299,11 @@ impl Palette {
                 "Toggle Services",
                 "Show or hide Services tree",
                 QuickAction::ToggleServices,
+            ),
+            (
+                "Open Assistant",
+                "Investigate selected problem",
+                QuickAction::Assistant,
             ),
             (
                 "Toggle Inspector",

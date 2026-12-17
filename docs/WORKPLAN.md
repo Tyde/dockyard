@@ -2,6 +2,8 @@
 
 ## Session handoff
 
+The Assistant shares the Inspector panel. The read-only Rig integration supports reviewed snapshots, streaming and cancellation. Recovery checks are manual snapshots. A continuous monitor and model-generated edits remain outside this release.
+
 The left panel, Inspector and bottom panel have draggable dividers with session-local sizing.
 Individual tool tabs can float, dock at the sides or top, and split across the bottom.
 The shell uses Iced's multi-window daemon and keeps tool data in a single workspace.

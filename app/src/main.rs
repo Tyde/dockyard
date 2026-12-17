@@ -120,6 +120,13 @@ fn run(options: options::Options) -> Result<()> {
         }
     };
 
+    let assistant = dockyard_assistant::Config {
+        fake: options.fake,
+        base_url: std::env::var("DOCKYARD_AI_BASE_URL").unwrap_or_default(),
+        model: std::env::var("DOCKYARD_AI_MODEL").unwrap_or_default(),
+        api_key: std::env::var("DOCKYARD_AI_API_KEY").unwrap_or_default(),
+    };
+
     dockyard_ui::run_app(dockyard_ui::AppWorkspace {
         store,
         backend: booted.switched.backend,
@@ -138,6 +145,7 @@ fn run(options: options::Options) -> Result<()> {
         connections: booted.connection_host,
         stacks: Some(booted.stack_host),
         security: Some(booted.security_host),
+        assistant,
         image_lookup: Some(if options.fake {
             dockyard_compose::registry::fake_lookup_with_context()
         } else {

@@ -11,6 +11,8 @@ workflow of a JetBrains IDE (New UI, dark theme). Working name: **Dockyard**.
 - `design/mockup.html`: the reference screen (open it in a browser). Match it.
 
 ## Current phase
+
+The right panel includes an Assistant tab. Use --fake for offline investigation tests. See docs/UI-SPEC.md for model settings and evidence scope.
 **Phase 2–3 is active. Focus on Docker and Compose usability. Kubernetes is deferred.**
 The shell supports draggable tool window dividers and an integrated macOS title bar.
 Tool tabs support direct drag to split, dock and float in independent windows.

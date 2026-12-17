@@ -347,6 +347,28 @@ impl Logs {
         }
     }
 
+    /// Focus a retained log entry, clearing filters that could hide the evidence.
+    pub(crate) fn focus_evidence(&mut self, target: &ResourceId, seq: u64) -> bool {
+        let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| &entry.source == target && entry.seq == seq)
+        else {
+            return false;
+        };
+        self.query.clear();
+        self.level = LevelFilter::All;
+        self.disabled.clear();
+        self.follow = false;
+        self.refilter();
+        let Some(position) = self.hits.iter().position(|&hit| hit == index) else {
+            return false;
+        };
+        self.selected_entry = Some(index);
+        self.offset = (position as f32 * T.sizes.log_row).min(self.max_offset());
+        true
+    }
+
     fn max_offset(&self) -> f32 {
         (self.hits.len() as f32 * T.sizes.log_row - self.viewport.get().height).max(0.0)
     }
@@ -1968,6 +1990,14 @@ mod tests {
         let mut logs = Logs::default();
         logs.refresh(&store, &backend);
         assert_eq!(logs.hits.len(), 3);
+
+        let first_seq = logs.entries[0].seq;
+        logs.update(Message::Level(LevelFilter::Error));
+        assert!(logs.focus_evidence(&api, first_seq));
+        assert!(!logs.follow);
+        assert_eq!(logs.selected_entry, Some(0));
+        assert_eq!(logs.hits.len(), 3);
+        assert!(!logs.focus_evidence(&api, u64::MAX));
 
         logs.update(Message::Level(LevelFilter::Warn));
         assert_eq!(logs.hits.len(), 2);

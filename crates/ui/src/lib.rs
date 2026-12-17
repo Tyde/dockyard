@@ -1,4 +1,5 @@
 //! Native Dockyard window. iced stays behind this boundary.
+mod assistant_settings;
 mod compose;
 mod compose_output;
 mod connections;
