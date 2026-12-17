@@ -4,11 +4,12 @@ mod options;
 mod security;
 use anyhow::{Context, Result};
 use dockyard_core::{
-    BackendId, Command, CommandEnvelope, CommandId, LogOpts, ProjectRef, ResourceKind, Store,
-    StoreChange, default_connections_path, default_recent_stacks_path,
+    BackendId, Command, CommandEnvelope, CommandId, LogOpts, ProjectRef, ResourceKind, Settings,
+    Store, StoreChange, default_connections_path, default_recent_stacks_path,
+    default_settings_path,
 };
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
@@ -30,7 +31,16 @@ fn fake_remote_provider(project: String) -> Arc<dyn dockyard_ui::Provider> {
     Arc::new(dockyard_compose::Services::new(Some(project), None).with_fake_registry(true))
 }
 
+/// Initial log tail for followed containers, from `settings.json` at startup.
+static LOG_TAIL: OnceLock<u32> = OnceLock::new();
+
 fn run(options: options::Options) -> Result<()> {
+    let settings_path = default_settings_path();
+    let settings = settings_path
+        .as_deref()
+        .map(Settings::load_from)
+        .unwrap_or_default();
+    let _ = LOG_TAIL.set(settings.logs.tail);
     let loaded = options
         .compose
         .as_deref()
@@ -128,6 +138,8 @@ fn run(options: options::Options) -> Result<()> {
     };
 
     dockyard_ui::run_app(dockyard_ui::AppWorkspace {
+        settings,
+        settings_path,
         store,
         backend: booted.switched.backend,
         docker: booted.switched.docker,
@@ -174,7 +186,12 @@ pub(crate) async fn follow_containers(
             if following.insert(id.clone(), version) != Some(version) {
                 next += 1;
                 let opts = LogOpts {
-                    tail: Some(200),
+                    tail: Some(
+                        LOG_TAIL
+                            .get()
+                            .copied()
+                            .unwrap_or(dockyard_core::DEFAULT_LOG_TAIL),
+                    ),
                     since: None,
                     previous: false,
                     timestamps: true,

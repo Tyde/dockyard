@@ -101,6 +101,8 @@ pub(crate) struct Tabs {
     docker: DockerActions,
     tabs: Vec<Tab>,
     active: Option<Id>,
+    /// Command line for new shells, from `settings.exec.default_shell`.
+    shell: Vec<String>,
 }
 
 impl Tabs {
@@ -109,7 +111,18 @@ impl Tabs {
             docker,
             tabs: vec![],
             active: None,
+            shell: vec![dockyard_core::DEFAULT_EXEC_SHELL.into()],
         }
+    }
+
+    /// Uses `command` (split on whitespace) for shells opened after this call.
+    pub fn set_shell(&mut self, command: &str) {
+        let parts: Vec<String> = command.split_whitespace().map(str::to_owned).collect();
+        self.shell = if parts.is_empty() {
+            vec![dockyard_core::DEFAULT_EXEC_SHELL.into()]
+        } else {
+            parts
+        };
     }
     pub fn showing_shell(&self) -> bool {
         self.active.is_some()
@@ -198,7 +211,7 @@ impl Tabs {
                         target,
                         ExecOpts {
                             session: id,
-                            cmd: vec!["/bin/sh".into()],
+                            cmd: self.shell.clone(),
                             tty: true,
                         },
                     ),
@@ -293,8 +306,10 @@ impl Tabs {
                 });
         Some((
             format!(
-                "{} · {} · /bin/sh · {status}",
-                self.docker.endpoint, tab.name
+                "{} · {} · {} · {status}",
+                self.docker.endpoint,
+                tab.name,
+                self.shell.first().map_or("", String::as_str)
             ),
             is_error,
         ))
@@ -318,6 +333,41 @@ mod tests {
     use super::*;
     use dockyard_core::{Backend, BackendEvent, FakeBackend, Health, ResourceKind};
     use tokio::sync::mpsc;
+    #[test]
+    fn exec_uses_the_configured_shell_command() {
+        let backend = FakeBackend::mockup(Default::default()).remove(0);
+        let s = backend
+            .data()
+            .resources
+            .iter()
+            .find(|s| s.id.kind == ResourceKind::Container && s.health == Health::Healthy)
+            .unwrap();
+        let store = Store::new(Default::default());
+        store.apply(BackendEvent::Connection(
+            backend.id(),
+            backend.data().connection.clone(),
+        ));
+        store.apply(BackendEvent::Upsert(s.clone()));
+        let version = store.first_seen_version(&s.id).unwrap();
+        let (commands, mut rx) = mpsc::channel(4);
+        let mut tabs = Tabs::new(DockerActions {
+            commands,
+            endpoint: "Fixture".into(),
+            fake: true,
+        });
+        tabs.set_shell("  /bin/bash   -l ");
+        let open = Message::Open(s.id.clone(), version);
+        tabs.update(open.clone(), &store, None, true);
+        tabs.update(open, &store, Some(&s.id), true);
+        let Command::Exec(_, opts) = rx.try_recv().unwrap().cmd else {
+            panic!()
+        };
+        assert_eq!(opts.cmd, ["/bin/bash", "-l"]);
+
+        tabs.set_shell("   ");
+        assert_eq!(tabs.shell, ["/bin/sh"]);
+    }
+
     #[test]
     fn sessions_keep_their_own_input_and_close_on_disconnect() {
         let backend = FakeBackend::mockup(Default::default()).remove(0);

@@ -10,8 +10,8 @@ use crate::{prune, resource_forms};
 use dock::{Place, Tab};
 use dockyard_core::{
     BackendId, Command, CommandEnvelope, CommandId, ConnState, ConnectionProfile, ExecSessionId,
-    Health, OVERRIDE_COMPOSE_FILENAMES, RemoteStackFile, ResourceId, ResourceKind, Store,
-    StoreChange,
+    Health, OVERRIDE_COMPOSE_FILENAMES, RemoteStackFile, ResourceId, ResourceKind, Settings, Store,
+    StoreChange, WindowState,
 };
 use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::widget::{
@@ -145,6 +145,10 @@ pub struct LocalCompose {
 }
 
 pub struct AppWorkspace {
+    /// Layout and preferences loaded at startup.
+    pub settings: Settings,
+    /// Where changes are saved; `None` keeps them in memory only.
+    pub settings_path: Option<PathBuf>,
     pub store: Store,
     pub backend: BackendId,
     pub docker: DockerActions,
@@ -201,6 +205,10 @@ pub fn run_app(workspace: AppWorkspace) -> iced::Result {
         workspace.security,
         workspace.image_lookup,
         Some(workspace.assistant),
+        Some(Persistence {
+            settings: workspace.settings,
+            path: workspace.settings_path,
+        }),
     )
 }
 
@@ -249,6 +257,38 @@ pub fn run_compose(
     )
 }
 
+/// Settings loaded at startup and the file that receives later changes.
+#[derive(Clone)]
+struct Persistence {
+    settings: Settings,
+    path: Option<PathBuf>,
+}
+
+fn min_window_size() -> Size {
+    Size::new(T.sizes.tree_width * 2.5, T.sizes.logs_height * 2.5)
+}
+
+/// Saved window sizes never open below the minimum size.
+fn restored_window_size(window: &WindowState) -> Size {
+    let min = min_window_size();
+    Size::new(window.width.max(min.width), window.height.max(min.height))
+}
+
+fn window_placement(saved: Option<&Persistence>) -> (Size, iced::window::Position) {
+    let Some(saved) = saved else {
+        return (
+            Size::new(T.sizes.window_width, T.sizes.window_height),
+            iced::window::Position::Centered,
+        );
+    };
+    let window = &saved.settings.window;
+    let position = match (window.x, window.y) {
+        (Some(x), Some(y)) => iced::window::Position::Specific(Point::new(x, y)),
+        _ => iced::window::Position::Centered,
+    };
+    (restored_window_size(window), position)
+}
+
 fn open(
     store: Store,
     backend: BackendId,
@@ -256,7 +296,7 @@ fn open(
     docker: Option<DockerActions>,
 ) -> iced::Result {
     open_with_connections(
-        store, backend, workspace, docker, None, None, None, None, None, None, None,
+        store, backend, workspace, docker, None, None, None, None, None, None, None, None,
     )
 }
 
@@ -273,6 +313,7 @@ fn open_with_connections(
     security_host: Option<Arc<dyn security::SecurityHost>>,
     image_lookup: Option<dockyard_editor::ImageContextLookupFn>,
     assistant_host: Option<dockyard_assistant::Config>,
+    persistence: Option<Persistence>,
 ) -> iced::Result {
     iced::daemon(
         move || {
@@ -291,13 +332,14 @@ fn open_with_connections(
             shell.assistant.settings = assistant_host
                 .clone()
                 .map(crate::assistant_settings::Settings::new);
+            if let Some(saved) = persistence.clone() {
+                shell.apply_settings(saved.settings, saved.path);
+            }
+            let (size, position) = window_placement(persistence.as_ref());
             let (id, open) = iced::window::open(iced::window::Settings {
-                size: Size::new(T.sizes.window_width, T.sizes.window_height),
-                min_size: Some(Size::new(
-                    T.sizes.tree_width * 2.5,
-                    T.sizes.logs_height * 2.5,
-                )),
-                position: iced::window::Position::Centered,
+                size,
+                min_size: Some(min_window_size()),
+                position,
                 icon: crate::logo::window_icon(),
                 #[cfg(target_os = "macos")]
                 platform_specific: iced::window::settings::PlatformSpecific {
@@ -313,8 +355,15 @@ fn open_with_connections(
         Shell::update_windows,
         Shell::window_view,
     )
-    .subscription(|_| {
+    .subscription(|shell: &Shell| {
+        // Only wake once a second while a settings change is waiting to be saved.
+        let settings_tick = if shell.settings_dirty {
+            iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::SettingsTick)
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
+            settings_tick,
             iced::window::events().map(|(id, event)| Message::Window(id, event)),
             iced::event::listen_with(|event, status, id| {
                 if let iced::Event::Keyboard(keyboard::Event::KeyPressed {
@@ -454,10 +503,17 @@ struct Shell {
     show_security: bool,
     show_compose_output: bool,
     show_host_terminal: bool,
+
+    /// Layout and preferences mirrored from the window state; saved to `settings_path`.
+    settings: Settings,
+    settings_path: Option<PathBuf>,
+    settings_dirty: bool,
 }
 
 #[derive(Clone, Debug)]
 enum Message {
+    /// Debounced save of pending settings changes.
+    SettingsTick,
     SelectAssistant(bool),
     InvestigateAssistant(dockyard_diagnostics::FindingKind),
     Assistant(assistant::Action),
@@ -782,6 +838,10 @@ impl Shell {
                 show_security: false,
                 show_compose_output: false,
                 show_host_terminal: false,
+
+                settings: Settings::default(),
+                settings_path: None,
+                settings_dirty: false,
             },
             Task::batch([
                 Task::done(Message::Refresh {
@@ -2493,7 +2553,9 @@ impl Shell {
         self.fake = fake;
         self.remote_compose_enabled = switched.remote_compose;
         self.active_profile = Some(switched.profile);
-        self.terminals = Some(terminal::Tabs::new(switched.docker.clone()));
+        let mut terminals = terminal::Tabs::new(switched.docker.clone());
+        terminals.set_shell(&self.settings.exec.default_shell);
+        self.terminals = Some(terminals);
         let mut lc = lifecycle::Controls::new(switched.docker.clone());
         lc.set_production(prod);
         self.lifecycle = Some(lc);
@@ -2837,7 +2899,79 @@ impl Shell {
     }
 
     fn update(&mut self, msg: Message) -> Task<Message> {
+        let task = self.apply_update(msg);
+        self.sync_settings();
+        task
+    }
+
+    /// Applies persisted layout and preferences. `path` receives later changes when set.
+    fn apply_settings(&mut self, settings: Settings, path: Option<PathBuf>) {
+        let layout = &settings.layout;
+        self.show_tree = layout.left_visible;
+        self.show_inspector = layout.inspector_visible;
+        self.show_logs = layout.bottom_visible;
+        let defaults = PanelSizes::default();
+        self.panels = PanelSizes {
+            tree: layout.left_width.unwrap_or(defaults.tree),
+            inspector: layout.inspector_width.unwrap_or(defaults.inspector),
+            bottom: layout.bottom_height.unwrap_or(defaults.bottom),
+        };
+        self.window = restored_window_size(&settings.window);
+        if let Some(terminals) = &mut self.terminals {
+            terminals.set_shell(&settings.exec.default_shell);
+        }
+        self.settings = settings;
+        self.settings_path = path;
+        self.settings_dirty = false;
+    }
+
+    /// Current settings, including layout changes made since startup.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// Mirrors layout and window state into `settings`, marking it dirty when it changes.
+    fn sync_settings(&mut self) {
+        let mut next = self.settings.clone();
+        next.layout.left_visible = self.show_tree;
+        next.layout.left_width = Some(self.panels.tree);
+        next.layout.inspector_visible = self.show_inspector;
+        next.layout.inspector_width = Some(self.panels.inspector);
+        next.layout.bottom_visible = self.show_logs;
+        next.layout.bottom_height = Some(self.panels.bottom);
+        if self.window.width > 0. && self.window.height > 0. {
+            next.window.width = self.window.width;
+            next.window.height = self.window.height;
+        }
+        if let Some(origin) = self.dock.origin {
+            next.window.x = Some(origin.x);
+            next.window.y = Some(origin.y);
+        }
+        if next != self.settings {
+            self.settings = next;
+            self.settings_dirty = true;
+        }
+    }
+
+    /// Saves pending changes. Without a path the changes stay in memory.
+    fn flush_settings(&mut self) {
+        self.sync_settings();
+        if !self.settings_dirty {
+            return;
+        }
+        self.settings_dirty = false;
+        let Some(path) = self.settings_path.clone() else {
+            return;
+        };
+        if let Err(err) = self.settings.save_to(&path) {
+            tracing::warn!(%err, "saving settings failed");
+        }
+    }
+
+    fn apply_update(&mut self, msg: Message) -> Task<Message> {
         match msg {
+            Message::SettingsTick => self.flush_settings(),
             Message::WindowKey(id, key, physical_key, modifiers, captured) => {
                 if id == self.dock.main
                     || (self.dock.is_logs_window(id) && self.logs.is_picker_open())
@@ -8982,5 +9116,124 @@ mod resource_form_and_prune_tests {
         let notice = shell.notice.as_ref().unwrap();
         assert_eq!(notice.text, "Reclaimed 1.2 GB (3 containers, 2 images)");
         assert!(!notice.failed);
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    fn boot() -> Shell {
+        let (shell, _) = Shell::boot(
+            Store::new(Default::default()),
+            BackendId("docker:local".into()),
+            Some(Workspace::Examples(vec![], None)),
+            None,
+        );
+        shell
+    }
+
+    #[test]
+    fn restored_layout_and_window_size_apply_to_the_layout() {
+        let mut shell = boot();
+        let mut settings = Settings::default();
+        settings.window.width = 1300.;
+        settings.window.height = 850.;
+        settings.layout.left_width = Some(300.);
+        settings.layout.inspector_visible = false;
+        settings.layout.bottom_height = Some(180.);
+        shell.apply_settings(settings.clone(), None);
+        assert_eq!(shell.window, Size::new(1300., 850.));
+        assert!(!shell.show_inspector);
+        assert_eq!(shell.panels.tree, 300.);
+        assert_eq!(shell.panel_sizes().tree, 300.);
+        assert_eq!(shell.panels.bottom, 180.);
+        assert_eq!(shell.settings(), &settings);
+        assert!(!shell.settings_dirty);
+    }
+
+    #[test]
+    fn saved_window_sizes_never_open_below_the_minimum() {
+        let small = WindowState {
+            width: 100.,
+            height: 100.,
+            x: None,
+            y: None,
+            maximized: false,
+        };
+        assert_eq!(restored_window_size(&small), min_window_size());
+        let (size, position) = window_placement(None);
+        assert_eq!(size, Size::new(T.sizes.window_width, T.sizes.window_height));
+        assert!(matches!(position, iced::window::Position::Centered));
+        let saved = Persistence {
+            settings: Settings::default(),
+            path: None,
+        };
+        let (_, position) = window_placement(Some(&saved));
+        assert!(matches!(position, iced::window::Position::Centered));
+    }
+
+    #[test]
+    fn divider_drag_marks_settings_dirty_and_updates_the_value() {
+        let mut shell = boot();
+        shell.apply_settings(Settings::default(), None);
+        assert!(!shell.settings_dirty);
+        let before = shell.panels.tree;
+        let _ = shell.update(Message::DragSplit(Split::Tree, 40.));
+        assert!(shell.settings_dirty);
+        assert_ne!(shell.panels.tree, before);
+        assert_eq!(shell.settings().layout.left_width, Some(shell.panels.tree));
+    }
+
+    #[test]
+    fn panel_visibility_changes_are_mirrored_into_settings() {
+        let mut shell = boot();
+        shell.apply_settings(Settings::default(), None);
+        shell.show_inspector = false;
+        shell.show_logs = false;
+        let _ = shell.update(Message::Resize(Size::new(1200., 800.)));
+        assert!(shell.settings_dirty);
+        assert!(!shell.settings().layout.inspector_visible);
+        assert!(!shell.settings().layout.bottom_visible);
+        assert_eq!(shell.settings().window.width, 1200.);
+    }
+
+    #[test]
+    fn flush_saves_to_the_path_and_reload_matches() {
+        let dir = std::env::temp_dir().join(format!(
+            "dockyard-ui-settings-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+        let mut shell = boot();
+        shell.apply_settings(Settings::default(), Some(path.clone()));
+        let _ = shell.update(Message::DragSplit(Split::Bottom, -60.));
+        shell.show_tree = false;
+        let _ = shell.update(Message::Resize(Size::new(1200., 800.)));
+        assert!(shell.settings_dirty);
+        let _ = shell.update(Message::SettingsTick);
+        assert!(!shell.settings_dirty);
+        assert!(path.exists());
+
+        let reloaded = Settings::load_from(&path);
+        assert_eq!(&reloaded, shell.settings());
+        let mut fresh = boot();
+        fresh.apply_settings(reloaded, None);
+        assert!(!fresh.show_tree);
+        assert_eq!(fresh.panels.bottom, shell.panels.bottom);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn without_a_path_changes_stay_in_memory() {
+        let mut shell = boot();
+        shell.apply_settings(Settings::default(), None);
+        let _ = shell.update(Message::DragSplit(Split::Inspector, 20.));
+        assert!(shell.settings_dirty);
+        let _ = shell.update(Message::SettingsTick);
+        assert!(!shell.settings_dirty);
+        assert!(shell.settings().layout.inspector_width.is_some());
     }
 }

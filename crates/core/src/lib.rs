@@ -15,6 +15,7 @@ pub mod fake;
 pub mod health;
 pub mod ids;
 pub mod security;
+pub mod settings;
 pub mod stack;
 pub mod store;
 
@@ -43,6 +44,10 @@ pub use ids::{BackendId, CommandId, ExecSessionId, ResourceId, ResourceKind};
 pub use security::{
     ContainerPackageInventory, ContainerScanReport, ImageUpdateSuggestion, InstalledPackage,
     ScanSource, ScannerStatus, VulnCounts, VulnSeverity, Vulnerability,
+};
+pub use settings::{
+    DEFAULT_EXEC_SHELL, DEFAULT_LOG_TAIL, EditorPrefs, ExecPrefs, LayoutState, LogPrefs,
+    MAX_LOG_TAIL, SafetyPrefs, Settings, SettingsError, WindowState, default_settings_path,
 };
 pub use stack::{
     OVERRIDE_COMPOSE_FILENAMES, PRIMARY_COMPOSE_FILENAMES, RecentStack, RecentStacks,

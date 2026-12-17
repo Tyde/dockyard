@@ -15,6 +15,7 @@ all = "warn"
 
 [dependencies]
 dockyard-core.workspace = true
+tracing.workspace = true
 dockyard-assistant = { path = "../assistant" }
 url = "2"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }

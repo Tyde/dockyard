@@ -51,7 +51,7 @@ struct Floating {
 
 pub(super) struct Dock {
     pub main: window::Id,
-    origin: Option<Point>,
+    pub origin: Option<Point>,
     floating: Vec<Floating>,
     sides: [Option<Tab>; 2],
     widths: [f32; 2],
@@ -292,7 +292,10 @@ impl Shell {
         use window::Event::*;
         if id == self.dock.main {
             match event {
-                Closed => return iced::exit(),
+                Closed => {
+                    self.flush_settings();
+                    return iced::exit();
+                }
                 Opened { position, size } => {
                     self.dock.origin = position;
                     crate::logo::apply_macos_app_icon();
