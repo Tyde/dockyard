@@ -24,6 +24,7 @@ pub(crate) enum Action {
     ContextMenu(ResourceId, Point),
     NewStack,
     OpenStack,
+    PullImage,
 }
 
 fn is_group_heading(row: &Row) -> bool {
@@ -111,6 +112,7 @@ pub(crate) enum Message {
     CollapseProjects(bool),
     NewStack,
     OpenStack,
+    PullImage,
     KeyMove(isize),
     KeyExpand,
     KeyCollapse,
@@ -596,6 +598,7 @@ impl Tree {
             }
             Message::NewStack => return Some(Action::NewStack),
             Message::OpenStack => return Some(Action::OpenStack),
+            Message::PullImage => return Some(Action::PullImage),
         }
         None
     }
@@ -641,6 +644,7 @@ impl Tree {
         selected: Option<&ResourceId>,
         allow_keyboard: bool,
         show_stack_actions: bool,
+        show_pull: bool,
         width: f32,
     ) -> Element<'_, Message> {
         use iced::widget::{Space, button, column, container, row, text, text_input, tooltip};
@@ -676,6 +680,16 @@ impl Tree {
                     tooltip_box(format!("Open Compose File ({mod_key}O)")),
                     tooltip::Position::Bottom,
                 ));
+        }
+        if show_pull && self.panel == Panel::Images {
+            header_row = header_row.push(tooltip(
+                button(container(crate::icons::plus(T.text.secondary)).center(24.0))
+                    .padding(0)
+                    .style(ghost_button_style(false))
+                    .on_press(Message::PullImage),
+                tooltip_box("Pull image…"),
+                tooltip::Position::Bottom,
+            ));
         }
         if self.query.is_empty()
             && self.panel == Panel::Services

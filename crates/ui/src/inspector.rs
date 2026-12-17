@@ -116,9 +116,12 @@ pub(crate) fn view<'a, M: Clone + 'a>(
             .into();
     };
 
-    let controls = (snapshot.id.kind == ResourceKind::Container)
-        .then(|| actions(&snapshot))
-        .flatten();
+    let controls = matches!(
+        snapshot.id.kind,
+        ResourceKind::Container | ResourceKind::Image
+    )
+    .then(|| actions(&snapshot))
+    .flatten();
     let detail = snapshot.detail;
     let stats = store.latest_stats(&snapshot.id);
     let kind = kind_label(snapshot.id.kind).to_lowercase();
@@ -409,6 +412,9 @@ pub(crate) fn view<'a, M: Clone + 'a>(
                     .unwrap_or_else(|| "—".into()),
             ));
             body = body.push(field("Created", string(&detail, "created")));
+            if let Some(controls) = controls {
+                body = body.push(separator()).push(controls);
+            }
             if let Some(sec) = security {
                 body = body.push(separator()).push(security_card(sec));
             }

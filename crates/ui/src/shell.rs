@@ -2,9 +2,9 @@ mod assistant;
 mod dock;
 use crate::{
     T, color, compose, compose_output, connections, diagnostics, editor, files, font_ui_medium,
-    font_ui_semibold, ghost_button_style, h_divider, host_terminal, inspector, lifecycle, logs,
-    menu, primary_button_style, problems, remote, search, secondary_button_style, security, stacks,
-    terminal, tooltip_box, tree, v_divider,
+    font_ui_semibold, ghost_button_style, h_divider, host_terminal, image_actions, inspector,
+    lifecycle, logs, menu, primary_button_style, problems, remote, resources, search,
+    secondary_button_style, security, stacks, terminal, tooltip_box, tree, v_divider,
 };
 use dock::{Place, Tab};
 use dockyard_core::{
@@ -407,6 +407,8 @@ struct Shell {
     terminals: Option<terminal::Tabs>,
     host_terminal: host_terminal::Panel,
     lifecycle: Option<lifecycle::Controls>,
+    resources: Option<resources::Controls>,
+    image_actions: Option<image_actions::Controls>,
     docker: Option<DockerActions>,
     files: Option<files::Browser>,
     connections: Option<connections::Manager>,
@@ -469,6 +471,13 @@ enum Message {
     Compose(compose::Message),
     ComposeOutput(compose_output::Message),
     Lifecycle(lifecycle::Message),
+    Resources(resources::Message),
+    ImageActions(image_actions::Message),
+    OpenRun(ResourceId),
+    /// Starts `docker pull` for the first tag of an image without a modal.
+    PullLatest(ResourceId),
+    /// Asks to untag one reference of an image.
+    UntagAsk(ResourceId, String),
     OpenContainerFiles(ResourceId),
     Files(files::Message),
     Connections(connections::Message),
@@ -664,6 +673,11 @@ impl Shell {
         if let Some(lc) = &mut lifecycle {
             lc.set_production(prod);
         }
+        let mut resources = docker.clone().map(resources::Controls::new);
+        if let Some(rc) = &mut resources {
+            rc.set_production(prod);
+        }
+        let image_actions = docker.clone().map(image_actions::Controls::new);
         let mut controls = actions
             .clone()
             .map(|a| compose::Controls::new(a.project, a.commands, fake));
@@ -708,6 +722,8 @@ impl Shell {
                 terminals: docker.clone().map(terminal::Tabs::new),
                 host_terminal,
                 lifecycle,
+                resources,
+                image_actions,
                 docker,
                 files: None,
                 connections,
@@ -787,6 +803,10 @@ impl Shell {
             || self.logs.is_picker_open()
             || self.editor_tags_open()
             || self.files.is_some()
+            || self
+                .image_actions
+                .as_ref()
+                .is_some_and(image_actions::Controls::is_open)
             || self
                 .connections
                 .as_ref()
@@ -1057,6 +1077,15 @@ impl Shell {
                     .as_ref()
                     .is_some_and(remote::Preview::has_diff_context),
             has_compose_output: self.compose_output.has_run(),
+            can_pull_image: self.docker.is_some() && self.lifecycle_enabled(),
+            can_run_image: self.lifecycle_enabled()
+                && self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|id| id.kind == ResourceKind::Image),
+            can_pause_container: self.selected_container_action(lifecycle::Action::Pause),
+            can_unpause_container: self.selected_container_action(lifecycle::Action::Unpause),
+            can_remove_container: self.selected_container_action(lifecycle::Action::Remove),
             can_scan_security: self.security.is_available()
                 && (!security::collect_active_targets(&self.store, &self.backend).is_empty()
                     || self
@@ -1493,6 +1522,29 @@ impl Shell {
                 search::QuickAction::NewStack => {
                     self.update(Message::Stacks(stacks::Message::OpenNewWizard))
                 }
+                search::QuickAction::PullImage => {
+                    self.open_pull_modal("");
+                    Task::none()
+                }
+                search::QuickAction::RunImage => {
+                    if let Some(image) = self
+                        .selected
+                        .clone()
+                        .and_then(|id| self.image_reference(&id))
+                    {
+                        self.open_run_modal(&image);
+                    }
+                    Task::none()
+                }
+                search::QuickAction::PauseContainer => {
+                    self.ask_selected_container(lifecycle::Action::Pause)
+                }
+                search::QuickAction::UnpauseContainer => {
+                    self.ask_selected_container(lifecycle::Action::Unpause)
+                }
+                search::QuickAction::RemoveContainer => {
+                    self.ask_selected_container(lifecycle::Action::Remove)
+                }
                 search::QuickAction::AddEnvFile => self.update(Message::Stacks(
                     stacks::Message::OpenOrCreateSibling(stacks::SiblingKind::Env),
                 )),
@@ -1659,6 +1711,8 @@ impl Shell {
                         lifecycle::Action::Start,
                         lifecycle::Action::Restart,
                         lifecycle::Action::Stop,
+                        lifecycle::Action::Pause,
+                        lifecycle::Action::Unpause,
                     ] {
                         if let Some(req) = lifecycle::request(action, &self.store, &snap) {
                             raw.push(menu::Entry::Action {
@@ -1736,6 +1790,17 @@ impl Shell {
                         danger: false,
                         enabled: true,
                         action: menu::ContextAction::Copy("image".into(), image.to_owned()),
+                    });
+                }
+                if let Some(req) = lifecycle::request(lifecycle::Action::Remove, &self.store, &snap)
+                {
+                    raw.push(menu::Entry::Separator);
+                    raw.push(menu::Entry::Action {
+                        label: "Remove…".into(),
+                        hint: None,
+                        danger: true,
+                        enabled: lifecycle_enabled && !lifecycle_busy,
+                        action: menu::ContextAction::ContainerAction(req),
                     });
                 }
             }
@@ -1945,6 +2010,33 @@ impl Shell {
                     action: menu::ContextAction::Inspect(id.clone()),
                 });
                 if snap.id.kind == ResourceKind::Image {
+                    let tag = resources::repo_tags(&snap).into_iter().next();
+                    raw.push(menu::Entry::Action {
+                        label: "Run container…".into(),
+                        hint: None,
+                        danger: false,
+                        enabled: lifecycle_enabled && !lifecycle_busy,
+                        action: menu::ContextAction::RunImage(id.clone()),
+                    });
+                    raw.push(menu::Entry::Action {
+                        label: "Pull latest".into(),
+                        hint: tag.is_none().then(|| "no tag to pull".into()),
+                        danger: false,
+                        enabled: lifecycle_enabled && !lifecycle_busy && tag.is_some(),
+                        action: menu::ContextAction::PullLatest(id.clone()),
+                    });
+                    raw.push(menu::Entry::Action {
+                        label: "Copy as Compose service".into(),
+                        hint: None,
+                        danger: false,
+                        enabled: true,
+                        action: menu::ContextAction::Copy(
+                            "compose service".into(),
+                            image_actions::compose_snippet(tag.as_deref().unwrap_or(&snap.id.key)),
+                        ),
+                    });
+                }
+                if snap.id.kind == ResourceKind::Image {
                     raw.push(menu::Entry::Action {
                         label: "Scan vulnerabilities".into(),
                         hint: None,
@@ -1973,6 +2065,34 @@ impl Shell {
                         action: menu::ContextAction::Copy("mountpoint".into(), mp.to_owned()),
                     });
                 }
+                if snap.id.kind == ResourceKind::Image {
+                    raw.push(menu::Entry::Action {
+                        label: "Copy image ID".into(),
+                        hint: None,
+                        danger: false,
+                        enabled: true,
+                        action: menu::ContextAction::Copy("image ID".into(), snap.id.key.clone()),
+                    });
+                    if let Some(tag) = resources::repo_tags(&snap).into_iter().next() {
+                        raw.push(menu::Entry::Action {
+                            label: "Copy tag".into(),
+                            hint: None,
+                            danger: false,
+                            enabled: true,
+                            action: menu::ContextAction::Copy("tag".into(), tag),
+                        });
+                    }
+                    if let Some(req) = resources::request_remove(&self.store, &snap) {
+                        raw.push(menu::Entry::Separator);
+                        raw.push(menu::Entry::Action {
+                            label: "Remove image…".into(),
+                            hint: None,
+                            danger: true,
+                            enabled: lifecycle_enabled && !lifecycle_busy,
+                            action: menu::ContextAction::ResourceAction(req),
+                        });
+                    }
+                }
             }
             _ => return,
         }
@@ -1992,6 +2112,109 @@ impl Shell {
         self.menu.open(id, snap.name, pos, entries);
     }
 
+    fn open_pull_modal(&mut self, reference: &str) {
+        if !self.lifecycle_enabled() {
+            return;
+        }
+        if let Some(controls) = &mut self.image_actions {
+            controls.open_pull(reference);
+        }
+    }
+
+    fn open_run_modal(&mut self, image: &str) {
+        if !self.lifecycle_enabled() {
+            return;
+        }
+        if let Some(controls) = &mut self.image_actions {
+            controls.open_run(image);
+        }
+    }
+
+    /// The first tag of an image, or its ID when it is untagged.
+    fn image_reference(&self, id: &ResourceId) -> Option<String> {
+        if id.kind != ResourceKind::Image {
+            return None;
+        }
+        let snap = self.store.get(id)?;
+        Some(
+            resources::repo_tags(&snap)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| snap.id.key.clone()),
+        )
+    }
+
+    /// `docker pull` of an image's first tag, opened in the output console.
+    fn pull_latest(&mut self, id: &ResourceId) -> Task<Message> {
+        if !self.lifecycle_enabled() {
+            return Task::none();
+        }
+        let Some(tag) = self
+            .store
+            .get(id)
+            .and_then(|snap| resources::repo_tags(&snap).into_iter().next())
+        else {
+            return Task::none();
+        };
+        let Some(docker) = self.docker.as_ref() else {
+            return Task::none();
+        };
+        match image_actions::dispatch_pull(docker, &self.store, &tag) {
+            Ok(info) => self.start_compose_output(info),
+            Err(error) => {
+                if let Some(controls) = &mut self.image_actions {
+                    controls.open_pull_with_error(&tag, error);
+                }
+                Task::none()
+            }
+        }
+    }
+
+    fn selected_container_action(&self, action: lifecycle::Action) -> bool {
+        self.lifecycle_enabled()
+            && self
+                .selected
+                .as_ref()
+                .and_then(|id| self.store.get(id))
+                .is_some_and(|snap| lifecycle::request(action, &self.store, &snap).is_some())
+    }
+
+    /// Opens the lifecycle confirmation for the selected container, never executes it directly.
+    fn ask_selected_container(&mut self, action: lifecycle::Action) -> Task<Message> {
+        let Some(snap) = self.selected.as_ref().and_then(|id| self.store.get(id)) else {
+            return Task::none();
+        };
+        let Some(req) = lifecycle::request(action, &self.store, &snap) else {
+            return Task::none();
+        };
+        self.show_inspector = true;
+        self.prefer_inspector = true;
+        self.update(Message::Lifecycle(lifecycle::Message::Ask(req)))
+    }
+
+    /// Inspector section for an image: Run, Pull, Remove, Untag links and the confirmation card.
+    fn image_inspector<'a>(
+        &'a self,
+        snapshot: &dockyard_core::ResourceSnapshot,
+    ) -> Option<Element<'a, Message>> {
+        let resources = self.resources.as_ref()?;
+        let id = snapshot.id.clone();
+        let untag_id = id.clone();
+        let links = image_actions::InspectorLinks {
+            run: Message::OpenRun(id.clone()),
+            pull: Message::PullLatest(id),
+            untag: Box::new(move |tag| Message::UntagAsk(untag_id.clone(), tag)),
+        };
+        Some(image_actions::inspector_section(
+            &self.store,
+            snapshot,
+            self.lifecycle_enabled(),
+            resources,
+            Message::Resources,
+            links,
+        ))
+    }
+
     fn activate_context_action(&mut self, action: menu::ContextAction) -> Task<Message> {
         match action {
             menu::ContextAction::ExecShell(id, version) => {
@@ -2002,6 +2225,18 @@ impl Shell {
                 self.prefer_inspector = true;
                 self.update(Message::Lifecycle(lifecycle::Message::Ask(req)))
             }
+            menu::ContextAction::ResourceAction(req) => {
+                self.show_inspector = true;
+                self.prefer_inspector = true;
+                self.update(Message::Resources(resources::Message::Ask(req)))
+            }
+            menu::ContextAction::RunImage(id) => {
+                if let Some(image) = self.image_reference(&id) {
+                    self.open_run_modal(&image);
+                }
+                Task::none()
+            }
+            menu::ContextAction::PullLatest(id) => self.pull_latest(&id),
             menu::ContextAction::Investigate(id) => self.investigate_target(Some(id), None),
             menu::ContextAction::ShowLogs(id) => {
                 if let Some(tabs) = &mut self.terminals {
@@ -2146,6 +2381,10 @@ impl Shell {
         let mut lc = lifecycle::Controls::new(switched.docker.clone());
         lc.set_production(prod);
         self.lifecycle = Some(lc);
+        let mut rc = resources::Controls::new(switched.docker.clone());
+        rc.set_production(prod);
+        self.resources = Some(rc);
+        self.image_actions = Some(image_actions::Controls::new(switched.docker.clone()));
         self.docker = Some(switched.docker.clone());
         self.compose_output = Default::default();
         self.show_compose_output = false;
@@ -2725,6 +2964,44 @@ impl Shell {
                     controls.update(msg, &self.store, self.selected.as_ref(), enabled);
                 }
             }
+            Message::Resources(msg) => {
+                let enabled = self.lifecycle_enabled();
+                if let Some(controls) = &mut self.resources {
+                    controls.update(msg, &self.store, self.selected.as_ref(), enabled);
+                }
+            }
+            Message::ImageActions(msg) => {
+                let enabled = self.lifecycle_enabled();
+                let outcome = match &mut self.image_actions {
+                    Some(controls) => controls.update(msg, &self.store, enabled),
+                    None => image_actions::Outcome::None,
+                };
+                match outcome {
+                    image_actions::Outcome::Started(info) => {
+                        return self.start_compose_output(info);
+                    }
+                    image_actions::Outcome::Copy(text) => {
+                        self.copied = Some(("compose service".into(), std::time::Instant::now()));
+                        return clipboard::write(text);
+                    }
+                    image_actions::Outcome::None => {}
+                }
+            }
+            Message::OpenRun(id) => {
+                if let Some(image) = self.image_reference(&id) {
+                    self.open_run_modal(&image);
+                }
+            }
+            Message::PullLatest(id) => return self.pull_latest(&id),
+            Message::UntagAsk(id, tag) => {
+                if let Some(snap) = self.store.get(&id)
+                    && let Some(req) = resources::request_untag(&self.store, &snap, &tag)
+                {
+                    self.show_inspector = true;
+                    self.prefer_inspector = true;
+                    return self.update(Message::Resources(resources::Message::Ask(req)));
+                }
+            }
             Message::OpenContainerFiles(id) => {
                 if !matches!(
                     self.store.connection(&self.backend),
@@ -2800,6 +3077,9 @@ impl Shell {
                             self.active_profile = Some(profile);
                             if let Some(lc) = &mut self.lifecycle {
                                 lc.set_production(prod);
+                            }
+                            if let Some(rc) = &mut self.resources {
+                                rc.set_production(prod);
                             }
                             if let Some(ctrl) = &mut self.controls {
                                 ctrl.set_production(prod);
@@ -2928,6 +3208,7 @@ impl Shell {
                                         return self.start_compose_output(
                                             crate::compose_output::RunInfo {
                                                 id,
+                                                title: "Compose".into(),
                                                 project,
                                                 action: "create & up".into(),
                                                 command_line,
@@ -3000,6 +3281,7 @@ impl Shell {
                                     return self.start_compose_output(
                                         crate::compose_output::RunInfo {
                                             id,
+                                            title: "Compose".into(),
                                             project: project.clone(),
                                             action: "remove".into(),
                                             command_line: format!(
@@ -3254,6 +3536,14 @@ impl Shell {
                 } else {
                     (Task::none(), Task::none())
                 };
+                // This arm returns early, so confirmation cards are refreshed here as well.
+                // A removed container must not keep its confirmation card.
+                if let Some(controls) = &mut self.lifecycle {
+                    controls.refresh(&self.store, self.selected.as_ref());
+                }
+                if let Some(controls) = &mut self.resources {
+                    controls.refresh(&self.store, self.selected.as_ref());
+                }
                 return Task::batch([
                     files_focus,
                     select_task,
@@ -3435,6 +3725,9 @@ impl Shell {
                 Some(tree::Action::ContextMenu(id, pos)) => self.open_context_menu(id, pos),
                 Some(tree::Action::NewStack) => {
                     return self.update(Message::Stacks(stacks::Message::OpenNewWizard));
+                }
+                Some(tree::Action::PullImage) => {
+                    self.open_pull_modal("");
                 }
                 Some(tree::Action::OpenStack) => {
                     return self.update(Message::Stacks(stacks::Message::PickComposeFile));
@@ -3688,6 +3981,20 @@ impl Shell {
                     }
                 }
                 if key == Key::Named(Named::Escape) && !captured {
+                    if self
+                        .image_actions
+                        .as_ref()
+                        .is_some_and(image_actions::Controls::is_open)
+                    {
+                        return self.update(Message::ImageActions(image_actions::Message::Close));
+                    }
+                    if self
+                        .resources
+                        .as_ref()
+                        .is_some_and(resources::Controls::has_confirmation)
+                    {
+                        return self.update(Message::Resources(resources::Message::Cancel));
+                    }
                     if self.editor_hover_open() {
                         self.dismiss_editor_hover();
                         return Task::none();
@@ -3912,6 +4219,9 @@ impl Shell {
             }
         }
         if let Some(controls) = &mut self.lifecycle {
+            controls.refresh(&self.store, self.selected.as_ref());
+        }
+        if let Some(controls) = &mut self.resources {
             controls.refresh(&self.store, self.selected.as_ref());
         }
         Task::none()
@@ -4210,6 +4520,7 @@ impl Shell {
                             self.selected.as_ref(),
                             !self.overlay_open(),
                             self.stacks.is_some(),
+                            self.lifecycle_enabled() && self.image_actions.is_some(),
                             sizes.tree,
                         )
                         .map(Message::Tree),
@@ -4557,6 +4868,9 @@ impl Shell {
                             investigate_stack: Message::Assistant(assistant::Action::Begin),
                         },
                         |snapshot| {
+                            if snapshot.id.kind == ResourceKind::Image {
+                                return self.image_inspector(snapshot);
+                            }
                             self.lifecycle.as_ref().map(|controls| {
                                 let launch = self.terminals.as_ref().map(|tabs| {
                                     tabs.launch(
@@ -4698,6 +5012,13 @@ impl Shell {
             if let Some(modal) = stacks.modal_view(self.window, &ctx) {
                 return stack![root, modal.map(Message::Stacks)].into();
             }
+        }
+        if let Some(modal) = self
+            .image_actions
+            .as_ref()
+            .and_then(|controls| controls.view(self.lifecycle_enabled()))
+        {
+            return stack![root, modal.map(Message::ImageActions)].into();
         }
         if let Some(connections) = &self.connections
             && connections.is_modal_open()
@@ -7877,6 +8198,253 @@ mod files_tests {
                 .host_terminal
                 .cells_text()
                 .contains("staging.internal")
+        );
+    }
+}
+
+#[cfg(test)]
+mod container_and_image_action_tests {
+    use super::*;
+    use dockyard_core::{Backend, BackendEvent, Command, FakeBackend, RemoveOpts};
+    use tokio::sync::mpsc;
+
+    /// Docker shell over the fixture with every resource upserted. Returns the receiver of
+    /// commands sent to the (fake) backend.
+    fn docker_shell() -> (
+        Shell,
+        Store,
+        dockyard_core::BackendId,
+        mpsc::Receiver<dockyard_core::CommandEnvelope>,
+    ) {
+        let store = Store::new(Default::default());
+        let backend = FakeBackend::mockup(Default::default()).remove(0);
+        store.apply(BackendEvent::Connection(
+            backend.id(),
+            backend.data().connection.clone(),
+        ));
+        for snapshot in &backend.data().resources {
+            store.apply(BackendEvent::Upsert(snapshot.clone()));
+        }
+        let (commands, rx) = mpsc::channel(16);
+        let (shell, _) = Shell::boot(
+            store.clone(),
+            backend.id(),
+            Some(Workspace::Examples(vec![], None)),
+            Some(DockerActions {
+                commands,
+                endpoint: "Fixture".into(),
+                fake: true,
+            }),
+        );
+        (shell, store, backend.id(), rx)
+    }
+
+    fn running_container(store: &Store, backend: &dockyard_core::BackendId) -> ResourceId {
+        store
+            .by_kind(backend, ResourceKind::Container)
+            .into_iter()
+            .find(|id| {
+                store
+                    .get(id)
+                    .is_some_and(|s| lifecycle::is_active(&s) && !lifecycle::is_paused(&s))
+            })
+            .expect("fixture has a running container")
+    }
+
+    fn finish(shell: &mut Shell, store: &Store, command: &dockyard_core::CommandEnvelope) {
+        store.apply(BackendEvent::CommandDone(command.id, Ok(())));
+        let _ = shell.update(Message::Refresh {
+            resources: false,
+            logs: false,
+            stats: false,
+        });
+    }
+
+    #[test]
+    fn container_remove_needs_force_while_running_and_never_runs_without_confirm() {
+        let (mut shell, store, backend, mut rx) = docker_shell();
+        let id = running_container(&store, &backend);
+        let _ = shell.select(id.clone(), false);
+        let snap = store.get(&id).unwrap();
+        let req = lifecycle::request(lifecycle::Action::Remove, &store, &snap).unwrap();
+
+        let _ = shell.update(Message::Lifecycle(lifecycle::Message::Ask(req.clone())));
+        assert!(shell.lifecycle.as_ref().unwrap().has_confirmation());
+        assert!(rx.try_recv().is_err(), "asking never dispatches");
+
+        let _ = shell.update(Message::Lifecycle(lifecycle::Message::SetForce(false)));
+        let unforced = shell
+            .lifecycle
+            .as_ref()
+            .unwrap()
+            .confirmation()
+            .cloned()
+            .unwrap();
+        let _ = shell.update(Message::Lifecycle(lifecycle::Message::Confirm(unforced)));
+        assert!(
+            rx.try_recv().is_err(),
+            "running container without Force cannot confirm"
+        );
+
+        let _ = shell.update(Message::Lifecycle(lifecycle::Message::SetForce(true)));
+        let forced = shell
+            .lifecycle
+            .as_ref()
+            .unwrap()
+            .confirmation()
+            .cloned()
+            .unwrap();
+        let _ = shell.update(Message::Lifecycle(lifecycle::Message::Confirm(forced)));
+        let command = rx.try_recv().unwrap();
+        assert_eq!(
+            command.cmd,
+            Command::RemoveResource(
+                id.clone(),
+                RemoveOpts {
+                    force: true,
+                    volumes: false
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn removed_container_clears_selection_and_pending_confirmation() {
+        let (mut shell, store, backend, _rx) = docker_shell();
+        let id = running_container(&store, &backend);
+        let _ = shell.select(id.clone(), false);
+        let snap = store.get(&id).unwrap();
+        let req = lifecycle::request(lifecycle::Action::Remove, &store, &snap).unwrap();
+        let _ = shell.update(Message::Lifecycle(lifecycle::Message::Ask(req)));
+        assert!(shell.lifecycle.as_ref().unwrap().has_confirmation());
+
+        store.apply(BackendEvent::Removed(id.clone()));
+        let _ = shell.update(Message::Refresh {
+            resources: true,
+            logs: false,
+            stats: false,
+        });
+        assert_ne!(shell.selected.as_ref(), Some(&id));
+        assert!(!shell.lifecycle.as_ref().unwrap().has_confirmation());
+    }
+
+    #[test]
+    fn pause_then_unpause_availability_follows_confirmed_commands() {
+        let (mut shell, store, backend, mut rx) = docker_shell();
+        let id = running_container(&store, &backend);
+        let _ = shell.select(id.clone(), false);
+        let snap = store.get(&id).unwrap();
+        let pause = lifecycle::request(lifecycle::Action::Pause, &store, &snap).unwrap();
+        let _ = shell.update(Message::Lifecycle(lifecycle::Message::Ask(pause.clone())));
+        let _ = shell.update(Message::Lifecycle(lifecycle::Message::Confirm(pause)));
+        let command = rx.try_recv().unwrap();
+        assert_eq!(command.cmd, Command::Pause(id.clone()));
+        finish(&mut shell, &store, &command);
+
+        let mut paused = store.get(&id).unwrap();
+        paused.detail["status"] = "paused".into();
+        paused.detail["paused"] = true.into();
+        store.apply(BackendEvent::Upsert(paused.clone()));
+        assert!(lifecycle::request(lifecycle::Action::Unpause, &store, &paused).is_some());
+        assert!(lifecycle::request(lifecycle::Action::Pause, &store, &paused).is_none());
+    }
+
+    #[test]
+    fn read_only_connection_blocks_every_new_write_action() {
+        let (mut shell, store, backend, mut rx) = docker_shell();
+        shell.active_profile = Some(ConnectionProfile {
+            id: "saved:ro".into(),
+            name: "Prod RO".into(),
+            host: "unix:///var/run/docker.sock".into(),
+            source: dockyard_core::ConnectionSource::Saved,
+            production: true,
+            read_only: true,
+            stacks_root: None,
+        });
+        assert!(!shell.lifecycle_enabled());
+        let id = running_container(&store, &backend);
+        let _ = shell.select(id.clone(), false);
+        let snap = store.get(&id).unwrap();
+        let remove = lifecycle::request(lifecycle::Action::Remove, &store, &snap);
+        assert!(
+            remove.is_some(),
+            "availability is state, enablement is the gate"
+        );
+        let _ = shell.update(Message::Lifecycle(lifecycle::Message::Ask(remove.unwrap())));
+        assert!(!shell.lifecycle.as_ref().unwrap().has_confirmation());
+
+        shell.open_pull_modal("nginx:1.27");
+        assert!(!shell.image_actions.as_ref().unwrap().is_open());
+        shell.open_run_modal("nginx:1.27");
+        assert!(!shell.image_actions.as_ref().unwrap().is_open());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn untag_dispatches_after_confirm_and_pull_labels_the_console() {
+        let (mut shell, store, backend, mut rx) = docker_shell();
+        let image_id = store
+            .by_kind(&backend, ResourceKind::Image)
+            .into_iter()
+            .next()
+            .unwrap();
+        let mut image = store.get(&image_id).unwrap();
+        image.detail["repo_tags"] = serde_json::json!(["app:1", "app:2"]);
+        store.apply(BackendEvent::Upsert(image.clone()));
+        let _ = shell.select(image_id.clone(), false);
+
+        let _ = shell.update(Message::UntagAsk(image_id.clone(), "app:2".into()));
+        assert!(shell.resources.as_ref().unwrap().has_confirmation());
+        assert!(rx.try_recv().is_err());
+        let req = resources::request_untag(&store, &image, "app:2").unwrap();
+        let _ = shell.update(Message::Resources(resources::Message::Confirm(req)));
+        assert_eq!(
+            rx.try_recv().unwrap().cmd,
+            Command::UntagImage(image_id.clone(), "app:2".into())
+        );
+
+        shell.open_pull_modal("nginx:1.27");
+        assert!(shell.image_actions.as_ref().unwrap().is_open());
+        let _ = shell.update(Message::ImageActions(image_actions::Message::PullSubmit));
+        assert_eq!(
+            rx.try_recv().unwrap().cmd,
+            Command::PullImage("nginx:1.27".into())
+        );
+        assert_eq!(
+            shell
+                .compose_output
+                .tab_label()
+                .map(|(label, _)| label)
+                .as_deref(),
+            Some("Docker · pull nginx:1.27")
+        );
+    }
+
+    #[test]
+    fn run_modal_dispatches_run_container_and_compose_label_is_unchanged() {
+        let (mut shell, _store, _backend, mut rx) = docker_shell();
+        shell.open_run_modal("nginx:1.27");
+        let _ = shell.update(Message::ImageActions(image_actions::Message::RunSubmit));
+        let command = rx.try_recv().unwrap();
+        let Command::RunContainer(spec) = command.cmd else {
+            panic!("expected RunContainer");
+        };
+        assert_eq!(spec.image, "nginx:1.27");
+        assert!(!shell.image_actions.as_ref().unwrap().is_open());
+        let _ = shell.start_compose_output(compose_output::RunInfo {
+            id: command.id,
+            title: "Compose".into(),
+            project: "demo".into(),
+            action: "up".into(),
+            command_line: "docker compose up".into(),
+        });
+        assert_eq!(
+            shell
+                .compose_output
+                .tab_label()
+                .map(|(label, _)| label)
+                .as_deref(),
+            Some("Compose · demo")
         );
     }
 }

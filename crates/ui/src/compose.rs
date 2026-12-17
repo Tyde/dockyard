@@ -816,6 +816,7 @@ impl Controls {
                 self.typed_project.clear();
                 Some(crate::compose_output::RunInfo {
                     id,
+                    title: "Compose".into(),
                     project: project_name,
                     action,
                     command_line,

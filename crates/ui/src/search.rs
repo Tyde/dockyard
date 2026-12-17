@@ -58,6 +58,11 @@ pub(crate) enum QuickAction {
     ToggleLiveDiff,
     ManageConnections,
     Reconnect,
+    PullImage,
+    RunImage,
+    PauseContainer,
+    UnpauseContainer,
+    RemoveContainer,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -78,6 +83,11 @@ pub(crate) struct Context {
     pub has_compose_output: bool,
     pub can_scan_security: bool,
     pub selected_scan_label: Option<String>,
+    pub can_pull_image: bool,
+    pub can_run_image: bool,
+    pub can_pause_container: bool,
+    pub can_unpause_container: bool,
+    pub can_remove_container: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -448,6 +458,41 @@ impl Palette {
                 QuickAction::ReloadYaml,
             ));
         }
+        if ctx.can_pull_image {
+            actions.push((
+                "Pull image…",
+                "Download an image by reference",
+                QuickAction::PullImage,
+            ));
+        }
+        if ctx.can_run_image {
+            actions.push((
+                "Run container from image…",
+                "Create a container from the selected image",
+                QuickAction::RunImage,
+            ));
+        }
+        if ctx.can_pause_container {
+            actions.push((
+                "Pause container",
+                "Freeze processes in the selected container",
+                QuickAction::PauseContainer,
+            ));
+        }
+        if ctx.can_unpause_container {
+            actions.push((
+                "Unpause container",
+                "Resume the paused container",
+                QuickAction::UnpauseContainer,
+            ));
+        }
+        if ctx.can_remove_container {
+            actions.push((
+                "Remove container…",
+                "Confirm and remove the selected container",
+                QuickAction::RemoveContainer,
+            ));
+        }
         if ctx.has_connections {
             actions.push((
                 "Manage Connections…",
@@ -718,6 +763,7 @@ mod tests {
                 has_compose_output: false,
                 can_scan_security: true,
                 selected_scan_label: Some("redis".into()),
+                ..Default::default()
             },
         );
         assert!(palette.open);

@@ -1,6 +1,6 @@
 //! Context menu for Services tree rows.
 
-use crate::{T, color, font_ui_semibold, h_divider, lifecycle};
+use crate::{T, color, font_ui_semibold, h_divider, lifecycle, resources};
 use dockyard_core::ResourceId;
 use iced::widget::{Space, button, column, container, mouse_area, row, text};
 use iced::{Alignment, Element, Fill, Padding, Point, Size};
@@ -13,6 +13,10 @@ const EDGE_MARGIN: f32 = 8.0;
 pub(crate) enum ContextAction {
     ExecShell(ResourceId, u64),
     ContainerAction(lifecycle::Request),
+    /// Confirmation for removing an image or untagging one of its references.
+    ResourceAction(resources::Request),
+    RunImage(ResourceId),
+    PullLatest(ResourceId),
     ShowLogs(ResourceId),
     Investigate(ResourceId),
     ScanSecurity(ResourceId),

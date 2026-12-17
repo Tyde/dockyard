@@ -13,6 +13,9 @@ const SCROLL_ID: &str = "compose-output-scroll";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RunInfo {
     pub id: CommandId,
+    /// Tab label prefix, e.g. `Compose` or `Docker`.
+    pub title: String,
+    /// Tab label suffix: the Compose project or the image reference being acted on.
     pub project: String,
     pub action: String,
     pub command_line: String,
@@ -68,6 +71,7 @@ enum AnsiState {
 
 struct ActiveRun {
     id: CommandId,
+    title: String,
     project: String,
     action: String,
     state: RunState,
@@ -120,7 +124,7 @@ impl Console {
 
     pub fn tab_label(&self) -> Option<(String, RunState)> {
         let run = self.run.as_ref()?;
-        Some((format!("Compose · {}", run.project), run.state))
+        Some((format!("{} · {}", run.title, run.project), run.state))
     }
 
     pub fn dismiss_tab(&mut self) {
@@ -154,6 +158,7 @@ impl Console {
         self.push_line(LineKind::Command, format!("$ {}", info.command_line));
         self.run = Some(ActiveRun {
             id: info.id,
+            title: info.title,
             project: info.project,
             action: info.action,
             state: RunState::Running,
@@ -698,6 +703,7 @@ mod tests {
             &store,
             RunInfo {
                 id,
+                title: "Compose".into(),
                 project: "demo".into(),
                 action: "up".into(),
                 command_line: "docker compose up --detach".into(),
@@ -753,6 +759,7 @@ mod tests {
             &store,
             RunInfo {
                 id,
+                title: "Compose".into(),
                 project: "demo".into(),
                 action: "down".into(),
                 command_line: "docker compose down".into(),
