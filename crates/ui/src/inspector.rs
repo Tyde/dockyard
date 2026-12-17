@@ -1607,7 +1607,7 @@ fn ports(v: &Value) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "—".into())
 }
-fn bytes(n: u64) -> String {
+pub(crate) fn bytes(n: u64) -> String {
     const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut x = n as f64;
     let mut i = 0;

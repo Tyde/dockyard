@@ -25,6 +25,17 @@ pub(crate) enum Action {
     NewStack,
     OpenStack,
     PullImage,
+    NewVolume,
+    NewNetwork,
+    Prune,
+}
+
+/// Which "+" and "Prune…" header buttons the panel shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HeaderActions {
+    pub pull: bool,
+    pub create: bool,
+    pub prune: bool,
 }
 
 fn is_group_heading(row: &Row) -> bool {
@@ -113,6 +124,9 @@ pub(crate) enum Message {
     NewStack,
     OpenStack,
     PullImage,
+    NewVolume,
+    NewNetwork,
+    Prune,
     KeyMove(isize),
     KeyExpand,
     KeyCollapse,
@@ -599,6 +613,9 @@ impl Tree {
             Message::NewStack => return Some(Action::NewStack),
             Message::OpenStack => return Some(Action::OpenStack),
             Message::PullImage => return Some(Action::PullImage),
+            Message::NewVolume => return Some(Action::NewVolume),
+            Message::NewNetwork => return Some(Action::NewNetwork),
+            Message::Prune => return Some(Action::Prune),
         }
         None
     }
@@ -644,7 +661,7 @@ impl Tree {
         selected: Option<&ResourceId>,
         allow_keyboard: bool,
         show_stack_actions: bool,
-        show_pull: bool,
+        actions: HeaderActions,
         width: f32,
     ) -> Element<'_, Message> {
         use iced::widget::{Space, button, column, container, row, text, text_input, tooltip};
@@ -681,13 +698,47 @@ impl Tree {
                     tooltip::Position::Bottom,
                 ));
         }
-        if show_pull && self.panel == Panel::Images {
+        if actions.pull && self.panel == Panel::Images {
             header_row = header_row.push(tooltip(
                 button(container(crate::icons::plus(T.text.secondary)).center(24.0))
                     .padding(0)
                     .style(ghost_button_style(false))
                     .on_press(Message::PullImage),
                 tooltip_box("Pull image…"),
+                tooltip::Position::Bottom,
+            ));
+        }
+        if actions.create && self.panel == Panel::Volumes {
+            header_row = header_row.push(tooltip(
+                button(container(crate::icons::plus(T.text.secondary)).center(24.0))
+                    .padding(0)
+                    .style(ghost_button_style(false))
+                    .on_press(Message::NewVolume),
+                tooltip_box("New volume…"),
+                tooltip::Position::Bottom,
+            ));
+        }
+        if actions.create && self.panel == Panel::Networks {
+            header_row = header_row.push(tooltip(
+                button(container(crate::icons::plus(T.text.secondary)).center(24.0))
+                    .padding(0)
+                    .style(ghost_button_style(false))
+                    .on_press(Message::NewNetwork),
+                tooltip_box("New network…"),
+                tooltip::Position::Bottom,
+            ));
+        }
+        if actions.prune && matches!(self.panel, Panel::Images | Panel::Volumes) {
+            header_row = header_row.push(tooltip(
+                button(
+                    container(text("Prune…").size(T.fonts.log_size))
+                        .center_y(24.0)
+                        .padding([0, (U * 1.0) as u16]),
+                )
+                .padding(0)
+                .style(ghost_button_style(false))
+                .on_press(Message::Prune),
+                tooltip_box("Disk usage & Prune"),
                 tooltip::Position::Bottom,
             ));
         }

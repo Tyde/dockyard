@@ -34,6 +34,10 @@ pub(crate) enum ContextAction {
     ToggleExpand(ResourceId),
     Inspect(ResourceId),
     Copy(String, String),
+    /// Opens the connect dialog for a container, choosing a network.
+    ConnectNetwork(ResourceId),
+    /// Asks to disconnect a container (second id) from a network (first id).
+    DisconnectNetwork(ResourceId, ResourceId),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

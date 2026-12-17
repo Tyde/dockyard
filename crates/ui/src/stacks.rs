@@ -8,7 +8,6 @@ use dockyard_core::{
     RecentStack, RemoteStackSpec, ResourceId, stack_templates, validate_stack_project_name,
 };
 use dockyard_editor::{Language, Provider, Syntax};
-use iced::overlay::menu as overlay_menu;
 use iced::widget::{
     Space, button, checkbox, column, container, mouse_area, pick_list, row, scrollable, text,
     text_editor, text_input, tooltip,
@@ -1472,42 +1471,8 @@ impl Manager {
         .handle(pick_list::Handle::Arrow {
             size: Some(11.0.into()),
         })
-        .style(|_, status| pick_list::Style {
-            text_color: color(T.text.primary),
-            placeholder_color: color(T.text.muted),
-            handle_color: color(T.text.secondary),
-            background: color(match status {
-                pick_list::Status::Hovered | pick_list::Status::Opened { .. } => T.bg.hover,
-                pick_list::Status::Active => T.bg.editor,
-            })
-            .into(),
-            border: iced::Border {
-                color: color(match status {
-                    pick_list::Status::Hovered | pick_list::Status::Opened { .. } => {
-                        T.border.accent
-                    }
-                    pick_list::Status::Active => T.border.button,
-                }),
-                width: 1.0,
-                radius: U.into(),
-            },
-        })
-        .menu_style(|_| overlay_menu::Style {
-            background: color(T.bg.panel).into(),
-            border: iced::Border {
-                color: color(T.border.button),
-                width: 1.0,
-                radius: (U * 1.25).into(),
-            },
-            text_color: color(T.text.primary),
-            selected_text_color: color(T.text.on_accent),
-            selected_background: color(T.bg.selection).into(),
-            shadow: iced::Shadow {
-                color: iced::Color::from_rgba(0., 0., 0., 0.45),
-                offset: iced::Vector::new(0., 6.),
-                blur_radius: 16.,
-            },
-        });
+        .style(crate::pick_list_style)
+        .menu_style(crate::pick_list_menu_style);
 
         let name_row = form_row(
             "Name",

@@ -6,6 +6,7 @@ use crate::{
     lifecycle, logs, menu, primary_button_style, problems, remote, resources, search,
     secondary_button_style, security, stacks, terminal, tooltip_box, tree, v_divider,
 };
+use crate::{prune, resource_forms};
 use dock::{Place, Tab};
 use dockyard_core::{
     BackendId, Command, CommandEnvelope, CommandId, ConnState, ConnectionProfile, ExecSessionId,
@@ -409,6 +410,10 @@ struct Shell {
     lifecycle: Option<lifecycle::Controls>,
     resources: Option<resources::Controls>,
     image_actions: Option<image_actions::Controls>,
+    resource_forms: Option<resource_forms::Controls>,
+    prune: Option<prune::Controls>,
+    /// Latest command outcome shown in the status bar.
+    notice: Option<resource_forms::Notice>,
     docker: Option<DockerActions>,
     files: Option<files::Browser>,
     connections: Option<connections::Manager>,
@@ -473,6 +478,9 @@ enum Message {
     Lifecycle(lifecycle::Message),
     Resources(resources::Message),
     ImageActions(image_actions::Message),
+    ResourceForms(resource_forms::Message),
+    Prune(prune::Message),
+    OpenPrune,
     OpenRun(ResourceId),
     /// Starts `docker pull` for the first tag of an image without a modal.
     PullLatest(ResourceId),
@@ -678,6 +686,13 @@ impl Shell {
             rc.set_production(prod);
         }
         let image_actions = docker.clone().map(image_actions::Controls::new);
+        let resource_forms = docker
+            .clone()
+            .map(|d| resource_forms::Controls::new(d, backend.clone()));
+        let mut prune = docker.clone().map(prune::Controls::new);
+        if let Some(pc) = &mut prune {
+            pc.set_production(prod);
+        }
         let mut controls = actions
             .clone()
             .map(|a| compose::Controls::new(a.project, a.commands, fake));
@@ -724,6 +739,9 @@ impl Shell {
                 lifecycle,
                 resources,
                 image_actions,
+                resource_forms,
+                prune,
+                notice: None,
                 docker,
                 files: None,
                 connections,
@@ -803,6 +821,11 @@ impl Shell {
             || self.logs.is_picker_open()
             || self.editor_tags_open()
             || self.files.is_some()
+            || self.prune.as_ref().is_some_and(prune::Controls::is_open)
+            || self
+                .resource_forms
+                .as_ref()
+                .is_some_and(resource_forms::Controls::is_open)
             || self
                 .image_actions
                 .as_ref()
@@ -819,6 +842,15 @@ impl Shell {
 
     fn is_production(&self) -> bool {
         self.active_profile.as_ref().is_some_and(|p| p.production)
+    }
+
+    /// Disk usage and Prune need a connected engine. Read-only connections may still view it.
+    fn prune_available(&self) -> bool {
+        self.docker.is_some()
+            && matches!(
+                self.store.connection(&self.backend),
+                Some(ConnState::Connected { .. })
+            )
     }
 
     fn lifecycle_enabled(&self) -> bool {
@@ -1086,6 +1118,8 @@ impl Shell {
             can_pause_container: self.selected_container_action(lifecycle::Action::Pause),
             can_unpause_container: self.selected_container_action(lifecycle::Action::Unpause),
             can_remove_container: self.selected_container_action(lifecycle::Action::Remove),
+            can_create_resource: self.lifecycle_enabled() && self.resource_forms.is_some(),
+            can_prune: self.prune_available(),
             can_scan_security: self.security.is_available()
                 && (!security::collect_active_targets(&self.store, &self.backend).is_empty()
                     || self
@@ -1522,6 +1556,13 @@ impl Shell {
                 search::QuickAction::NewStack => {
                     self.update(Message::Stacks(stacks::Message::OpenNewWizard))
                 }
+                search::QuickAction::CreateVolume => self.update(Message::ResourceForms(
+                    resource_forms::Message::OpenCreateVolume,
+                )),
+                search::QuickAction::CreateNetwork => self.update(Message::ResourceForms(
+                    resource_forms::Message::OpenCreateNetwork,
+                )),
+                search::QuickAction::Prune => self.update(Message::OpenPrune),
                 search::QuickAction::PullImage => {
                     self.open_pull_modal("");
                     Task::none()
@@ -1791,6 +1832,31 @@ impl Shell {
                         enabled: true,
                         action: menu::ContextAction::Copy("image".into(), image.to_owned()),
                     });
+                }
+                if self.resource_forms.is_some() {
+                    raw.push(menu::Entry::Action {
+                        label: "Connect to network…".into(),
+                        hint: None,
+                        danger: false,
+                        enabled: lifecycle_enabled && !lifecycle_busy,
+                        action: menu::ContextAction::ConnectNetwork(id.clone()),
+                    });
+                    for name in resources::container_networks(&snap)
+                        .into_iter()
+                        .filter(|n| !matches!(n.as_str(), "host" | "none"))
+                    {
+                        let Some(network) = resource_forms::network_id(&self.store, &snap, &name)
+                        else {
+                            continue;
+                        };
+                        raw.push(menu::Entry::Action {
+                            label: format!("Disconnect from {name}"),
+                            hint: None,
+                            danger: false,
+                            enabled: lifecycle_enabled && !lifecycle_busy,
+                            action: menu::ContextAction::DisconnectNetwork(network, id.clone()),
+                        });
+                    }
                 }
                 if let Some(req) = lifecycle::request(lifecycle::Action::Remove, &self.store, &snap)
                 {
@@ -2065,6 +2131,22 @@ impl Shell {
                         action: menu::ContextAction::Copy("mountpoint".into(), mp.to_owned()),
                     });
                 }
+                if snap.id.kind != ResourceKind::Image
+                    && let Some(req) = resources::request_remove(&self.store, &snap)
+                {
+                    raw.push(menu::Entry::Separator);
+                    raw.push(menu::Entry::Action {
+                        label: if snap.id.kind == ResourceKind::Volume {
+                            "Remove volume…".into()
+                        } else {
+                            "Remove network…".into()
+                        },
+                        hint: None,
+                        danger: true,
+                        enabled: lifecycle_enabled && !lifecycle_busy,
+                        action: menu::ContextAction::ResourceAction(req),
+                    });
+                }
                 if snap.id.kind == ResourceKind::Image {
                     raw.push(menu::Entry::Action {
                         label: "Copy image ID".into(),
@@ -2215,6 +2297,34 @@ impl Shell {
         ))
     }
 
+    /// Inspector section for a volume or network: removal, and for networks the connections.
+    fn resource_inspector<'a>(
+        &'a self,
+        snapshot: &dockyard_core::ResourceSnapshot,
+    ) -> Option<Element<'a, Message>> {
+        let forms = self.resource_forms.as_ref()?;
+        let resources = self.resources.as_ref()?;
+        let enabled = self.lifecycle_enabled();
+        match snapshot.id.kind {
+            ResourceKind::Volume => Some(forms.volume_section(
+                &self.store,
+                snapshot,
+                enabled,
+                resources,
+                Message::Resources,
+            )),
+            ResourceKind::Network => Some(forms.network_section(
+                &self.store,
+                snapshot,
+                enabled,
+                resources,
+                Message::Resources,
+                Message::ResourceForms,
+            )),
+            _ => None,
+        }
+    }
+
     fn activate_context_action(&mut self, action: menu::ContextAction) -> Task<Message> {
         match action {
             menu::ContextAction::ExecShell(id, version) => {
@@ -2237,6 +2347,12 @@ impl Shell {
                 Task::none()
             }
             menu::ContextAction::PullLatest(id) => self.pull_latest(&id),
+            menu::ContextAction::ConnectNetwork(container) => self.update(Message::ResourceForms(
+                resource_forms::Message::OpenConnectContainer(container),
+            )),
+            menu::ContextAction::DisconnectNetwork(network, container) => self.update(
+                Message::ResourceForms(resource_forms::Message::AskDisconnect(network, container)),
+            ),
             menu::ContextAction::Investigate(id) => self.investigate_target(Some(id), None),
             menu::ContextAction::ShowLogs(id) => {
                 if let Some(tabs) = &mut self.terminals {
@@ -2385,6 +2501,14 @@ impl Shell {
         rc.set_production(prod);
         self.resources = Some(rc);
         self.image_actions = Some(image_actions::Controls::new(switched.docker.clone()));
+        self.resource_forms = Some(resource_forms::Controls::new(
+            switched.docker.clone(),
+            self.backend.clone(),
+        ));
+        let mut pc = prune::Controls::new(switched.docker.clone());
+        pc.set_production(prod);
+        self.prune = Some(pc);
+        self.notice = None;
         self.docker = Some(switched.docker.clone());
         self.compose_output = Default::default();
         self.show_compose_output = false;
@@ -2987,6 +3111,35 @@ impl Shell {
                     image_actions::Outcome::None => {}
                 }
             }
+            Message::ResourceForms(msg) => {
+                let enabled = self.lifecycle_enabled();
+                let notice = match &mut self.resource_forms {
+                    Some(controls) => controls.update(msg, &self.store, enabled),
+                    None => None,
+                };
+                if let Some(notice) = notice {
+                    self.notice = Some(notice);
+                }
+            }
+            Message::Prune(msg) => {
+                let enabled = self.lifecycle_enabled();
+                let outcome = match &mut self.prune {
+                    Some(controls) => controls.update(msg, &self.store, enabled),
+                    None => prune::Outcome::None,
+                };
+                match outcome {
+                    prune::Outcome::Started(info) => return self.start_compose_output(info),
+                    prune::Outcome::Notice(notice) => self.notice = Some(notice),
+                    prune::Outcome::None => {}
+                }
+            }
+            Message::OpenPrune => {
+                if self.prune_available()
+                    && let Some(controls) = &mut self.prune
+                {
+                    controls.open(&self.store);
+                }
+            }
             Message::OpenRun(id) => {
                 if let Some(image) = self.image_reference(&id) {
                     self.open_run_modal(&image);
@@ -3499,6 +3652,16 @@ impl Shell {
                     {
                         self.copied = None;
                     }
+                    if let Some(controls) = &mut self.resource_forms
+                        && let Some(notice) = controls.refresh(&self.store)
+                    {
+                        self.notice = Some(notice);
+                    }
+                    if let Some(controls) = &mut self.prune
+                        && let Some(notice) = controls.refresh(&self.store)
+                    {
+                        self.notice = Some(notice);
+                    }
                     self.counts = counts(&self.store, &self.backend);
                     if self
                         .selected
@@ -3729,6 +3892,17 @@ impl Shell {
                 Some(tree::Action::PullImage) => {
                     self.open_pull_modal("");
                 }
+                Some(tree::Action::NewVolume) => {
+                    return self.update(Message::ResourceForms(
+                        resource_forms::Message::OpenCreateVolume,
+                    ));
+                }
+                Some(tree::Action::NewNetwork) => {
+                    return self.update(Message::ResourceForms(
+                        resource_forms::Message::OpenCreateNetwork,
+                    ));
+                }
+                Some(tree::Action::Prune) => return self.update(Message::OpenPrune),
                 Some(tree::Action::OpenStack) => {
                     return self.update(Message::Stacks(stacks::Message::PickComposeFile));
                 }
@@ -3981,6 +4155,16 @@ impl Shell {
                     }
                 }
                 if key == Key::Named(Named::Escape) && !captured {
+                    if self.prune.as_ref().is_some_and(prune::Controls::is_open) {
+                        return self.update(Message::Prune(prune::Message::Close));
+                    }
+                    if self
+                        .resource_forms
+                        .as_ref()
+                        .is_some_and(resource_forms::Controls::is_open)
+                    {
+                        return self.update(Message::ResourceForms(resource_forms::Message::Close));
+                    }
                     if self
                         .image_actions
                         .as_ref()
@@ -4520,7 +4704,11 @@ impl Shell {
                             self.selected.as_ref(),
                             !self.overlay_open(),
                             self.stacks.is_some(),
-                            self.lifecycle_enabled() && self.image_actions.is_some(),
+                            tree::HeaderActions {
+                                pull: self.lifecycle_enabled() && self.image_actions.is_some(),
+                                create: self.lifecycle_enabled() && self.resource_forms.is_some(),
+                                prune: self.prune_available(),
+                            },
                             sizes.tree,
                         )
                         .map(Message::Tree),
@@ -4871,6 +5059,12 @@ impl Shell {
                             if snapshot.id.kind == ResourceKind::Image {
                                 return self.image_inspector(snapshot);
                             }
+                            if matches!(
+                                snapshot.id.kind,
+                                ResourceKind::Volume | ResourceKind::Network
+                            ) {
+                                return self.resource_inspector(snapshot);
+                            }
                             self.lifecycle.as_ref().map(|controls| {
                                 let launch = self.terminals.as_ref().map(|tabs| {
                                     tabs.launch(
@@ -4907,14 +5101,26 @@ impl Shell {
                                 } else {
                                     None
                                 };
-                                controls.view(
+                                let base = controls.view(
                                     &self.store,
                                     snapshot,
                                     self.lifecycle_enabled(),
                                     launch,
                                     files_button,
                                     Message::Lifecycle,
-                                )
+                                );
+                                let networks = self.resource_forms.as_ref().and_then(|forms| {
+                                    forms.container_section(
+                                        &self.store,
+                                        snapshot,
+                                        self.lifecycle_enabled(),
+                                        Message::ResourceForms,
+                                    )
+                                });
+                                match networks {
+                                    Some(section) => column![base, section].spacing(U * 2.0).into(),
+                                    None => base,
+                                }
                             })
                         },
                     )
@@ -4964,6 +5170,10 @@ impl Shell {
             matches!(state, Some(ConnState::Connected { .. })).then(|| self.status_links()),
             Space::new().width(Fill),
             copied_toast,
+            self.notice
+                .as_ref()
+                .filter(|n| n.visible())
+                .map(resource_forms::notice_toast),
             has_editor.then(|| {
                 text("LF  ·  UTF-8  ·  2 spaces")
                     .size(T.fonts.log_size)
@@ -5019,6 +5229,20 @@ impl Shell {
             .and_then(|controls| controls.view(self.lifecycle_enabled()))
         {
             return stack![root, modal.map(Message::ImageActions)].into();
+        }
+        if let Some(modal) = self
+            .prune
+            .as_ref()
+            .and_then(|controls| controls.view(self.lifecycle_enabled()))
+        {
+            return stack![root, modal.map(Message::Prune)].into();
+        }
+        if let Some(modal) = self
+            .resource_forms
+            .as_ref()
+            .and_then(|controls| controls.view(self.lifecycle_enabled()))
+        {
+            return stack![root, modal.map(Message::ResourceForms)].into();
         }
         if let Some(connections) = &self.connections
             && connections.is_modal_open()
@@ -8446,5 +8670,317 @@ mod container_and_image_action_tests {
                 .as_deref(),
             Some("Compose · demo")
         );
+    }
+}
+
+#[cfg(test)]
+mod resource_form_and_prune_tests {
+    use super::*;
+    use dockyard_core::{
+        Backend, BackendEvent, BackendId, Command, CommandEnvelope, DiskUsageCategory,
+        DiskUsageReport, FakeBackend, Health, PruneOpts, PruneReport, RemoveOpts, ResourceSnapshot,
+    };
+    use serde_json::json;
+    use tokio::sync::mpsc;
+
+    /// Docker shell over the fixture, with its resources upserted. Returns the receiver of
+    /// commands sent to the fake backend.
+    fn docker_shell() -> (Shell, Store, BackendId, mpsc::Receiver<CommandEnvelope>) {
+        let store = Store::new(Default::default());
+        let backend = FakeBackend::mockup(Default::default()).remove(0);
+        store.apply(BackendEvent::Connection(
+            backend.id(),
+            backend.data().connection.clone(),
+        ));
+        for snapshot in &backend.data().resources {
+            store.apply(BackendEvent::Upsert(snapshot.clone()));
+        }
+        let (commands, rx) = mpsc::channel(32);
+        let (shell, _) = Shell::boot(
+            store.clone(),
+            backend.id(),
+            Some(Workspace::Examples(vec![], None)),
+            Some(DockerActions {
+                commands,
+                endpoint: "Fixture".into(),
+                fake: true,
+            }),
+        );
+        (shell, store, backend.id(), rx)
+    }
+
+    fn snapshot(
+        backend: &BackendId,
+        kind: ResourceKind,
+        name: &str,
+        detail: serde_json::Value,
+    ) -> ResourceSnapshot {
+        ResourceSnapshot {
+            id: ResourceId::new(backend, kind, name),
+            parent: None,
+            name: name.into(),
+            health: Health::Unknown,
+            labels: Default::default(),
+            detail,
+        }
+    }
+
+    fn refresh(shell: &mut Shell) {
+        let _ = shell.update(Message::Refresh {
+            resources: true,
+            logs: false,
+            stats: false,
+        });
+    }
+
+    #[test]
+    fn volume_in_use_cannot_confirm_and_unused_volume_dispatches_remove() {
+        let (mut shell, store, backend, mut rx) = docker_shell();
+        let volume = snapshot(
+            &backend,
+            ResourceKind::Volume,
+            "data",
+            json!({"driver": "local"}),
+        );
+        let user = snapshot(
+            &backend,
+            ResourceKind::Container,
+            "api",
+            json!({"volumes": ["data:/data"], "running": false}),
+        );
+        store.apply(BackendEvent::Upsert(volume.clone()));
+        store.apply(BackendEvent::Upsert(user.clone()));
+        let _ = shell.select(volume.id.clone(), false);
+        let snap = store.get(&volume.id).unwrap();
+        let req = resources::request_remove(&store, &snap).unwrap();
+        let _ = shell.update(Message::Resources(resources::Message::Ask(req.clone())));
+        assert!(shell.resources.as_ref().unwrap().has_confirmation());
+        let _ = shell.update(Message::Resources(resources::Message::Confirm(req.clone())));
+        assert!(rx.try_recv().is_err(), "a volume in use never dispatches");
+
+        store.apply(BackendEvent::Removed(user.id.clone()));
+        let _ = shell.update(Message::Resources(resources::Message::Ask(req.clone())));
+        let _ = shell.update(Message::Resources(resources::Message::Confirm(req)));
+        assert_eq!(
+            rx.try_recv().unwrap().cmd,
+            Command::RemoveResource(volume.id.clone(), RemoveOpts::default())
+        );
+    }
+
+    #[test]
+    fn create_volume_validates_then_dispatches_create_volume() {
+        let (mut shell, store, _backend, mut rx) = docker_shell();
+        let _ = shell.update(Message::ResourceForms(
+            resource_forms::Message::OpenCreateVolume,
+        ));
+        assert!(shell.resource_forms.as_ref().unwrap().is_open());
+        let _ = shell.update(Message::ResourceForms(resource_forms::Message::VolumeName(
+            "bad name".into(),
+        )));
+        let _ = shell.update(Message::ResourceForms(
+            resource_forms::Message::VolumeSubmit,
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(shell.resource_forms.as_ref().unwrap().is_open());
+
+        let _ = shell.update(Message::ResourceForms(resource_forms::Message::VolumeName(
+            "scratch".into(),
+        )));
+        let _ = shell.update(Message::ResourceForms(
+            resource_forms::Message::VolumeSubmit,
+        ));
+        match rx.try_recv().unwrap().cmd {
+            Command::CreateVolume(spec) => {
+                assert_eq!(spec.name, "scratch");
+                assert_eq!(spec.driver.as_deref(), Some("local"));
+                assert!(spec.labels.is_empty());
+            }
+            other => panic!("expected CreateVolume, got {other:?}"),
+        }
+        assert!(!shell.resource_forms.as_ref().unwrap().is_open());
+        assert!(shell.notice.is_some());
+        assert!(
+            store
+                .get(&ResourceId::new(&_backend, ResourceKind::Volume, "scratch"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn predefined_and_in_use_networks_cannot_be_removed() {
+        let (mut shell, store, backend, mut rx) = docker_shell();
+        let bridge = snapshot(
+            &backend,
+            ResourceKind::Network,
+            "bridge",
+            json!({"driver": "bridge"}),
+        );
+        store.apply(BackendEvent::Upsert(bridge.clone()));
+        let snap = store.get(&bridge.id).unwrap();
+        assert!(resources::request_remove(&store, &snap).is_none());
+        assert!(resources::predefined_network_hint(&snap).is_some());
+
+        let front = snapshot(
+            &backend,
+            ResourceKind::Network,
+            "front",
+            json!({"driver": "bridge"}),
+        );
+        let web = snapshot(
+            &backend,
+            ResourceKind::Container,
+            "web",
+            json!({"network": "front", "running": false}),
+        );
+        store.apply(BackendEvent::Upsert(front.clone()));
+        store.apply(BackendEvent::Upsert(web));
+        let _ = shell.select(front.id.clone(), false);
+        let req = resources::request_remove(&store, &store.get(&front.id).unwrap()).unwrap();
+        let _ = shell.update(Message::Resources(resources::Message::Ask(req.clone())));
+        let _ = shell.update(Message::Resources(resources::Message::Confirm(req)));
+        assert!(
+            rx.try_recv().is_err(),
+            "a network with containers never dispatches"
+        );
+    }
+
+    #[test]
+    fn create_network_then_connect_and_disconnect_dispatch_commands() {
+        let (mut shell, store, backend, mut rx) = docker_shell();
+        let _ = shell.update(Message::ResourceForms(
+            resource_forms::Message::OpenCreateNetwork,
+        ));
+        let _ = shell.update(Message::ResourceForms(
+            resource_forms::Message::NetworkName("front".into()),
+        ));
+        let _ = shell.update(Message::ResourceForms(
+            resource_forms::Message::NetworkInternal(true),
+        ));
+        let _ = shell.update(Message::ResourceForms(
+            resource_forms::Message::NetworkSubmit,
+        ));
+        match rx.try_recv().unwrap().cmd {
+            Command::CreateNetwork(spec) => {
+                assert_eq!(spec.name, "front");
+                assert!(spec.internal);
+            }
+            other => panic!("expected CreateNetwork, got {other:?}"),
+        }
+
+        let front = snapshot(
+            &backend,
+            ResourceKind::Network,
+            "front",
+            json!({"driver": "bridge"}),
+        );
+        let web = snapshot(
+            &backend,
+            ResourceKind::Container,
+            "web",
+            json!({"network": "", "running": false}),
+        );
+        store.apply(BackendEvent::Upsert(front.clone()));
+        store.apply(BackendEvent::Upsert(web.clone()));
+        let _ = shell.update(Message::ResourceForms(
+            resource_forms::Message::OpenConnectContainer(web.id.clone()),
+        ));
+        let _ = shell.update(Message::ResourceForms(
+            resource_forms::Message::ConnectPick(resource_forms::Choice {
+                id: front.id.clone(),
+                label: "front".into(),
+            }),
+        ));
+        let _ = shell.update(Message::ResourceForms(
+            resource_forms::Message::ConnectSubmit,
+        ));
+        assert_eq!(
+            rx.try_recv().unwrap().cmd,
+            Command::ConnectNetwork(front.id.clone(), web.id.clone())
+        );
+
+        store.apply(BackendEvent::Upsert(snapshot(
+            &backend,
+            ResourceKind::Container,
+            "web",
+            json!({"network": "front", "running": false}),
+        )));
+        let _ = shell.update(Message::ResourceForms(
+            resource_forms::Message::AskDisconnect(front.id.clone(), web.id.clone()),
+        ));
+        assert!(shell.resource_forms.as_ref().unwrap().is_open());
+        let _ = shell.update(Message::ResourceForms(
+            resource_forms::Message::DisconnectSubmit,
+        ));
+        assert_eq!(
+            rx.try_recv().unwrap().cmd,
+            Command::DisconnectNetwork(front.id, web.id)
+        );
+    }
+
+    #[test]
+    fn prune_reads_disk_usage_and_requires_typing_for_volumes() {
+        let (mut shell, store, _backend, mut rx) = docker_shell();
+        let _ = shell.update(Message::OpenPrune);
+        let usage = rx.try_recv().unwrap();
+        assert_eq!(usage.cmd, Command::DiskUsage);
+        let category = |total, active, size, reclaim| DiskUsageCategory {
+            total,
+            active,
+            size_bytes: size,
+            reclaimable_bytes: reclaim,
+        };
+        store.apply(BackendEvent::DiskUsage(
+            usage.id,
+            DiskUsageReport {
+                containers: category(4, 1, 1_000, 800),
+                images: category(6, 2, 5_000, 3_000),
+                volumes: category(2, 1, 10, 5),
+                build_cache: category(3, 0, 700, 700),
+                networks_total: 3,
+                networks_unused: 1,
+            },
+        ));
+        refresh(&mut shell);
+        assert!(shell.prune.as_ref().unwrap().loaded());
+        assert!(!shell.prune.as_ref().unwrap().selection().volumes);
+
+        let _ = shell.update(Message::Prune(prune::Message::Toggle(
+            prune::Category::Volumes,
+            true,
+        )));
+        let _ = shell.update(Message::Prune(prune::Message::AskPrune));
+        let _ = shell.update(Message::Prune(prune::Message::Run));
+        assert!(rx.try_recv().is_err(), "volumes need the typed word");
+        let _ = shell.update(Message::Prune(prune::Message::Typed("prune".into())));
+        let _ = shell.update(Message::Prune(prune::Message::Run));
+        let prune_cmd = rx.try_recv().unwrap();
+        assert_eq!(
+            prune_cmd.cmd,
+            Command::Prune(PruneOpts {
+                containers: true,
+                images: true,
+                all_images: false,
+                build_cache: true,
+                volumes: true,
+                networks: true,
+            })
+        );
+        assert!(!shell.prune.as_ref().unwrap().is_open());
+        assert!(shell.show_compose_output);
+
+        store.apply(BackendEvent::Pruned(
+            prune_cmd.id,
+            PruneReport {
+                containers: 3,
+                images: 2,
+                reclaimed_bytes: 1_300_000_000,
+                ..Default::default()
+            },
+        ));
+        store.apply(BackendEvent::CommandDone(prune_cmd.id, Ok(())));
+        refresh(&mut shell);
+        let notice = shell.notice.as_ref().unwrap();
+        assert_eq!(notice.text, "Reclaimed 1.2 GB (3 containers, 2 images)");
+        assert!(!notice.failed);
     }
 }

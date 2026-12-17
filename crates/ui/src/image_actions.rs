@@ -193,7 +193,7 @@ pub(crate) fn run_command_line(spec: &RunSpec) -> String {
     out
 }
 
-fn send(
+pub(crate) fn send(
     docker: &DockerActions,
     store: &Store,
     cmd: Command,
@@ -410,7 +410,9 @@ impl Controls {
                 )
                 .width(Fill)
                 .padding([U * 1.25, U * 2.0])
-                .text_size(T.fonts.log_size);
+                .text_size(T.fonts.log_size)
+                .style(crate::pick_list_style)
+                .menu_style(crate::pick_list_menu_style);
                 let body = column![
                     labelled(
                         "Name (optional)",

@@ -18,7 +18,9 @@ mod logo;
 mod logs;
 mod menu;
 mod problems;
+mod prune;
 mod remote;
+mod resource_forms;
 mod resources;
 mod search;
 mod security;
@@ -257,6 +259,53 @@ pub(crate) fn filter_style(_: &iced::Theme, status: text_input::Status) -> text_
         placeholder: color(T.text.muted),
         icon: color(T.text.secondary),
         selection: color(T.bg.selection),
+    }
+}
+
+/// Themed trigger for `pick_list`, shared by the Compose wizard and the resource modals.
+pub(crate) fn pick_list_style(
+    _: &iced::Theme,
+    status: iced::widget::pick_list::Status,
+) -> iced::widget::pick_list::Style {
+    use iced::widget::pick_list;
+    let open = matches!(
+        status,
+        pick_list::Status::Hovered | pick_list::Status::Opened { .. }
+    );
+    pick_list::Style {
+        text_color: color(T.text.primary),
+        placeholder_color: color(T.text.muted),
+        handle_color: color(T.text.secondary),
+        background: color(if open { T.bg.hover } else { T.bg.editor }).into(),
+        border: iced::Border {
+            color: color(if open {
+                T.border.accent
+            } else {
+                T.border.button
+            }),
+            width: 1.0,
+            radius: T.sizes.unit.into(),
+        },
+    }
+}
+
+/// Themed dropdown menu for `pick_list`, paired with [`pick_list_style`].
+pub(crate) fn pick_list_menu_style(_: &iced::Theme) -> iced::overlay::menu::Style {
+    iced::overlay::menu::Style {
+        background: color(T.bg.panel).into(),
+        border: iced::Border {
+            color: color(T.border.button),
+            width: 1.0,
+            radius: (T.sizes.unit * 1.25).into(),
+        },
+        text_color: color(T.text.primary),
+        selected_text_color: color(T.text.on_accent),
+        selected_background: color(T.bg.selection).into(),
+        shadow: iced::Shadow {
+            color: iced::Color::from_rgba(0., 0., 0., 0.45),
+            offset: iced::Vector::new(0., 6.),
+            blur_radius: 16.,
+        },
     }
 }
 

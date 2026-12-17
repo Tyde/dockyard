@@ -63,6 +63,9 @@ pub(crate) enum QuickAction {
     PauseContainer,
     UnpauseContainer,
     RemoveContainer,
+    CreateVolume,
+    CreateNetwork,
+    Prune,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -88,6 +91,8 @@ pub(crate) struct Context {
     pub can_pause_container: bool,
     pub can_unpause_container: bool,
     pub can_remove_container: bool,
+    pub can_create_resource: bool,
+    pub can_prune: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -491,6 +496,25 @@ impl Palette {
                 "Remove container…",
                 "Confirm and remove the selected container",
                 QuickAction::RemoveContainer,
+            ));
+        }
+        if ctx.can_create_resource {
+            actions.push((
+                "Create volume…",
+                "Add a named volume on the active engine",
+                QuickAction::CreateVolume,
+            ));
+            actions.push((
+                "Create network…",
+                "Add a user-defined network on the active engine",
+                QuickAction::CreateNetwork,
+            ));
+        }
+        if ctx.can_prune {
+            actions.push((
+                "Disk usage & Prune…",
+                "Review reclaimable space and remove unused resources",
+                QuickAction::Prune,
             ));
         }
         if ctx.has_connections {

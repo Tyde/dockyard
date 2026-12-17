@@ -1,10 +1,11 @@
-//! Confirmation and feedback for image removal and tag untagging in the inspector.
+//! Confirmation and feedback for image, volume and network removal and tag untagging in the
+//! inspector.
 //!
 //! Modelled on `lifecycle::Controls`: a request is only confirmable while the store still holds
-//! the same resource version, and the command is dispatched exactly once on Confirm. Images are
-//! the first user; volume and network removal reuse the same card in a later step.
+//! the same resource version, and the command is dispatched exactly once on Confirm. Volumes on
+//! Production hosts also require the typed name, like container removal.
 use crate::{
-    T, color, danger_button_style, font_ui_medium, font_ui_semibold, lifecycle,
+    T, color, danger_button_style, filter_style, font_ui_medium, font_ui_semibold, lifecycle,
     primary_button_style, secondary_button_style, shell::DockerActions,
 };
 use dockyard_core::{
@@ -13,8 +14,15 @@ use dockyard_core::{
 };
 use iced::{
     Element, Fill,
-    widget::{button, checkbox, column, container, row, text},
+    widget::{button, checkbox, column, container, row, text, text_input},
 };
+
+/// Networks Docker creates itself. Docker refuses to remove them.
+pub(crate) const PREDEFINED_NETWORKS: &[&str] = &["bridge", "host", "none"];
+
+pub(crate) fn is_predefined_network(name: &str) -> bool {
+    PREDEFINED_NETWORKS.contains(&name)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Op {
@@ -83,6 +91,85 @@ pub(crate) fn users(store: &Store, image: &ResourceSnapshot) -> Users {
     out
 }
 
+/// Containers whose snapshot satisfies `uses`, split by whether their process is active.
+fn containers_where(
+    store: &Store,
+    s: &ResourceSnapshot,
+    uses: impl Fn(&ResourceSnapshot) -> bool,
+) -> Users {
+    let mut out = Users::default();
+    for id in store.by_kind(&s.id.backend, ResourceKind::Container) {
+        let Some(container) = store.get(&id) else {
+            continue;
+        };
+        if !uses(&container) {
+            continue;
+        }
+        if lifecycle::is_active(&container) {
+            out.active.push(container.name.clone());
+        }
+        out.all.push(container.name);
+    }
+    out
+}
+
+/// Comma-separated list in a container's detail, such as `network` or `volumes` sources.
+fn csv_detail(s: &ResourceSnapshot, key: &str) -> Vec<String> {
+    s.detail[key]
+        .as_str()
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Network names attached to a container snapshot.
+pub(crate) fn container_networks(container: &ResourceSnapshot) -> Vec<String> {
+    csv_detail(container, "network")
+}
+
+/// Volume names mounted by a container snapshot. Fixture and `--fake` containers record their
+/// `src:dst` mounts in `volumes`; live Docker snapshots do not, so the guard relies on the
+/// engine refusing the removal and reporting the error.
+pub(crate) fn container_volume_sources(container: &ResourceSnapshot) -> Vec<String> {
+    container.detail["volumes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .filter_map(|v| v.split(':').next())
+        .filter(|src| !src.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(crate) fn volume_users(store: &Store, volume: &ResourceSnapshot) -> Users {
+    containers_where(store, volume, |c| {
+        container_volume_sources(c).contains(&volume.name)
+    })
+}
+
+pub(crate) fn network_users(store: &Store, network: &ResourceSnapshot) -> Users {
+    containers_where(store, network, |c| {
+        container_networks(c).contains(&network.name)
+    })
+}
+
+/// Containers attached to a network, as snapshots (stopped containers included).
+pub(crate) fn attached_containers(
+    store: &Store,
+    network: &ResourceSnapshot,
+) -> Vec<ResourceSnapshot> {
+    store
+        .by_kind(&network.id.backend, ResourceKind::Container)
+        .into_iter()
+        .filter_map(|id| store.get(&id))
+        .filter(|c| container_networks(c).contains(&network.name))
+        .collect()
+}
+
 fn names(list: &[String]) -> String {
     const SHOWN: usize = 3;
     let mut out = list
@@ -101,15 +188,26 @@ fn small<'a>(label: impl Into<String>) -> iced::widget::Text<'a> {
     text(label.into()).size(T.fonts.log_size)
 }
 
-/// Builds a removal request for an image that is currently selected.
+/// Builds a removal request for an image, volume or user network that is currently selected.
+/// Predefined networks have no removal request; `predefined_network_hint` explains why.
 pub(crate) fn request_remove(store: &Store, s: &ResourceSnapshot) -> Option<Request> {
-    (s.id.kind == ResourceKind::Image).then_some(())?;
+    match s.id.kind {
+        ResourceKind::Image | ResourceKind::Volume => {}
+        ResourceKind::Network if !is_predefined_network(&s.name) => {}
+        _ => return None,
+    }
     Some(Request {
         id: s.id.clone(),
         name: s.name.clone(),
         version: store.first_seen_version(&s.id)?,
         op: Op::Remove { force: false },
     })
+}
+
+/// Explains why a selected network cannot be removed from the inspector or menu.
+pub(crate) fn predefined_network_hint(s: &ResourceSnapshot) -> Option<&'static str> {
+    (s.id.kind == ResourceKind::Network && is_predefined_network(&s.name))
+        .then_some("Predefined network: Docker keeps it and cannot remove it")
 }
 
 /// Builds an untag request for one reference of a selected image.
@@ -149,10 +247,16 @@ impl Request {
         let Some(image) = store.get(&self.id) else {
             return false;
         };
-        let users = users(store, &image);
-        match &self.op {
-            Op::Remove { force } => users.active.is_empty() && (users.all.is_empty() || *force),
-            Op::Untag(_) => repo_tags(&image).len() > 1 || users.all.is_empty(),
+        match (&self.op, image.id.kind) {
+            (_, ResourceKind::Volume) => volume_users(store, &image).all.is_empty(),
+            (_, ResourceKind::Network) => {
+                !is_predefined_network(&image.name) && network_users(store, &image).all.is_empty()
+            }
+            (Op::Remove { force }, _) => {
+                let users = users(store, &image);
+                users.active.is_empty() && (users.all.is_empty() || *force)
+            }
+            (Op::Untag(_), _) => repo_tags(&image).len() > 1 || users(store, &image).all.is_empty(),
         }
     }
 
@@ -174,6 +278,7 @@ impl Request {
 pub(crate) enum Message {
     Ask(Request),
     SetForce(bool),
+    TypedName(String),
     Confirm(Request),
     Cancel,
 }
@@ -181,6 +286,8 @@ pub(crate) enum Message {
 pub(crate) struct Controls {
     docker: DockerActions,
     production: bool,
+    /// Typed name for a Production volume removal.
+    typed: String,
     confirmation: Option<Request>,
     pending: Option<CommandId>,
     feedback: Option<(ResourceId, String, bool)>,
@@ -191,6 +298,7 @@ impl Controls {
         Self {
             docker,
             production: false,
+            typed: String::new(),
             confirmation: None,
             pending: None,
             feedback: None,
@@ -245,6 +353,7 @@ impl Controls {
     ) {
         if matches!(message, Message::Cancel) {
             self.confirmation = None;
+            self.typed.clear();
             return;
         }
         if !enabled || self.busy() {
@@ -253,8 +362,10 @@ impl Controls {
         match message {
             Message::Ask(r) if r.current(store, selected) => {
                 self.confirmation = Some(r);
+                self.typed.clear();
                 self.feedback = None;
             }
+            Message::TypedName(value) => self.typed = value,
             Message::SetForce(force) => {
                 if let Some(Request {
                     op: Op::Remove { force: f },
@@ -264,8 +375,11 @@ impl Controls {
                     *f = force;
                 }
             }
-            Message::Confirm(r) if self.confirmation.as_ref() == Some(&r) && r.ready(store) => {
+            Message::Confirm(r)
+                if self.confirmation.as_ref() == Some(&r) && self.confirm_ready(&r, store) =>
+            {
                 self.confirmation = None;
+                self.typed.clear();
                 if !r.current(store, selected) {
                     return;
                 }
@@ -286,6 +400,13 @@ impl Controls {
         }
     }
 
+    /// Whether Confirm may dispatch: the request is ready, and Production volumes also match the
+    /// typed name.
+    fn confirm_ready(&self, r: &Request, store: &Store) -> bool {
+        r.ready(store)
+            && (!self.production || r.id.kind != ResourceKind::Volume || self.typed == r.name)
+    }
+
     /// The confirmation card for `s`, when one is open for it.
     pub fn card<'a, M: Clone + 'a>(
         &self,
@@ -296,8 +417,7 @@ impl Controls {
     ) -> Option<Element<'a, M>> {
         let r = self.confirmation.as_ref().filter(|r| r.id == s.id)?;
         let u = T.sizes.unit;
-        let ready = enabled && r.ready(store);
-        let users = users(store, s);
+        let ready = enabled && self.confirm_ready(r, store);
         let production = self.production;
         let warn_text = if production {
             T.text.primary
@@ -318,8 +438,65 @@ impl Controls {
                 })),
         ]
         .spacing(u * 1.5);
+        let users = match s.id.kind {
+            ResourceKind::Volume => volume_users(store, s),
+            ResourceKind::Network => network_users(store, s),
+            _ => users(store, s),
+        };
         let mut hint = None;
         match &r.op {
+            Op::Remove { .. } if s.id.kind == ResourceKind::Network => {
+                card_col = card_col.push(
+                    small(
+                        "Removes the network. Containers can no longer reach each other over it.",
+                    )
+                    .color(color(warn_text)),
+                );
+                if !users.all.is_empty() {
+                    card_col = card_col.push(
+                        small(format!("Connected containers: {}", names(&users.all)))
+                            .color(color(warn_text)),
+                    );
+                    hint = Some("Disconnect containers first".to_owned());
+                }
+            }
+            Op::Remove { force } if s.id.kind == ResourceKind::Volume => {
+                card_col = card_col.push(
+                    small("Deletes the volume and the data stored in it. This cannot be undone.")
+                        .color(color(warn_text)),
+                );
+                if !users.all.is_empty() {
+                    card_col = card_col.push(
+                        small(format!(
+                            "Used by {} container(s): {}",
+                            users.all.len(),
+                            names(&users.all)
+                        ))
+                        .color(color(warn_text)),
+                    );
+                    hint = Some("Remove the containers using it first".to_owned());
+                }
+                card_col = card_col.push(
+                    checkbox(*force)
+                        .label("Force")
+                        .on_toggle(move |v| map(Message::SetForce(v)))
+                        .style(crate::checkbox_style)
+                        .size(14.0)
+                        .text_size(T.fonts.log_size),
+                );
+                if production {
+                    card_col = card_col.push(
+                        small(format!("Type {} to confirm", s.name)).color(color(T.text.primary)),
+                    );
+                    card_col = card_col.push(
+                        text_input(&s.name, &self.typed)
+                            .on_input(move |v| map(Message::TypedName(v)))
+                            .style(filter_style)
+                            .size(T.fonts.log_size)
+                            .padding([T.sizes.unit * 1.25, T.sizes.unit * 2.0]),
+                    );
+                }
+            }
             Op::Remove { force } => {
                 card_col = card_col.push(
                     small("Deletes the image from the local engine. Pulling it again needs the registry.")
