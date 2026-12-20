@@ -2,6 +2,10 @@
 
 ## Session handoff
 
+Standalone Docker containers support confirmed editing and expanded Inspector details.
+For a demo, run an image in --fake, then choose Edit container… in Services.
+Keep write verification on the local Engine API stand-in.
+
 The Assistant shares the Inspector panel. The read-only Rig integration supports reviewed snapshots, streaming and cancellation. Recovery checks are manual snapshots. The Assistant renders Markdown and supports user-reviewed Compose field edits. Continuous recovery monitoring remains deferred.
 
 The left panel, Inspector and bottom panel have draggable dividers with session-local sizing.

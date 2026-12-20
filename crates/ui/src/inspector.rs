@@ -353,6 +353,9 @@ pub(crate) fn view<'a, M: Clone + 'a>(
             } else {
                 body.push(settings).push(identifiers)
             };
+            for (label, value) in container_details(&detail) {
+                body = body.push(field_mono(label, value, &links.copy));
+            }
         }
         ResourceKind::ComposeProject => {
             body = body.push(separator());
@@ -1597,6 +1600,93 @@ fn display(v: &Value) -> String {
         .map(str::to_owned)
         .unwrap_or_else(|| v.to_string())
 }
+fn container_details(d: &Value) -> Vec<(&'static str, String)> {
+    let mut rows = Vec::new();
+    for (key, label) in [
+        ("hostname", "Hostname"),
+        ("user", "User"),
+        ("working_dir", "Working dir"),
+        ("created", "Created"),
+        ("started_at", "Started"),
+        ("finished_at", "Finished"),
+    ] {
+        if let Some(value) = d[key]
+            .as_str()
+            .filter(|v| !v.is_empty() && !v.starts_with("0001-01-01"))
+        {
+            rows.push((label, value.to_owned()));
+        }
+    }
+    if let Some(pid) = number(d, "pid").filter(|p| *p > 0) {
+        rows.push(("Host PID", pid.to_string()));
+    }
+    if d["running"] != true
+        && d["status"] != "created"
+        && let Some(code) = d["exit_code"].as_i64()
+    {
+        let reason = if d["oom_killed"] == true {
+            " · OOM killed"
+        } else {
+            ""
+        };
+        rows.push(("Exit code", format!("{code}{reason}")));
+    }
+    if let Some(status) = d["health_status"].as_str().filter(|s| !s.is_empty()) {
+        let health = match number(d, "health_failing_streak") {
+            Some(1) => format!("{status} · 1 failure"),
+            Some(n) if n > 1 => format!("{status} · {n} consecutive failures"),
+            _ => status.to_owned(),
+        };
+        rows.push(("Health", health));
+    }
+    if let Some(limit) = number(d, "mem_limit_bytes").filter(|n| *n > 0) {
+        rows.push(("Memory limit", bytes(limit)));
+    }
+    if let Some(n) = number(d, "restart_max_retries").filter(|n| *n > 0) {
+        rows.push(("Max retries", n.to_string()));
+    }
+    if let Some(mode) = d["network_mode"]
+        .as_str()
+        .filter(|m| !m.is_empty() && d["network"].as_str() != Some(*m))
+    {
+        rows.push(("Network mode", mode.to_owned()));
+    }
+    for (name, ips) in d["addresses"].as_object().into_iter().flatten() {
+        let ips = ips
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>();
+        if !ips.is_empty() {
+            rows.push(("Addresses", format!("{name} · {}", ips.join(", "))));
+        }
+    }
+    for mount in d["mounts"].as_array().into_iter().flatten() {
+        let Some(dest) = mount["destination"].as_str() else {
+            continue;
+        };
+        let label = match mount["type"].as_str() {
+            Some("bind") => "Bind mount",
+            Some("volume") => "Volume",
+            Some("tmpfs") => "tmpfs",
+            _ => "Mount",
+        };
+        let source = ["name", "source"]
+            .iter()
+            .find_map(|k| mount[k].as_str().filter(|s| !s.is_empty()))
+            .map(|s| format!("{s} → "))
+            .unwrap_or_default();
+        let access = match mount["rw"].as_bool() {
+            Some(true) => " · read/write",
+            Some(false) => " · read-only",
+            None => "",
+        };
+        rows.push((label, format!("{source}{dest}{access}")));
+    }
+    rows
+}
+
 fn ports(v: &Value) -> String {
     v.get("ports")
         .and_then(Value::as_array)
@@ -1691,6 +1781,19 @@ fn relative_age(ts: &str, now: jiff::Timestamp) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspector_container_details_skip_missing_values_and_explain_exits() {
+        let d = serde_json::json!({"addresses":{"app":["10.0.0.2"]},"running":false,
+          "exit_code":137,"oom_killed":true,"health_status":"unhealthy","health_failing_streak":3,
+          "mounts":[{"type":"volume","name":"data","destination":"/var/data","rw":false}]});
+        let rows = container_details(&d);
+        assert!(rows.contains(&("Addresses", "app · 10.0.0.2".into())));
+        assert!(rows.contains(&("Volume", "data → /var/data · read-only".into())));
+        assert!(rows.contains(&("Exit code", "137 · OOM killed".into())));
+        assert!(rows.contains(&("Health", "unhealthy · 3 consecutive failures".into())));
+        assert!(container_details(&serde_json::json!({"running":true,"exit_code":0})).is_empty());
+    }
 
     #[test]
     fn relative_age_formats_seconds_minutes_hours_days_and_rejects_future_or_invalid() {

@@ -22,9 +22,9 @@ mod tracked_file;
 
 pub use backend::Backend;
 pub use command::{
-    Command, CommandEnvelope, ComposeWrite, ExecOpts, LogOpts, ManifestRef, NetworkSpec,
-    ProjectRef, PruneOpts, RemoteComposeAction, RemoteStackFile, RemoteStackSpec, RemoveOpts,
-    RunSpec, VolumeSpec,
+    Command, CommandEnvelope, ComposeWrite, ContainerConfig, ContainerEdit, ExecOpts, LogOpts,
+    ManifestRef, NetworkSpec, ProjectRef, PruneOpts, RemoteComposeAction, RemoteStackFile,
+    RemoteStackSpec, RemoveOpts, RunSpec, VolumeSpec,
 };
 pub use connection::{
     ConnectionProfile, ConnectionSource, ConnectionTestResult, SavedConnections,

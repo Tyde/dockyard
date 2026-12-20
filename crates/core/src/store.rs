@@ -81,6 +81,7 @@ const COMMAND_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 #[derive(Default)]
 struct Inner {
     compose: HashMap<CommandId, Vec<ComposeFile>>,
+    container_configs: HashMap<CommandId, Option<crate::ContainerConfig>>,
     container_files: HashMap<CommandId, ContainerFilesResponse>,
     watched_container_files: HashSet<CommandId>,
     container_packages: HashMap<CommandId, ContainerPackageInventory>,
@@ -357,6 +358,11 @@ impl Store {
                         *slot = files;
                     }
                 }
+                BackendEvent::ContainerConfig(id, config) => {
+                    if let Some(slot) = g.container_configs.get_mut(&id) {
+                        *slot = Some(config);
+                    }
+                }
                 BackendEvent::ContainerFiles(id, data) => {
                     // The following CommandDone wakes the view. Ignore unwatched reads.
                     if g.watched_container_files.contains(&id) {
@@ -599,6 +605,15 @@ impl Store {
     /// Discard a watched Compose inbox without consuming its files.
     pub fn forget_compose(&self, id: CommandId) {
         self.inner.write().compose.remove(&id);
+    }
+
+    /// Only retain a sensitive configuration while its editor is waiting for it.
+    pub fn watch_container_config(&self, id: CommandId) {
+        self.inner.write().container_configs.insert(id, None);
+    }
+
+    pub fn take_container_config(&self, id: CommandId) -> Option<crate::ContainerConfig> {
+        self.inner.write().container_configs.remove(&id).flatten()
     }
 
     /// Register a per-command inbox before dispatching a container file request.

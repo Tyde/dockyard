@@ -25,6 +25,34 @@ pub struct ResourceSnapshot {
     pub detail: serde_json::Value,
 }
 
+impl ResourceSnapshot {
+    pub fn is_standalone_container(&self) -> bool {
+        self.id.kind == crate::ResourceKind::Container
+            && self.parent.is_none()
+            && !self
+                .labels
+                .keys()
+                .any(|key| Self::managed_container_label(key))
+    }
+
+    pub fn managed_container_label(key: &str) -> bool {
+        key.starts_with("com.docker.compose.")
+            || key.starts_with("com.docker.swarm.")
+            || key == "com.docker.stack.namespace"
+            || key.starts_with("io.kubernetes.")
+    }
+
+    pub fn can_edit_container(&self) -> bool {
+        self.is_standalone_container()
+            && self.detail["paused"] != true
+            && !matches!(self.health, Health::Restarting)
+            && !matches!(
+                self.detail["status"].as_str(),
+                Some("paused" | "dead" | "removing" | "restarting")
+            )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatsSample {
     pub at: jiff::Timestamp,
@@ -239,6 +267,7 @@ pub enum BackendEvent {
     Connection(BackendId, ConnState),
     ComposeFiles(CommandId, Vec<ComposeFile>),
     ContainerFiles(CommandId, ContainerFilesResponse),
+    ContainerConfig(CommandId, crate::ContainerConfig),
     ContainerPackages(CommandId, ContainerPackageInventory),
     /// Ordered raw stdout/stderr bytes from a running command. Send via EventSink::send.
     CommandOutput(CommandId, Vec<u8>),

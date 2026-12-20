@@ -412,7 +412,7 @@ pub(crate) fn parse_port(spec: &str) -> Result<PublishedPort, String> {
     })
 }
 
-fn restart_policy(name: &str) -> Result<RestartPolicyNameEnum, BackendError> {
+pub(super) fn restart_policy(name: &str) -> Result<RestartPolicyNameEnum, BackendError> {
     Ok(match name {
         "no" => RestartPolicyNameEnum::NO,
         "always" => RestartPolicyNameEnum::ALWAYS,

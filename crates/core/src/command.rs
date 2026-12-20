@@ -191,6 +191,51 @@ impl std::fmt::Debug for RunSpec {
     }
 }
 
+/// Sensitive, short-lived response for an explicit edit request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerConfig {
+    pub spec: RunSpec,
+    pub running: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerEdit {
+    pub expected: ContainerConfig,
+    pub desired: RunSpec,
+}
+
+impl ContainerEdit {
+    pub fn recreates(&self) -> bool {
+        let old = &self.expected.spec;
+        old.env != self.desired.env
+            || old.ports != self.desired.ports
+            || old.volumes != self.desired.volumes
+            || old.command != self.desired.command
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.desired.name.is_none() {
+            return Err("Enter a container name".into());
+        }
+        if self.expected.spec.image != self.desired.image {
+            return Err("Changing the image is not supported".into());
+        }
+        if self.expected.spec == self.desired {
+            return Err("No changes to apply".into());
+        }
+        self.desired.validate()
+    }
+
+    pub fn check(&self, current: &ContainerConfig) -> Result<(), crate::BackendError> {
+        if &self.expected != current {
+            return Err(crate::BackendError::Failed(
+                "Container changed. Reopen Edit to load the latest settings.".into(),
+            ));
+        }
+        self.validate().map_err(crate::BackendError::Failed)
+    }
+}
+
 const RESTART_POLICIES: [&str; 4] = ["no", "always", "unless-stopped", "on-failure"];
 
 impl RunSpec {
@@ -448,6 +493,8 @@ pub enum Command {
     /// Removes one `repo:tag` reference of an image.
     UntagImage(ResourceId, String),
     RunContainer(RunSpec),
+    ReadContainerConfig(ResourceId),
+    EditContainer(ResourceId, Box<ContainerEdit>),
     CreateVolume(VolumeSpec),
     CreateNetwork(NetworkSpec),
     /// `(network, container)`.
@@ -466,6 +513,8 @@ impl Command {
             | Command::Stop(id)
             | Command::Restart(id)
             | Command::ReadCompose(id)
+            | Command::ReadContainerConfig(id)
+            | Command::EditContainer(id, _)
             | Command::RemoteCompose(id, _)
             | Command::DeleteRemoteStack(id)
             | Command::Remove(id)

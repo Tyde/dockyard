@@ -562,6 +562,7 @@ enum Message {
     Prune(prune::Message),
     OpenPrune,
     OpenRun(ResourceId),
+    OpenEdit(ResourceId),
     /// Starts `docker pull` for the first tag of an image without a modal.
     PullLatest(ResourceId),
     /// Asks to untag one reference of an image.
@@ -1948,6 +1949,15 @@ impl Shell {
                         action: menu::ContextAction::ExecShell(id.clone(), version),
                     });
                 }
+                if snap.is_standalone_container() && self.image_actions.is_some() {
+                    raw.push(menu::Entry::Action {
+                        label: "Edit container…".into(),
+                        hint: None,
+                        danger: false,
+                        enabled: lifecycle_enabled && !lifecycle_busy && snap.can_edit_container(),
+                        action: menu::ContextAction::EditContainer(id.clone()),
+                    });
+                }
                 if self.lifecycle.is_some() {
                     for action in [
                         lifecycle::Action::Start,
@@ -2541,6 +2551,7 @@ impl Shell {
                 self.prefer_inspector = true;
                 self.update(Message::Resources(resources::Message::Ask(req)))
             }
+            menu::ContextAction::EditContainer(id) => self.update(Message::OpenEdit(id)),
             menu::ContextAction::RunImage(id) => {
                 if let Some(image) = self.image_reference(&id) {
                     self.open_run_modal(&image);
@@ -2711,6 +2722,9 @@ impl Shell {
         let mut rc = resources::Controls::new(switched.docker.clone());
         rc.set_production(prod);
         self.resources = Some(rc);
+        if let Some(controls) = &mut self.image_actions {
+            controls.update(image_actions::Message::Close, &self.store, false);
+        }
         self.image_actions = Some(image_actions::Controls::new(switched.docker.clone()));
         self.resource_forms = Some(resource_forms::Controls::new(
             switched.docker.clone(),
@@ -3478,6 +3492,20 @@ impl Shell {
                     controls.open(&self.store);
                 }
             }
+            Message::OpenEdit(id) => {
+                let production = self.is_production();
+                if self.lifecycle_enabled()
+                    && id.backend == self.backend
+                    && !self
+                        .lifecycle
+                        .as_ref()
+                        .is_some_and(lifecycle::Controls::busy)
+                    && let Some(snap) = self.store.get(&id)
+                    && let Some(controls) = &mut self.image_actions
+                {
+                    controls.open_edit(&snap, &self.store, production);
+                }
+            }
             Message::OpenRun(id) => {
                 if let Some(image) = self.image_reference(&id) {
                     self.open_run_modal(&image);
@@ -3564,6 +3592,9 @@ impl Shell {
                             Task::batch([self.apply_switched_backend(switched), conn_task])
                         }
                         connections::Outcome::ActiveMetadataUpdated(profile) => {
+                            if let Some(controls) = &mut self.image_actions {
+                                controls.update(image_actions::Message::Close, &self.store, false);
+                            }
                             let prod = profile.production;
                             self.active_profile = Some(profile);
                             if let Some(lc) = &mut self.lifecycle {
@@ -3888,6 +3919,9 @@ impl Shell {
                 logs,
                 stats,
             } => {
+                if let Some(controls) = &mut self.image_actions {
+                    controls.refresh(&self.store);
+                }
                 let files_gone = self.files.is_some() && !self.files_usable();
                 let files_focus = if files_gone {
                     if let Some(browser) = self.files.take() {
@@ -5563,6 +5597,26 @@ impl Shell {
                                     files_button,
                                     Message::Lifecycle,
                                 );
+                                let base = if snapshot.is_standalone_container() {
+                                    let enabled = self.lifecycle_enabled()
+                                        && !controls.busy()
+                                        && snapshot.can_edit_container();
+                                    let edit = button(
+                                        container(text("Edit container…").size(T.fonts.log_size))
+                                            .center_x(Fill)
+                                            .center_y(U * 7.5),
+                                    )
+                                    .padding(0)
+                                    .width(Fill)
+                                    .height(U * 7.5)
+                                    .style(secondary_button_style)
+                                    .on_press_maybe(
+                                        enabled.then(|| Message::OpenEdit(snapshot.id.clone())),
+                                    );
+                                    column![base, edit].spacing(U * 1.5).into()
+                                } else {
+                                    base
+                                };
                                 let networks = self.resource_forms.as_ref().and_then(|forms| {
                                     forms.container_section(
                                         &self.store,
@@ -8941,6 +8995,69 @@ mod container_and_image_action_tests {
             logs: false,
             stats: false,
         });
+    }
+
+    #[test]
+    fn standalone_edit_prefills_and_requires_current_target_and_confirmation() {
+        use image_actions::{Field, Message as Edit};
+        let (mut shell, store, backend, mut rx) = docker_shell();
+        let id = running_container(&store, &backend);
+        let _ = shell.update(Message::OpenEdit(id.clone()));
+        assert!(rx.try_recv().is_err(), "Stack members use Compose");
+        let mut snap = store.get(&id).unwrap();
+        snap.parent = None;
+        snap.labels.clear();
+        snap.detail["running"] = true.into();
+        store.apply(BackendEvent::Upsert(snap.clone()));
+        let _ = shell.select(id.clone(), false);
+        let spec = dockyard_core::RunSpec {
+            image: "demo".into(),
+            name: Some(snap.name.clone()),
+            env: vec!["TOKEN=abc d ".into()],
+            ports: vec!["8080:80/tcp".into()],
+            volumes: vec!["data:/data".into()],
+            command: vec!["echo".into(), "a b".into()],
+            restart: Some("always".into()),
+        };
+        for stale in [true, false] {
+            store.apply(BackendEvent::Upsert(snap.clone()));
+            let _ = shell.activate_context_action(menu::ContextAction::EditContainer(id.clone()));
+            let read = rx.try_recv().unwrap();
+            assert_eq!(read.cmd, Command::ReadContainerConfig(id.clone()));
+            store.apply(BackendEvent::ContainerConfig(
+                read.id,
+                dockyard_core::ContainerConfig {
+                    spec: spec.clone(),
+                    running: true,
+                },
+            ));
+            finish(&mut shell, &store, &read);
+            let _ = shell.update(Message::ImageActions(Edit::RunText(
+                Field::Name,
+                "demo-next".into(),
+            )));
+            let _ = shell.update(Message::ImageActions(Edit::RunSubmit));
+            let _ = shell.update(Message::ImageActions(Edit::RunCopy));
+            assert!(rx.try_recv().is_err());
+            if stale {
+                let mut changed = snap.clone();
+                changed.name = "external".into();
+                store.apply(BackendEvent::Upsert(changed));
+            }
+            let _ = shell.update(Message::ImageActions(Edit::ConfirmEdit));
+            if stale {
+                assert!(rx.try_recv().is_err());
+                let _ = shell.update(Message::ImageActions(Edit::Close));
+            }
+        }
+        let Command::EditContainer(target, edit) = rx.try_recv().unwrap().cmd else {
+            panic!("expected edit")
+        };
+        assert_eq!(target, id);
+        assert!(!edit.recreates());
+        let mut expected = spec;
+        expected.name = Some("demo-next".into());
+        assert_eq!(edit.desired, expected);
     }
 
     #[test]

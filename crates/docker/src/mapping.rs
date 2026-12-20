@@ -167,6 +167,22 @@ pub(crate) fn snapshots(
             .flat_map(|n| n.keys().cloned())
             .collect();
         network_names.sort();
+        let addresses: BTreeMap<_, _> = networks
+            .and_then(|n| n.networks.as_ref())
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, endpoint)| {
+                let ips: Vec<_> = [
+                    endpoint.ip_address.as_deref(),
+                    endpoint.global_ipv6_address.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|ip| !ip.is_empty())
+                .collect();
+                (!ips.is_empty()).then_some((name, ips))
+            })
+            .collect();
         // Dockhand runs Compose inside its own filesystem namespace.
         let dockhand_data = config
             .and_then(|c| c.image.as_deref())
@@ -207,6 +223,13 @@ pub(crate) fn snapshots(
             .collect();
         let detail = json!({
             "dockhand_data":dockhand_data,
+            "created": c.created,
+            "hostname": config.and_then(|c| c.hostname.as_ref()),
+            "user": config.and_then(|c| c.user.as_ref()),
+            "working_dir": config.and_then(|c| c.working_dir.as_ref()),
+            "pid": state.and_then(|s| s.pid).filter(|pid| *pid > 0),
+            "addresses": addresses,
+            "network_mode": host.and_then(|h| h.network_mode.as_ref()),
             "mounts": mounts,
             "volumes": volumes,
             "image": config.and_then(|c| c.image.as_ref()),
@@ -591,6 +614,24 @@ mod tests {
             .unwrap();
         assert_eq!(spare.detail["containers"], json!([]));
         assert_eq!(spare.detail["container"], "");
+    }
+
+    #[test]
+    fn inspector_maps_runtime_and_addresses_without_secrets() {
+        let c = serde_json::from_value(json!({
+            "Id":"abc", "Name":"/web", "Config":{"Image":"nginx","Hostname":"web",
+              "User":"101","WorkingDir":"/srv","Env":["TOKEN=private"],"Cmd":["private"]},
+            "State":{"Running":true,"Pid":42},
+            "NetworkSettings":{"Networks":{"front":{"IPAddress":"10.0.0.3","GlobalIPv6Address":"::2"}}}
+        })).unwrap();
+        let rows = snapshots(&BackendId("test".into()), vec![c], vec![], vec![], vec![]);
+        let d = &rows[0].detail;
+        assert_eq!(d["hostname"], "web");
+        assert_eq!(d["pid"], 42);
+        assert_eq!(d["working_dir"], "/srv");
+        assert_eq!(d["user"], "101");
+        assert_eq!(d["addresses"]["front"], json!(["10.0.0.3", "::2"]));
+        assert!(!d.to_string().contains("private"));
     }
 
     #[test]

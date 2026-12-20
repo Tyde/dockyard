@@ -266,6 +266,12 @@ If the server is absent or exits, the editor keeps local highlighting and diagno
 
 ## Contract changes
 
+- 2026-12-20 — Added ReadContainerConfig, ContainerConfig and EditContainer. Configuration responses
+  go to a watched, single-use Store inbox. Only the edit form holds the configuration while open.
+  A write carries the expected configuration and desired RunSpec. The engine verifies identity,
+  ownership, state and settings again before mutating anything. Debug output omits environment
+  values and command arguments.
+
 - Active container vulnerability scanning adds `crates/core/src/security.rs` (`VulnSeverity`,
   `InstalledPackage`, `ContainerPackageInventory`, `Vulnerability`, `ScanSource`,
   `ImageUpdateSuggestion`, `VulnCounts`, `ContainerScanReport`, `ScannerStatus`), additive

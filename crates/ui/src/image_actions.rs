@@ -10,7 +10,10 @@ use crate::{
     h_divider, link_button_style, primary_button_style, resources, secondary_button_style,
     shell::DockerActions,
 };
-use dockyard_core::{Command, CommandEnvelope, ResourceSnapshot, RunSpec, Store};
+use dockyard_core::{
+    Command, CommandEnvelope, CommandId, ConnState, ContainerConfig, ContainerEdit, ResourceId,
+    ResourceSnapshot, RunSpec, Store,
+};
 use iced::{
     Element, Fill, Length, Theme,
     widget::{
@@ -96,6 +99,7 @@ pub(crate) struct RunForm {
     ports: text_editor::Content,
     env: text_editor::Content,
     volumes: text_editor::Content,
+    edit: Option<Box<Editing>>,
 }
 
 impl fmt::Debug for RunForm {
@@ -130,7 +134,90 @@ fn port_entries(content: &text_editor::Content) -> Vec<String> {
         .collect()
 }
 
+#[derive(Clone)]
+struct EditTarget {
+    id: ResourceId,
+    version: u64,
+    name: String,
+    production: bool,
+}
+
+impl EditTarget {
+    fn current(&self, store: &Store, config: &ContainerConfig) -> bool {
+        matches!(
+            store.connection(&self.id.backend),
+            Some(ConnState::Connected { .. })
+        ) && store.first_seen_version(&self.id) == Some(self.version)
+            && config.spec.name.as_ref() == Some(&self.name)
+            && store.get(&self.id).is_some_and(|s| {
+                s.can_edit_container()
+                    && s.name == self.name
+                    && s.detail["running"]
+                        .as_bool()
+                        .is_none_or(|r| r == config.running)
+            })
+    }
+}
+
+struct Editing {
+    target: EditTarget,
+    expected: ContainerConfig,
+    reviewing: bool,
+    typed: String,
+    reveal: bool,
+}
+
+impl Editing {
+    fn needs_name(&self, edit: &ContainerEdit) -> bool {
+        self.target.production && edit.recreates()
+    }
+
+    fn ready(&self, edit: &ContainerEdit) -> bool {
+        self.reviewing && (!self.needs_name(edit) || self.typed == self.target.name)
+    }
+}
+
 impl RunForm {
+    fn from_config(target: EditTarget, expected: ContainerConfig) -> Self {
+        let spec = &expected.spec;
+        Self {
+            image: spec.image.clone(),
+            name: target.name.clone(),
+            command: serde_json::to_string(&spec.command).unwrap_or_default(),
+            restart: spec.restart.clone().unwrap_or_else(|| "no".into()),
+            ports: text_editor::Content::with_text(&spec.ports.join("\n")),
+            env: text_editor::Content::with_text(&spec.env.join("\n")),
+            volumes: text_editor::Content::with_text(&spec.volumes.join("\n")),
+            edit: Some(Box::new(Editing {
+                target,
+                expected,
+                reviewing: false,
+                typed: String::new(),
+                reveal: false,
+            })),
+        }
+    }
+
+    fn changes(&self, editing: &Editing) -> Result<ContainerEdit, String> {
+        let mut desired = self.spec();
+        // Preserve spaces in values and the exact boundaries of argv.
+        desired.env = self
+            .env
+            .text()
+            .lines()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        desired.command = serde_json::from_str(&self.command)
+            .map_err(|_| "Enter the command as a JSON array of strings.".to_owned())?;
+        let edit = ContainerEdit {
+            expected: editing.expected.clone(),
+            desired,
+        };
+        edit.validate()?;
+        Ok(edit)
+    }
+
     fn new(image: &str) -> Self {
         Self {
             image: image.trim().to_owned(),
@@ -140,6 +227,7 @@ impl RunForm {
             ports: text_editor::Content::new(),
             env: text_editor::Content::new(),
             volumes: text_editor::Content::new(),
+            edit: None,
         }
     }
 
@@ -256,11 +344,12 @@ pub(crate) fn dispatch_run(
 }
 
 enum Modal {
+    Loading(EditTarget, Option<CommandId>),
     Pull(String),
     Run(RunForm),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) enum Message {
     Close,
     /// Swallows clicks on the card so they do not reach the backdrop.
@@ -272,6 +361,17 @@ pub(crate) enum Message {
     RunRestart(String),
     RunSubmit,
     RunCopy,
+    Reveal,
+    TypedName(String),
+    Back,
+    ConfirmEdit,
+}
+
+// Editor actions can contain pasted secrets, including the entire environment.
+impl fmt::Debug for Message {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Image or container action")
+    }
 }
 
 pub(crate) enum Outcome {
@@ -300,6 +400,55 @@ impl Controls {
         self.modal.is_some()
     }
 
+    pub fn open_edit(&mut self, snap: &ResourceSnapshot, store: &Store, production: bool) {
+        let Some(version) = store.first_seen_version(&snap.id) else {
+            return;
+        };
+        if self.is_open() || !snap.can_edit_container() {
+            return;
+        }
+        let target = EditTarget {
+            id: snap.id.clone(),
+            name: snap.name.clone(),
+            version,
+            production,
+        };
+        let id = crate::next_command_id();
+        store.watch_container_config(id);
+        self.error = None;
+        let sent = self
+            .docker
+            .commands
+            .try_send(CommandEnvelope {
+                id,
+                cmd: Command::ReadContainerConfig(snap.id.clone()),
+            })
+            .is_ok();
+        if !sent {
+            store.take_container_config(id);
+            self.error = Some("Could not request container settings.".into());
+        }
+        self.modal = Some(Modal::Loading(target, sent.then_some(id)));
+    }
+
+    pub fn refresh(&mut self, store: &Store) {
+        let Some(Modal::Loading(target, pending)) = &mut self.modal else {
+            return;
+        };
+        let Some(id) = *pending else { return };
+        let Some(result) = store.command_result(id) else {
+            return;
+        };
+        *pending = None;
+        match (result, store.take_container_config(id)) {
+            (Ok(()), Some(config)) if target.current(store, &config) => {
+                self.modal = Some(Modal::Run(RunForm::from_config(target.clone(), config)));
+            }
+            (Err(err), _) => self.error = Some(err.to_string()),
+            _ => self.error = Some("Container changed. Reopen Edit to refresh.".into()),
+        }
+    }
+
     pub fn open_pull(&mut self, reference: &str) {
         self.modal = Some(Modal::Pull(reference.trim().to_owned()));
         self.error = None;
@@ -319,6 +468,9 @@ impl Controls {
     pub fn update(&mut self, message: Message, store: &Store, enabled: bool) -> Outcome {
         match message {
             Message::Close => {
+                if let Some(Modal::Loading(_, Some(id))) = &self.modal {
+                    store.take_container_config(*id);
+                }
                 self.modal = None;
                 self.error = None;
                 return Outcome::None;
@@ -329,6 +481,74 @@ impl Controls {
         let Some(modal) = &mut self.modal else {
             return Outcome::None;
         };
+        if let Modal::Run(form) = modal
+            && let Some(editing) = &form.edit
+        {
+            if editing.reviewing {
+                match message {
+                    Message::ConfirmEdit if enabled => {
+                        let Ok(edit) = form.changes(editing) else {
+                            return Outcome::None;
+                        };
+                        if !editing.ready(&edit) {
+                            return Outcome::None;
+                        }
+                        if !editing.target.current(store, &editing.expected) {
+                            self.error = Some("Container changed. Reopen Edit to refresh.".into());
+                            return Outcome::None;
+                        }
+                        let name = &editing.target.name;
+                        let action = if edit.recreates() {
+                            "recreate"
+                        } else {
+                            "update"
+                        };
+                        let info = (
+                            format!("{action} {name}"),
+                            action.into(),
+                            format!("{action} {name} on {}", self.docker.endpoint),
+                        );
+                        match send(
+                            &self.docker,
+                            store,
+                            Command::EditContainer(editing.target.id.clone(), Box::new(edit)),
+                            info,
+                        ) {
+                            Ok(info) => {
+                                self.modal = None;
+                                self.error = None;
+                                return Outcome::Started(info);
+                            }
+                            Err(err) => self.error = Some(err),
+                        }
+                    }
+                    Message::TypedName(value) => form.edit.as_mut().unwrap().typed = value,
+                    Message::Back => {
+                        let edit = form.edit.as_mut().unwrap();
+                        edit.reviewing = false;
+                        edit.typed.clear();
+                        self.error = None;
+                    }
+                    _ => {}
+                }
+                return Outcome::None;
+            }
+            match message {
+                Message::RunSubmit => {
+                    if enabled && form.changes(editing).is_ok() {
+                        form.edit.as_mut().unwrap().reviewing = true;
+                    }
+                    return Outcome::None;
+                }
+                Message::RunCopy => return Outcome::None,
+                Message::Reveal => {
+                    let edit = form.edit.as_mut().unwrap();
+                    edit.reveal = !edit.reveal;
+                    return Outcome::None;
+                }
+                _ => {}
+            }
+        }
         match (modal, message) {
             (Modal::Pull(reference), Message::PullEdit(value)) => *reference = value,
             (Modal::Pull(reference), Message::PullSubmit) if enabled => {
@@ -379,6 +599,90 @@ impl Controls {
     pub fn view(&self, enabled: bool) -> Option<Element<'_, Message>> {
         let modal = self.modal.as_ref()?;
         let (title, body, footer, invalid) = match modal {
+            Modal::Loading(target, pending) => (
+                format!("Edit {}", target.name),
+                column![caption(if pending.is_some() {
+                    "Loading container settings…"
+                } else {
+                    "Settings unavailable"
+                })],
+                row![spacer(), cancel_button()],
+                None,
+            ),
+            Modal::Run(form) if form.edit.as_ref().is_some_and(|e| e.reviewing) => {
+                let editing = form.edit.as_ref()?;
+                let edit = form.changes(editing).ok()?;
+                let target = &editing.target;
+                let recreate = edit.recreates();
+                let (old, new) = (&edit.expected.spec, &edit.desired);
+                let mut fields = Vec::new();
+                if old.name != new.name {
+                    fields.push(format!("Name → {}", form.name.trim()));
+                }
+                if old.restart != new.restart {
+                    fields.push(format!("Restart policy → {}", form.restart));
+                }
+                for (changed, label) in [
+                    (old.ports != new.ports, "Ports"),
+                    (old.env != new.env, "Environment"),
+                    (old.volumes != new.volumes, "Volumes"),
+                    (old.command != new.command, "Command"),
+                ] {
+                    if changed {
+                        fields.push(label.to_owned());
+                    }
+                }
+                let mut body = column![
+                    caption(&format!("{} on {}", target.name, self.docker.endpoint)),
+                    text(fields.join("\n"))
+                        .size(T.fonts.log_size)
+                        .color(color(T.text.primary)),
+                ]
+                .spacing(U * 2.);
+                if recreate {
+                    let state = if edit.expected.running {
+                        "The container will stop briefly and its replacement will start."
+                    } else {
+                        "The replacement will stay stopped."
+                    };
+                    body = body.push(text(format!("{state} Docker will remove the original container and its writable layer. Files outside mounts will be lost. Volumes are retained."))
+                        .size(T.fonts.log_size).color(color(T.text.warn_card_text)));
+                } else {
+                    body = body.push(caption("Apply in place without restarting the container."));
+                }
+                if editing.needs_name(&edit) {
+                    body = body
+                        .push(caption(&format!(
+                            "Production · Type {} to confirm",
+                            target.name
+                        )))
+                        .push(
+                            field_input("Original name", &editing.typed)
+                                .on_input(Message::TypedName),
+                        );
+                }
+                let confirm = button(
+                    text(if recreate { "Recreate" } else { "Apply" }).size(T.fonts.log_size),
+                )
+                .padding([U * 1.5, U * 3.0])
+                .style(if recreate {
+                    danger_button_style
+                } else {
+                    primary_button_style
+                })
+                .on_press_maybe((enabled && editing.ready(&edit)).then_some(Message::ConfirmEdit));
+                let footer = row![
+                    button(text("Back").size(T.fonts.log_size))
+                        .style(secondary_button_style)
+                        .padding([U * 1.5, U * 3.0])
+                        .on_press(Message::Back),
+                    spacer(),
+                    cancel_button(),
+                    confirm
+                ]
+                .spacing(U * 1.5);
+                ("Review container changes".to_owned(), body, footer, None)
+            }
             Modal::Pull(reference) => {
                 let invalid = validate_reference(reference).err().map(str::to_owned);
                 let body = column![
@@ -398,7 +702,10 @@ impl Controls {
             }
             Modal::Run(form) => {
                 let spec = form.spec();
-                let invalid = if spec.image.is_empty() {
+                let editing = form.edit.as_deref();
+                let invalid = if let Some(edit) = editing {
+                    form.changes(edit).err()
+                } else if spec.image.is_empty() {
                     Some("Choose an image to run".to_owned())
                 } else {
                     spec.validate().err()
@@ -413,52 +720,91 @@ impl Controls {
                 .text_size(T.fonts.log_size)
                 .style(crate::pick_list_style)
                 .menu_style(crate::pick_list_menu_style);
-                let body = column![
+                let mut body = column![
                     labelled(
-                        "Name (optional)",
+                        if editing.is_some() {
+                            "Name"
+                        } else {
+                            "Name (optional)"
+                        },
                         field_input("my-container", &form.name)
                             .on_input(|v| Message::RunText(Field::Name, v))
-                            .into(),
+                            .into()
                     ),
                     labelled(
                         "Ports (one per line or comma-separated, e.g. 8080:80)",
-                        multi_line(&form.ports, Lines::Ports),
-                    ),
-                    labelled(
-                        "Environment (KEY=VALUE per line)",
-                        multi_line(&form.env, Lines::Env),
+                        multi_line(&form.ports, Lines::Ports)
                     ),
                     labelled(
                         "Volumes (src:dst[:ro] per line)",
-                        multi_line(&form.volumes, Lines::Volumes),
+                        multi_line(&form.volumes, Lines::Volumes)
                     ),
                     labelled("Restart policy", restart.into()),
-                    labelled(
-                        "Command (optional, split on whitespace)",
-                        field_input("", &form.command)
-                            .on_input(|v| Message::RunText(Field::Command, v))
-                            .into(),
-                    ),
                 ]
                 .spacing(U * 1.5);
+                if let Some(edit) = editing {
+                    let label = if edit.reveal {
+                        "Hide environment and command"
+                    } else {
+                        "Show environment and command"
+                    };
+                    body = body.push(
+                        button(text(label).size(T.fonts.log_size))
+                            .style(link_button_style(T.text.link_on_panel))
+                            .on_press(Message::Reveal),
+                    );
+                }
+                if editing.is_none_or(|e| e.reveal) {
+                    body = body
+                        .push(labelled(
+                            "Environment (KEY=VALUE per line)",
+                            multi_line(&form.env, Lines::Env),
+                        ))
+                        .push(labelled(
+                            if editing.is_some() {
+                                "Command (JSON array of arguments)"
+                            } else {
+                                "Command (optional, split on whitespace)"
+                            },
+                            field_input("", &form.command)
+                                .on_input(|v| Message::RunText(Field::Command, v))
+                                .into(),
+                        ));
+                }
                 let run = (enabled && invalid.is_none()).then_some(Message::RunSubmit);
-                let copy = (!spec.image.is_empty()).then_some(Message::RunCopy);
-                let footer = row![
-                    button(text("Copy as Compose service").size(T.fonts.log_size))
-                        .padding([U * 1.5, U * 3.0])
-                        .style(secondary_button_style)
-                        .on_press_maybe(copy),
-                    spacer(),
-                    cancel_button(),
-                    primary_button("Run", run),
-                ]
-                .spacing(U * 1.5);
-                (
-                    format!("Run container from {}", form.image),
-                    body,
-                    footer,
-                    invalid,
-                )
+                if let Some(edit) = editing {
+                    let footer = row![
+                        spacer(),
+                        cancel_button(),
+                        primary_button("Review changes…", run)
+                    ]
+                    .spacing(U * 1.5);
+                    let invalid = invalid.filter(|s| s != "No changes to apply");
+                    (
+                        format!("Edit {} · {}", edit.target.name, form.image),
+                        body,
+                        footer,
+                        invalid,
+                    )
+                } else {
+                    let copy = (!spec.image.is_empty()).then_some(Message::RunCopy);
+                    let footer = row![
+                        button(text("Copy as Compose service").size(T.fonts.log_size))
+                            .padding([U * 1.5, U * 3.0])
+                            .style(secondary_button_style)
+                            .on_press_maybe(copy),
+                        spacer(),
+                        cancel_button(),
+                        primary_button("Run", run),
+                    ]
+                    .spacing(U * 1.5);
+                    (
+                        format!("Run container from {}", form.image),
+                        body,
+                        footer,
+                        invalid,
+                    )
+                }
             }
         };
         let mut body_col = column![body].spacing(U * 2.0);
@@ -479,7 +825,7 @@ impl Controls {
         let card = container(column![
             header,
             h_divider(),
-            container(body_col).padding([U * 2.5, U * 3.0]).width(Fill),
+            iced::widget::scrollable(container(body_col).padding([U * 2.5, U * 3.0]).width(Fill)),
             h_divider(),
             container(footer).padding([U * 2.0, U * 3.0]).width(Fill),
         ])
@@ -687,6 +1033,51 @@ mod tests {
             panic!("run modal");
         };
         *form.content_mut(field) = text_editor::Content::with_text(value);
+    }
+
+    #[test]
+    fn standalone_edit_production_recreation_needs_original_name() {
+        let (mut controls, mut rx) = controls();
+        let store = store();
+        let mut snap = FakeBackend::mockup(Default::default())
+            .remove(0)
+            .data()
+            .resources
+            .iter()
+            .find(|s| s.id.kind == dockyard_core::ResourceKind::Container)
+            .unwrap()
+            .clone();
+        snap.parent = None;
+        snap.labels.clear();
+        snap.detail["running"] = true.into();
+        store.apply(BackendEvent::Upsert(snap.clone()));
+        controls.open_edit(&snap, &store, true);
+        let read = rx.try_recv().unwrap();
+        let mut spec = RunForm::new("web").spec();
+        spec.name = Some(snap.name.clone());
+        store.apply(BackendEvent::ContainerConfig(
+            read.id,
+            ContainerConfig {
+                spec,
+                running: true,
+            },
+        ));
+        store.apply(BackendEvent::CommandDone(read.id, Ok(())));
+        controls.refresh(&store);
+        set_run_lines(&mut controls, &store, Lines::Env, "KEY=secret");
+        controls.update(Message::RunSubmit, &store, true);
+        controls.update(Message::ConfirmEdit, &store, true);
+        assert!(rx.try_recv().is_err());
+        controls.update(Message::TypedName(snap.name), &store, true);
+        controls.update(Message::ConfirmEdit, &store, false);
+        assert!(rx.try_recv().is_err());
+        let Outcome::Started(info) = controls.update(Message::ConfirmEdit, &store, true) else {
+            panic!()
+        };
+        assert!(!info.command_line.contains("secret"));
+        assert!(
+            matches!(rx.try_recv().unwrap().cmd,Command::EditContainer(_,edit) if edit.recreates())
+        );
     }
 
     #[test]

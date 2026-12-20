@@ -2,6 +2,7 @@
 mod compose_files;
 mod compose_paths;
 mod compose_ssh;
+mod container_edit;
 mod container_files;
 mod container_packages;
 mod endpoint;
@@ -447,6 +448,30 @@ impl DockerBackend {
                             state.ops.insert(handle.id(), envelope.id);
                             continue;
                         }
+                        cmd @ (Command::ReadContainerConfig(_) | Command::EditContainer(..)) => {
+                            let id = cmd.target().expect("container command has a target").clone();
+                            if state.inventory.get(&id).is_some_and(ResourceSnapshot::can_edit_container) {
+                                let edit = match cmd {
+                                    Command::EditContainer(_, edit) => Some(edit),
+                                    _ => None,
+                                };
+                                let permits = Arc::clone(&op_permits);
+                                let client = docker.clone();
+                                let cmd_sink = sink.clone();
+                                let cmd_id = envelope.id;
+                                let handle = ops.spawn(async move {
+                                    let permit = permits.acquire_owned().await.ok();
+                                    // Let an active swap finish recovery even if the event stream reconnects.
+                                    tokio::spawn(async move {
+                                        let _permit = permit;
+                                        container_edit::execute(&client,&id.key,edit,&cmd_sink,cmd_id).await
+                                    }).await.map_err(|_|BackendError::Failed("Container edit worker stopped".into()))?
+                                });
+                                state.ops.insert(handle.id(), cmd_id);
+                                continue;
+                            }
+                            Err(BackendError::Failed("Select a running or stopped standalone container.".into()))
+                        }
                         Command::RunContainer(spec) => {
                             let permits = Arc::clone(&op_permits);
                             let client = docker.clone();
@@ -706,6 +731,8 @@ impl Backend for DockerBackend {
                     | Command::Unpause(_)
                     | Command::PullImage(_)
                     | Command::UntagImage(..)
+                    | Command::ReadContainerConfig(_)
+                    | Command::EditContainer(..)
                     | Command::RunContainer(_)
                     | Command::CreateVolume(_)
                     | Command::CreateNetwork(_)

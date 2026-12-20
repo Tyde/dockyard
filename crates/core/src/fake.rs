@@ -99,6 +99,8 @@ struct FakeStackEntry {
 
 #[derive(Default)]
 struct FakeStackStore {
+    // Never put environment values or commands in resource snapshots.
+    configs: HashMap<ResourceId, RunSpec>,
     stacks: HashMap<String, FakeStackEntry>,
 }
 
@@ -139,7 +141,10 @@ impl FakeStackStore {
                 },
             );
         }
-        Self { stacks }
+        Self {
+            stacks,
+            configs: HashMap::new(),
+        }
     }
 }
 
@@ -358,7 +363,49 @@ impl FakeBackend {
                 return pull_image(&self.id, state, cmd_id, reference);
             }
             Command::RunContainer(spec) => {
-                return run_container(&self.id, state, cmd_id, spec);
+                return run_container(&self.id, state, &mut stacks.configs, cmd_id, spec);
+            }
+            Command::ReadContainerConfig(id) | Command::EditContainer(id, _) => {
+                let snap = state
+                    .get(id)
+                    .filter(|s| id.backend == self.id && s.can_edit_container())
+                    .ok_or_else(|| BackendError::NotFound(id.clone()))?;
+                let current = crate::ContainerConfig {
+                    spec: stacks
+                        .configs
+                        .get(id)
+                        .cloned()
+                        .ok_or_else(|| BackendError::NotFound(id.clone()))?,
+                    running: snap.detail["running"] == true,
+                };
+                let Command::EditContainer(_, edit) = cmd else {
+                    return Ok(vec![BackendEvent::ContainerConfig(cmd_id, current)]);
+                };
+                edit.check(&current)?;
+                if state.values().any(|s| {
+                    s.id.kind == ResourceKind::Container
+                        && &s.id != id
+                        && Some(&s.name) == edit.desired.name.as_ref()
+                }) {
+                    return Err(BackendError::Failed("Container name already in use".into()));
+                }
+                let mut updated = snap.clone();
+                let mut events = Vec::new();
+                if edit.recreates() {
+                    let seed = format!("edit:{}:{}", id.key, cmd_id.0);
+                    updated.id.key = fake_digest(&seed)[..12].to_owned();
+                    state.remove(id);
+                    stacks.configs.remove(id);
+                    events.push(BackendEvent::Removed(id.clone()));
+                }
+                updated.name = edit.desired.name.clone().unwrap_or_default();
+                apply_run_settings(&mut updated.detail, &edit.desired);
+                stacks
+                    .configs
+                    .insert(updated.id.clone(), edit.desired.clone());
+                state.insert(updated.id.clone(), updated.clone());
+                events.push(BackendEvent::Upsert(updated));
+                return Ok(events);
             }
             Command::CreateVolume(spec) => return create_volume(&self.id, state, spec),
             Command::CreateNetwork(spec) => return create_network(&self.id, state, spec),
@@ -1743,33 +1790,7 @@ Digest: sha256:{digest}
     ])
 }
 
-fn run_container(
-    backend: &BackendId,
-    state: &mut HashMap<ResourceId, ResourceSnapshot>,
-    cmd_id: CommandId,
-    spec: &RunSpec,
-) -> Result<Vec<BackendEvent>, BackendError> {
-    spec.validate().map_err(BackendError::Failed)?;
-    if let Some(name) = &spec.name
-        && state
-            .values()
-            .any(|s| s.id.kind == ResourceKind::Container && s.name == *name)
-    {
-        return Err(BackendError::Failed(format!(
-            "Conflict. The container name \"/{name}\" is already in use"
-        )));
-    }
-    let seed = format!(
-        "run:{}:{}:{}",
-        spec.image,
-        spec.name.as_deref().unwrap_or(""),
-        state.len()
-    );
-    let digest = fake_digest(&seed);
-    let name = spec
-        .name
-        .clone()
-        .unwrap_or_else(|| format!("run-{}", &digest[12..18]));
+fn apply_run_settings(detail: &mut serde_json::Value, spec: &RunSpec) {
     let ports: Vec<serde_json::Value> = spec
         .ports
         .iter()
@@ -1784,11 +1805,56 @@ fn run_container(
             }))
         })
         .collect();
+    detail["ports"] = ports.into();
+    detail["restart"] = spec.restart.as_deref().unwrap_or("no").into();
+    detail["volumes"] = serde_json::json!(spec.volumes);
+    detail["mounts"] = spec
+        .volumes
+        .iter()
+        .filter_map(|v| {
+            let mut parts = v.split(':');
+            let source = parts.next()?;
+            let dest = parts.next()?;
+            Some(
+                serde_json::json!({"type": if source.starts_with('/') {"bind"} else {"volume"},
+            "source":source,"destination":dest,"rw":parts.next()!=Some("ro")}),
+            )
+        })
+        .collect();
+}
+
+fn run_container(
+    backend: &BackendId,
+    state: &mut HashMap<ResourceId, ResourceSnapshot>,
+    configs: &mut HashMap<ResourceId, RunSpec>,
+    cmd_id: CommandId,
+    spec: &RunSpec,
+) -> Result<Vec<BackendEvent>, BackendError> {
+    spec.validate().map_err(BackendError::Failed)?;
+    if let Some(name) = &spec.name
+        && state
+            .values()
+            .any(|s| s.id.kind == ResourceKind::Container && s.name == *name)
+    {
+        return Err(BackendError::Failed(format!(
+            "Conflict. The container name \"/{name}\" is already in use"
+        )));
+    }
+    let seed = format!(
+        "run:{}:{}:{}:{}",
+        cmd_id.0,
+        spec.image,
+        spec.name.as_deref().unwrap_or(""),
+        state.len()
+    );
+    let digest = fake_digest(&seed);
+    let name = spec
+        .name
+        .clone()
+        .unwrap_or_else(|| format!("run-{}", &digest[12..18]));
     let mut detail = serde_json::json!({
         "image": spec.image,
-        "ports": ports,
         "network": "bridge",
-        "restart": spec.restart.clone().unwrap_or_else(|| "no".into()),
         "status": "running",
         "running": true,
         "paused": false,
@@ -1796,9 +1862,7 @@ fn run_container(
         "oom_killed": false,
         "started_at": jiff::Timestamp::now().to_string(),
     });
-    if !spec.volumes.is_empty() {
-        detail["volumes"] = serde_json::json!(spec.volumes);
-    }
+    apply_run_settings(&mut detail, spec);
     let snap = ResourceSnapshot {
         id: ResourceId::new(backend, ResourceKind::Container, &digest[..12]),
         parent: None,
@@ -1807,6 +1871,9 @@ fn run_container(
         labels: Default::default(),
         detail,
     };
+    let mut config = spec.clone();
+    config.name = Some(snap.name.clone());
+    configs.insert(snap.id.clone(), config);
     state.insert(snap.id.clone(), snap.clone());
     Ok(vec![
         BackendEvent::CommandOutput(cmd_id, format!("{digest}\n").into_bytes()),
@@ -2138,6 +2205,7 @@ impl Backend for FakeBackend {
                         continue;
                     }
                     let result = self.apply_command(&mut state, &mut stacks, env.id, &env.cmd);
+                    stacks.configs.retain(|id,_| state.contains_key(id));
                     let done = match result {
                         Ok(evs) => {
                             for ev in evs {
@@ -3548,6 +3616,81 @@ mod tests {
             h.store.command_result(CommandId(3)),
             Some(Err(BackendError::Failed(_)))
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn standalone_edit_keeps_secrets_private_and_checks_baseline() {
+        let h = harness(FakeOptions::default()).await;
+        let spec = RunSpec {
+            image: "nginx".into(),
+            name: Some("demo".into()),
+            restart: None,
+            ports: vec![],
+            env: vec!["KEY=secret".into()],
+            volumes: vec![],
+            command: vec!["secret".into()],
+        };
+        h.send(&docker(), 1, Command::RunContainer(spec.clone()))
+            .await;
+        let id = h
+            .store
+            .by_kind(&docker(), ResourceKind::Container)
+            .into_iter()
+            .find(|id| h.store.get(id).unwrap().name == "demo")
+            .unwrap();
+        let mut snap = h.store.get(&id).unwrap();
+        assert!(!snap.detail.to_string().contains("secret"));
+        snap.labels
+            .insert("com.docker.compose.project".into(), "stack".into());
+        assert!(!snap.is_standalone_container());
+        h.send(&docker(), 2, Command::ReadContainerConfig(id.clone()))
+            .await;
+        assert!(h.store.take_container_config(CommandId(2)).is_none());
+        h.store.watch_container_config(CommandId(3));
+        h.send(&docker(), 3, Command::ReadContainerConfig(id.clone()))
+            .await;
+        let baseline = h.store.take_container_config(CommandId(3)).unwrap();
+        assert_eq!(baseline.spec, spec);
+        assert!(baseline.running);
+        let mut desired = spec;
+        desired.name = Some("new-demo".into());
+        let edit = crate::ContainerEdit {
+            expected: baseline,
+            desired,
+        };
+        assert!(!edit.recreates());
+        let cmd = Command::EditContainer(id.clone(), Box::new(edit.clone()));
+        assert!(!format!("{cmd:?}").contains("secret"));
+        h.send(&docker(), 4, cmd.clone()).await;
+        assert_eq!(h.store.get(&id).unwrap().name, "new-demo");
+        h.send(&docker(), 5, cmd).await;
+        assert!(matches!(h.store.command_result(CommandId(5)), Some(Err(_))));
+        h.send(&docker(), 6, Command::Stop(id.clone())).await;
+        let mut edit = edit;
+        edit.expected.spec = edit.desired.clone();
+        edit.expected.running = false;
+        edit.desired.ports.push("8181:80".into());
+        assert!(edit.recreates());
+        h.send(
+            &docker(),
+            7,
+            Command::EditContainer(id.clone(), Box::new(edit)),
+        )
+        .await;
+        assert!(h.store.get(&id).is_none());
+        let new = h
+            .store
+            .by_kind(&docker(), ResourceKind::Container)
+            .into_iter()
+            .map(|id| h.store.get(&id).unwrap())
+            .find(|s| s.name == "new-demo")
+            .unwrap();
+        assert_eq!(new.detail["running"], false);
+        assert_eq!(new.detail["ports"][0]["host_port"], 8181);
+        let stack_id = rid(&docker(), ResourceKind::Container, "adef13485ae5");
+        h.send(&docker(), 8, Command::ReadContainerConfig(stack_id))
+            .await;
+        assert!(matches!(h.store.command_result(CommandId(8)), Some(Err(_))));
     }
 
     #[tokio::test(start_paused = true)]

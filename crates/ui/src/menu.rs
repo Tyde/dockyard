@@ -16,6 +16,7 @@ pub(crate) enum ContextAction {
     /// Confirmation for removing an image or untagging one of its references.
     ResourceAction(resources::Request),
     RunImage(ResourceId),
+    EditContainer(ResourceId),
     PullLatest(ResourceId),
     ShowLogs(ResourceId),
     Investigate(ResourceId),

@@ -187,6 +187,21 @@ The sections below this summary describe the target design. Use the Phase 2 chec
   digest than the current local tag), `depends_on` `service_healthy` conditions targeting services
   without health checks (offering a `Change condition to service_started` quick fix), and published
   services with `restart: always` or `unless-stopped` that lack a `healthcheck:`.
+- **Edit container…** in the Inspector and Services context menu opens a standalone container's
+  live settings. Name and restart policy changes apply in place. Changing ports, bind or volume
+  mappings, environment or command requires **Review changes…** and **Recreate**. The editor hides
+  environment and command until requested. Enter command arguments as a JSON string array to preserve
+  spaces. Docker can supply image defaults when an override is removed. Review shows the target host,
+  name and changed fields. Production recreation requires typing the original name.
+- Recreation uses the same image ID. It stages a replacement before stopping the original, keeps
+  stopped containers stopped, and attempts recovery on failure. Successful recreation removes
+  the original container including its writable layer. Back up files outside mounts before confirming.
+  Structured Docker mounts are preserved separately from the editable volume bindings.
+  Docker's publish-all mode prevents editing individual ports. Stop containers with unlimited
+  stop timeouts manually before recreation. Stack members
+  stay in Compose. Auto-removing containers and settings the form cannot represent are refused.
+- The Inspector includes available runtime timestamps, host PID, user, working directory,
+  network addresses, mounts and access modes, memory limit, restart retries, health and exit data.
 - Resource lifecycle (M3): containers offer Pause / Unpause and Remove (with force and volumes options,
   typed name on Production) from the inspector and context menu. Images offer Pull (by ref, streamed
   progress), Untag, Remove, `Run container from image…` (name, ports, env, volumes, restart policy)

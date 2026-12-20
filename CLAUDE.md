@@ -12,6 +12,9 @@ workflow of a JetBrains IDE (New UI, dark theme). Working name: **Dockyard**.
 
 ## Current phase
 
+Standalone container settings are editable from Services and the Inspector. See
+`crates/docker/src/container_edit.rs` for the replacement and recovery workflow.
+
 The right panel includes an Assistant tab. Use --fake for offline investigation tests. See docs/UI-SPEC.md for model settings and evidence scope.
 **Phase 2–3 is active. Focus on Docker and Compose usability. Kubernetes is deferred.**
 The shell supports draggable tool window dividers and an integrated macOS title bar.
