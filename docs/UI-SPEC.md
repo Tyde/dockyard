@@ -68,6 +68,14 @@ The sections below this summary describe the target design. Use the Phase 2 chec
   baseline before writing, and confirmed Up, `Recreate <service>` and Down apply changes on the
   remote host. An explicit local `--compose` file replaces the SSH workspace. Narrow windows
   have a toolbar switch between the editor and inspector.
+- Choose **Open Dockerfile…** from Stacks or Search Everywhere to open a local UTF-8
+  `Dockerfile`, `Dockerfile.*` or `*.dockerfile`. Local files remain editable while Docker is
+  disconnected. Opening the same path again focuses its existing tab and keeps unsaved edits.
+  **Save** (`Cmd/Ctrl+S`) checks for external changes before replacing the file. On conflict,
+  copy any edits you want to keep, choose **Close Dockerfile** in Stacks, then reopen the file.
+  Fake mode keeps edits in memory. Opening a local Dockerfile replaces the SSH preview workspace
+  only when remote edits are saved and commands are idle. Closing the last local tab restores SSH
+  preview mode.
 - Gutter arrows navigate from Compose files to Services; clicking a container that belongs to a
   Compose stack, or double-clicking a Compose project or service, in Services (or choosing "Show
   in Compose" in the inspector) jumps back to its definition in the open local, demo or remote

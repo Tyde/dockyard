@@ -146,9 +146,15 @@ Gutter arrows select resources, double-clicking a Compose resource in Services o
 Compose" in the inspector jumps back to its line across local, demo and multi-file remote tabs,
 and fixes use the tab’s undo history. Neither gutter arrows nor fixes send commands.
 
-### Local Compose files
+### Local files
 
-`dockyard_compose::TrackedFile` supports both `cargo run -p app -- --compose path/to/compose.yaml`
+`dockyard_core::TrackedFile` holds the absolute path and saved baseline shared by clones.
+Compose re-exports it as `dockyard_compose::TrackedFile`. The Dockerfile picker reads a local
+file asynchronously and uses its canonical path as the tab identity. The shell associates
+the save callback with that tab only. Opening a Dockerfile leaves Compose command inputs,
+recent stacks and the list of files eligible for stack removal unchanged.
+
+Local Compose editing supports both `cargo run -p app -- --compose path/to/compose.yaml`
 and runtime opening via the `Stacks` menu (`Cmd/Ctrl+O` file or stack folder picker, **Recent Stacks**,
 or the **New Stack** wizard). Sibling override files (`compose.override.{yaml,yml}`) and `.env` /
 declared `env_file:` tabs load automatically and can be created safely (`create_new`, refusing

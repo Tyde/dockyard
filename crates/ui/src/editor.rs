@@ -475,15 +475,12 @@ impl Editor {
 
     #[cfg(test)]
     pub fn compose(name: &str, source: &str, providers: Vec<Arc<dyn Provider>>) -> Self {
-        Self::compose_files(vec![(name.into(), source.into())], providers)
+        Self::local_files(vec![(name.into(), source.into())], providers)
     }
 
-    /// Builds a local Compose editor with the primary YAML file and optional sibling env files.
-    pub fn compose_files(files: Vec<(String, String)>, providers: Vec<Arc<dyn Provider>>) -> Self {
-        assert!(
-            !files.is_empty(),
-            "compose editor requires at least one file"
-        );
+    /// Builds a local workspace with syntax selected from each filename.
+    pub fn local_files(files: Vec<(String, String)>, providers: Vec<Arc<dyn Provider>>) -> Self {
+        assert!(!files.is_empty(), "local editor requires at least one file");
         let tabs: Vec<Tab> = files
             .into_iter()
             .map(|(name, source)| {
@@ -578,6 +575,25 @@ impl Editor {
         }
     }
 
+    pub(crate) fn local_dockerfile(&self) -> Option<&str> {
+        let tab = &self.tabs[self.active];
+        (tab.syntax.language() == Language::Dockerfile
+            && std::path::Path::new(&tab.name).is_absolute())
+        .then_some(tab.name.as_str())
+    }
+
+    /// Returns false when the host should drop the entire editor.
+    pub(crate) fn remove_active_tab(&mut self) -> bool {
+        if self.tabs.len() == 1 {
+            return false;
+        }
+        self.splits.remove_tab(self.active);
+        self.tabs.remove(self.active);
+        self.find = Default::default();
+        self.activate_file(self.active.min(self.tabs.len() - 1));
+        true
+    }
+
     pub fn add_tab(
         &mut self,
         name: String,
@@ -588,7 +604,8 @@ impl Editor {
         let lang = dockyard_editor::language_for_path(&name);
         self.tabs.push(Tab::new((&name, lang, &source)));
         let idx = self.tabs.len() - 1;
-        self.active = idx;
+        self.activate_file(idx);
+        self.sync_find();
         self.rebuild_env();
         self.refresh(store, backend);
         idx
@@ -3249,7 +3266,7 @@ mod tests {
             "      DB_PASSWORD: ${DB_PASSWORD}\n",
         );
         let env_src = "API_TAG=1.14.2\nDB_PASSWORD=top-secret\n";
-        let mut editor = Editor::compose_files(
+        let mut editor = Editor::local_files(
             vec![
                 ("/stack/compose.yaml".into(), compose.into()),
                 ("/stack/.env".into(), env_src.into()),
@@ -3361,7 +3378,7 @@ mod tests {
         );
         let env_src =
             "# pin commit\nAPP_IMAGE=\"ghcr.io/bookorbit/bookorbit@sha256:1534bc\" # keep\n";
-        let mut editor = Editor::compose_files(
+        let mut editor = Editor::local_files(
             vec![
                 ("/stack/compose.yaml".into(), compose.into()),
                 ("/stack/.env".into(), env_src.into()),
@@ -3458,7 +3475,7 @@ mod tests {
 
         let compose = "services:\n  postgres:\n    image: 'postgres:16-alpine'\n  api:\n    image: ${API_IMAGE}\n";
         let dotenv = "API_IMAGE=shop/api:1.14.2 # comment\n";
-        let mut editor = Editor::compose_files(
+        let mut editor = Editor::local_files(
             vec![
                 ("compose.yaml".into(), compose.into()),
                 (".env".into(), dotenv.into()),
@@ -3549,7 +3566,7 @@ mod tests {
             "    image: ${ENV_IMG}\n",
         );
         let dotenv = "ENV_IMG=nginx:latest\n";
-        let mut editor = Editor::compose_files(
+        let mut editor = Editor::local_files(
             vec![
                 ("compose.yaml".into(), compose.into()),
                 (".env".into(), dotenv.into()),

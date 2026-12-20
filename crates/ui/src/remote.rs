@@ -174,6 +174,14 @@ impl Preview {
             .is_some_and(editor::Editor::any_dirty)
     }
 
+    pub(crate) fn has_pending_work(&self) -> bool {
+        self.tabs.iter().any(|p| {
+            p.saving.is_some()
+                || p.controls.busy()
+                || p.editor.as_ref().is_some_and(editor::Editor::any_dirty)
+        })
+    }
+
     pub fn busy(&self) -> bool {
         self.current()
             .is_some_and(|p| p.saving.is_some() || p.controls.busy())
@@ -1477,6 +1485,10 @@ mod tests {
         assert_eq!(f.preview.current_file(), Some((second, 0)));
         assert!(f.preview.tabs[1].editor.as_ref().unwrap().active_dirty());
         assert!(!f.preview.tabs[0].editor.as_ref().unwrap().active_dirty());
+        f.send(Message::Tab(0, 0));
+        assert!(!f.preview.active_dirty());
+        assert!(f.preview.has_pending_work());
+        f.send(Message::Tab(1, 0));
         f.send(Message::Editor(second, editor::Message::Save));
         let Command::WriteCompose(write) = f.rx.try_recv().unwrap().cmd else {
             panic!("expected a save for the focused pane");

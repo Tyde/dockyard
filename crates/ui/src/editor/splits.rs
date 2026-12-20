@@ -49,6 +49,17 @@ impl<K> Default for Grid<K> {
     }
 }
 
+impl Grid<usize> {
+    pub(super) fn remove_tab(&mut self, index: usize) {
+        self.forget(|file| file == index);
+        for file in self.state.panes.values_mut().flatten() {
+            if *file > index {
+                *file -= 1;
+            }
+        }
+    }
+}
+
 impl<K: Copy + Eq> Grid<K> {
     pub(crate) fn file(&self, pane: Pane, current: K) -> K {
         if pane == self.focus {
@@ -333,6 +344,17 @@ mod tests {
     use dockyard_core::{BackendId, Store};
     use iced::advanced::{Layout, Shell, clipboard, layout, renderer::Headless, widget::Tree};
     use iced::widget::text_editor::{Action, Edit};
+
+    #[test]
+    fn closing_a_tab_renumbers_files_in_other_panes() {
+        let mut grid = Grid::<usize>::default();
+        let left = grid.focus;
+        grid.update(Event::Split(left, 1, Edge::Right), 2, None);
+        grid.remove_tab(1);
+        assert_eq!(grid.file(left, 0), 1);
+        grid.remove_tab(1);
+        assert!(!grid.multiple());
+    }
 
     #[tokio::test]
     async fn tab_drag_then_context_menu_creates_nested_panes_and_preserves_edits() {

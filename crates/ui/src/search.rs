@@ -45,6 +45,7 @@ pub(crate) enum QuickAction {
     ComposeStop,
     ComposeRestart,
     ComposeDown,
+    OpenDockerfile,
     OpenComposeFile,
     OpenStackFolder,
     NewStack,
@@ -52,7 +53,7 @@ pub(crate) enum QuickAction {
     AddOverrideFile,
     CloseLocalStack,
     RemoveStack,
-    SaveCompose,
+    SaveActiveFile,
     ReloadYaml,
     ShowDefinition,
     ToggleLiveDiff,
@@ -374,9 +375,9 @@ impl Palette {
         }
         if ctx.can_save {
             actions.push((
-                "Save Compose file",
+                "Save active file",
                 "Write pending edits to disk",
-                QuickAction::SaveCompose,
+                QuickAction::SaveActiveFile,
             ));
         }
         if ctx.can_find {
@@ -436,6 +437,11 @@ impl Palette {
             ));
         }
         if ctx.has_stacks {
+            actions.push((
+                "Open Dockerfile…",
+                "Edit a local Dockerfile",
+                QuickAction::OpenDockerfile,
+            ));
             actions.push((
                 "Open Compose File…",
                 "Open a local Compose YAML file",

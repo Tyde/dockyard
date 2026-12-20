@@ -197,9 +197,9 @@ impl Controls {
         if can_save && dirty {
             let can_press_save = !busy;
             let save_tip = if cfg!(target_os = "macos") {
-                "Save Compose file (⌘S)"
+                "Save active file (⌘S)"
             } else {
-                "Save Compose file (Ctrl+S)"
+                "Save active file (Ctrl+S)"
             };
             outer = outer.push(tooltip(
                 button(text("Save").size(T.fonts.log_size).font(font_ui_medium()))

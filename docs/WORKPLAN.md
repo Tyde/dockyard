@@ -149,11 +149,12 @@ GitHub Actions CI (`ci.yml`) and release (`release.yml`) workflows are active on
   "Only matches", a time range and Export…, and the Exec picker offers `/bin/sh`, `/bin/bash`,
   `/bin/ash`, Custom… and a user. Covered by unit and Shell tests; native-window visual verification
   pending.
-- **Suggested next steps, pending user direction**: visual pass on M1–M4 and Security
-  (`cargo run -p app -- --fake` and live host switching), then M5 (Dockerfile editing, image builds
-  & registry auth; see [Phase 3.5](#phase-35-docker--compose-feature-completeness)), followed by
-  Phase 4 hardening and Kubernetes (Workstream E) when ready. M1–M4 are implemented; M3 and M4 still
-  need their visual verification passes.
+- **M5 has started with local Dockerfile editing.** Open a Dockerfile from Stacks or Search
+  Everywhere, edit alongside local Compose files, and save with conflict detection. See
+  `crates/ui/src/shell/dockerfile.rs` and `crates/core/src/tracked_file.rs`. The next implementation
+  step is streaming image builds, then image tag/push and private registry integration.
+  Native-window checks remain pending for M1–M4, Security and the Dockerfile picker, including
+  live host switching. Phase 4 hardening and Kubernetes follow Docker and Compose work.
 - **Polish after a real-host review (2026-12-12 & 2026-12-15)**: log levels are detected from text, old
   exits no longer fill the inspector, and remote YAML uses one tab row. On 2026-12-15 Rocky was
   reachable and verified read-only (`integration`, `compose_files`, sample log prefixes and old
@@ -362,8 +363,9 @@ additive and exercise each milestone on `FakeBackend` and local stand-ins before
       Covered by unit tests; native-window visual verification pending.
 
 ### M5: Dockerfile editing, image builds & registry auth
-- [ ] Open, edit, and conflict-checked Save for local `Dockerfile`s (not just in-memory syntax
-      highlighting).
+- [x] Open, edit and close local Dockerfiles, with atomic, conflict-checked Save. Tests cover
+      repeated saves, conflicts, duplicate opens, close confirmation, save targets across tabs,
+      and in-memory edits in `--fake`. Native-window verification pending.
 - [ ] Streaming `docker build` runner wired into the bottom output console (▶ gutter / toolbar build,
       tag selection, build args), plus Image tag & push actions from the inspector.
 - [ ] Private registry credential integration (`~/.docker/config.json` / credential helpers) for the
@@ -430,9 +432,8 @@ the exited count, check Redis and its logs, filter Services, collapse and expand
 and resize the window. Automated screenshot tests, Docker-in-Docker CI and kind remain future work.
 
 ## Risks
-- **Editor scope** is currently YAML and Dockerfile. Local `--compose` files support
-  conflict-checked Save and Up/Recreate/Down; saving other files (Dockerfiles, remote SSH previews,
-  Kubernetes manifests) still needs a separate design.
+- **Editor scope** covers local Dockerfiles and Compose files, including SSH Compose saves.
+  Kubernetes manifest editing and saving remain deferred.
 - **Framework**: iced 0.14 is pre-1.0; pin the version, keep the `ui` wrapper thin. No
   screen-reader support yet (no accesskit integration): track upstream, needed by Phase 4.
 - **Startup**: the iced spike missed the 500 ms startup target on the tree screen (674 ms).

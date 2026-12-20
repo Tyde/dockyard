@@ -106,6 +106,7 @@ pub(crate) struct StackContext {
     pub actions_enabled: bool,
     pub compose_busy: bool,
     pub dirty: bool,
+    pub dockerfile: Option<(String, bool)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +153,8 @@ pub(crate) enum Message {
     ToggleDropdown,
     ToggleRunMenu,
     CloseDropdown,
+    PickDockerfile,
+    CloseDockerfile,
     PickComposeFile,
     PickStackFolder,
     OpenRecent(PathBuf),
@@ -186,6 +189,8 @@ pub(crate) enum Message {
 }
 
 pub(crate) enum Outcome {
+    PickDockerfile,
+    CloseDockerfile(String),
     None,
     PickComposeFile,
     PickStackFolder,
@@ -210,6 +215,7 @@ pub(crate) enum Outcome {
 
 #[derive(Clone, Debug)]
 enum PendingAction {
+    CloseDockerfile(String),
     PickComposeFile,
     PickStackFolder,
     OpenRecent(PathBuf),
@@ -220,6 +226,7 @@ enum PendingAction {
 impl PendingAction {
     fn label(&self) -> &'static str {
         match self {
+            PendingAction::CloseDockerfile(_) => "Close current Dockerfile?",
             PendingAction::PickComposeFile
             | PendingAction::PickStackFolder
             | PendingAction::OpenRecent(_) => "Open another Compose stack?",
@@ -509,6 +516,23 @@ impl Manager {
                 self.close_dropdown();
                 Outcome::None
             }
+            Message::PickDockerfile => {
+                self.close_dropdown();
+                Outcome::PickDockerfile
+            }
+            Message::CloseDockerfile => {
+                let Some((name, dirty)) = &ctx.dockerfile else {
+                    return Outcome::None;
+                };
+                if *dirty {
+                    self.pending_action = Some(PendingAction::CloseDockerfile(name.clone()));
+                    self.dropdown = Some(DropdownMode::StacksLeft);
+                    Outcome::None
+                } else {
+                    self.close_dropdown();
+                    Outcome::CloseDockerfile(name.clone())
+                }
+            }
             Message::PickComposeFile => {
                 if ctx.dirty {
                     self.pending_action = Some(PendingAction::PickComposeFile);
@@ -590,6 +614,10 @@ impl Manager {
                     return Outcome::None;
                 };
                 match action {
+                    PendingAction::CloseDockerfile(name) => {
+                        self.close_dropdown();
+                        Outcome::CloseDockerfile(name)
+                    }
                     PendingAction::PickComposeFile => {
                         self.close_dropdown();
                         Outcome::PickComposeFile
@@ -887,6 +915,10 @@ impl Manager {
         if r.submitting || r.typed_confirm != r.project_name {
             return Outcome::None;
         }
+        if ctx.dirty {
+            r.error = Some("Save or discard edits before removing this stack".into());
+            return Outcome::None;
+        }
         if ctx.read_only {
             r.error = Some("Connection is read-only".into());
             return Outcome::None;
@@ -913,7 +945,7 @@ impl Manager {
                     .on_press(Message::ToggleDropdown),
                 Message::SetLeftAnchor,
             ),
-            tooltip_box("New or Open Compose Stack…"),
+            tooltip_box("New or Open Compose Stack or Dockerfile…"),
             tooltip::Position::Bottom,
         )
         .into()
@@ -955,6 +987,25 @@ impl Manager {
                         false,
                         Message::PickStackFolder,
                     ));
+
+                items = items.push(menu_action_row(
+                    Some(icons::file_import(T.text.secondary)),
+                    "Open Dockerfile…",
+                    None,
+                    true,
+                    false,
+                    Message::PickDockerfile,
+                ));
+                if ctx.dockerfile.is_some() {
+                    items = items.push(menu_action_row(
+                        None,
+                        "Close Dockerfile",
+                        None,
+                        true,
+                        false,
+                        Message::CloseDockerfile,
+                    ));
+                }
 
                 if !self.recent.is_empty() {
                     items = items
@@ -1088,7 +1139,8 @@ impl Manager {
                             Message::CloseLocalStack,
                         ));
                     }
-                    let can_remove = !ctx.read_only
+                    let can_remove = !ctx.dirty
+                        && !ctx.read_only
                         && !ctx.compose_busy
                         && (matches!(active.kind, StackKindInfo::Local { .. }) || ctx.connected);
                     items = items
@@ -1114,7 +1166,7 @@ impl Manager {
                         .size(T.fonts.log_size)
                         .font(font_ui_semibold())
                         .color(color(T.text.warn_card_title)),
-                    text("Current Compose edits are unsaved and will be discarded.")
+                    text("Unsaved edits will be discarded.")
                         .size(11.0)
                         .color(color(T.text.warn_card_text)),
                     row![
@@ -2367,7 +2419,23 @@ mod tests {
             actions_enabled: true,
             compose_busy: false,
             dirty: false,
+            dockerfile: None,
         }
+    }
+
+    #[test]
+    fn closing_a_dirty_dockerfile_requires_confirmation_for_that_file() {
+        let mut mgr = Manager::new(Arc::new(MockHost::default()));
+        let mut ctx = base_ctx();
+        ctx.dockerfile = Some(("/api/Dockerfile".into(), true));
+        assert!(matches!(
+            mgr.update(Message::CloseDockerfile, &ctx),
+            Outcome::None
+        ));
+        assert!(mgr.is_dropdown_open());
+        ctx.dockerfile = Some(("/web/Dockerfile".into(), true));
+        assert!(matches!(mgr.update(Message::ConfirmDiscardAction, &ctx),
+            Outcome::CloseDockerfile(path) if path == "/api/Dockerfile"));
     }
 
     #[test]

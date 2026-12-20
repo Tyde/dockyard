@@ -1,5 +1,6 @@
 mod assistant;
 mod dock;
+mod dockerfile;
 use crate::{
     T, color, compose, compose_output, connections, diagnostics, editor, files, font_ui_medium,
     font_ui_semibold, ghost_button_style, h_divider, host_terminal, image_actions, inspector,
@@ -569,6 +570,7 @@ enum Message {
     Files(files::Message),
     Connections(connections::Message),
     Stacks(stacks::Message),
+    PickedDockerfile(Option<Result<dockerfile::Opened, String>>),
     PickedComposeFile(Option<PathBuf>),
     PickedStackFolder(Option<PathBuf>),
     PickedWizardFolder(Option<PathBuf>),
@@ -747,7 +749,7 @@ impl Shell {
                     saves.push(extra_save);
                 }
                 (
-                    Some(editor::Editor::compose_files(files, providers)),
+                    Some(editor::Editor::local_files(files, providers)),
                     Task::none(),
                     fake,
                     actions,
@@ -1157,7 +1159,8 @@ impl Shell {
             stack_ctx.active.as_ref().map(|a| &a.kind),
             Some(stacks::StackKindInfo::Local { .. })
         ) && !stack_ctx.compose_busy;
-        let can_remove_stack = !self.is_read_only()
+        let can_remove_stack = !stack_ctx.dirty
+            && !self.is_read_only()
             && !stack_ctx.compose_busy
             && stack_ctx.active.as_ref().is_some_and(|a| {
                 matches!(a.kind, stacks::StackKindInfo::Local { .. }) || stack_ctx.connected
@@ -1488,6 +1491,10 @@ impl Shell {
 
         stacks::StackContext {
             active,
+            dockerfile: self.editor.as_ref().and_then(|e| {
+                e.local_dockerfile()
+                    .map(|name| (name.to_owned(), e.active_dirty()))
+            }),
             selected_service: self.selected_compose_service(),
             can_reload_remote: self
                 .remote
@@ -1737,6 +1744,9 @@ impl Shell {
                 search::QuickAction::ComposeDown => {
                     self.update(Message::Compose(compose::Message::Down))
                 }
+                search::QuickAction::OpenDockerfile => {
+                    self.update(Message::Stacks(stacks::Message::PickDockerfile))
+                }
                 search::QuickAction::OpenComposeFile => {
                     self.update(Message::Stacks(stacks::Message::PickComposeFile))
                 }
@@ -1788,7 +1798,7 @@ impl Shell {
                 search::QuickAction::RemoveStack => {
                     self.update(Message::Stacks(stacks::Message::OpenRemoveModal))
                 }
-                search::QuickAction::SaveCompose => self.update(Message::Save),
+                search::QuickAction::SaveActiveFile => self.update(Message::Save),
                 search::QuickAction::ReloadYaml => self.update(Message::Reload),
                 search::QuickAction::ShowDefinition => {
                     if let Some(id) = self.selected.clone() {
@@ -2615,7 +2625,7 @@ impl Shell {
         )))
     }
 
-    fn save_compose(&mut self) {
+    fn save_active_file(&mut self) {
         if self.is_read_only()
             || self
                 .active_compose_controls()
@@ -2633,12 +2643,19 @@ impl Shell {
                     editor.mark_tab_saved(active);
                     editor.refresh(&self.store, &self.backend);
                     self.save_error = None;
-                    if let Some(controls) = &mut self.controls {
+                    if editor.local_dockerfile().is_some() {
+                        self.notice = Some(resource_forms::Notice::new("Saved Dockerfile", false));
+                    } else if let Some(controls) = &mut self.controls {
                         controls.saved();
                     }
                 }
                 Err(error) => {
-                    if let Some(controls) = &mut self.controls {
+                    if editor.local_dockerfile().is_some() {
+                        self.notice = Some(resource_forms::Notice::new(
+                            format!("Could not save Dockerfile · {error}"),
+                            true,
+                        ));
+                    } else if let Some(controls) = &mut self.controls {
                         controls.save_failed(error);
                     } else {
                         self.save_error = Some(error);
@@ -2773,7 +2790,7 @@ impl Shell {
             files.push((extra.name, extra.source));
             saves.push(extra.save);
         }
-        let mut editor = editor::Editor::compose_files(files, opened.providers);
+        let mut editor = editor::Editor::local_files(files, opened.providers);
         editor.refresh(&self.store, &self.backend);
         self.editor = Some(editor);
         self.saves = saves;
@@ -3588,6 +3605,12 @@ impl Shell {
                 };
                 match outcome {
                     stacks::Outcome::None => {}
+                    stacks::Outcome::PickDockerfile => {
+                        return dockerfile::pick(
+                            self.local_stack.as_ref().map(|s| s.workdir.clone()),
+                        );
+                    }
+                    stacks::Outcome::CloseDockerfile(name) => return self.close_dockerfile(name),
                     stacks::Outcome::PickComposeFile => {
                         return Task::perform(
                             async {
@@ -3779,6 +3802,8 @@ impl Shell {
                     }
                 }
             }
+            Message::PickedDockerfile(Some(result)) => return self.opened_dockerfile(result),
+            Message::PickedDockerfile(None) => {}
             Message::PickedComposeFile(Some(path)) | Message::PickedStackFolder(Some(path)) => {
                 if let Some(mgr) = &mut self.stacks {
                     match mgr.open_path(path) {
@@ -3800,8 +3825,8 @@ impl Shell {
                 }
             }
             Message::PickedWizardImportYaml(None) => {}
-            Message::Save => self.save_compose(),
-            Message::Compose(compose::Message::Save) => self.save_compose(),
+            Message::Save => self.save_active_file(),
+            Message::Compose(compose::Message::Save) => self.save_active_file(),
             Message::Compose(compose::Message::ShowOutput) => {
                 return self.update(Message::ShowComposeOutputTab);
             }
@@ -4139,7 +4164,7 @@ impl Shell {
                     return self.maybe_check_selected_latest(false);
                 }
             }
-            Message::Editor(editor::Message::Save) => self.save_compose(),
+            Message::Editor(editor::Message::Save) => self.save_active_file(),
             Message::ShowFix(prefix) => {
                 if let Some(editor) = &mut self.editor
                     && let Some(task) = editor.focus_diagnostic(&prefix, &self.store, &self.backend)
@@ -4542,7 +4567,7 @@ impl Shell {
                 }
                 if modifiers.command() && !captured {
                     match key.to_latin(physical_key) {
-                        Some('s') => self.save_compose(),
+                        Some('s') => self.save_active_file(),
                         Some(',') => return self.update(Message::OpenSettings),
                         Some('o') if self.stacks.is_some() => {
                             return self.update(Message::Stacks(stacks::Message::PickComposeFile));
@@ -5142,7 +5167,7 @@ impl Shell {
                 }));
         }
         let disconnected = matches!(&state, Some(ConnState::Disconnected { .. }));
-        if show_editor && !disconnected {
+        if show_editor && (!disconnected || self.editor.is_some()) {
             if let Some(editor) = &self.editor {
                 upper = upper.push(editor.view().map(Message::Editor));
             } else if let Some(preview) = self
@@ -5156,6 +5181,11 @@ impl Shell {
             }
         }
         upper = match &state {
+            Some(ConnState::Disconnected { .. })
+                if show_editor && self.editor.is_some() && !show_inspector =>
+            {
+                upper
+            }
             Some(ConnState::Disconnected { reason }) => {
                 let guidance = if self.backend.0 == "docker:unavailable" {
                     if self.connections.is_some() {

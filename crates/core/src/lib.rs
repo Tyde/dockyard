@@ -18,6 +18,7 @@ pub mod security;
 pub mod settings;
 pub mod stack;
 pub mod store;
+mod tracked_file;
 
 pub use backend::Backend;
 pub use command::{
@@ -56,3 +57,4 @@ pub use stack::{
     stack_templates, validate_stack_project_name,
 };
 pub use store::{LogBatch, Store, StoreChange, StoreConfig, pump};
+pub use tracked_file::TrackedFile;
